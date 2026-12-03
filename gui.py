@@ -31,6 +31,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 import generator
 from edition_picker import EditionPicker, EditionRow
+from src.app import windows_shell
 
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "output" / "cache"
@@ -545,6 +546,7 @@ class DeckPrintApp:
         icon = BASE_DIR / "assets" / "proxymancer"
         if sys.platform == "win32":
             self.root.iconbitmap(default=str(icon.with_suffix(".ico")))
+            windows_shell.configure_window(self.root, icon.with_suffix(".ico"), (str(BASE_DIR / "gui.py"),))
         else:
             self.root.iconphoto(True, tk.PhotoImage(master=root, file=icon.with_suffix(".png")))
         self.root.geometry("1100x820")
@@ -4835,9 +4837,7 @@ class DeckPrintApp:
 
 def main():
     if sys.platform == "win32":
-        from ctypes import windll
-
-        windll.shell32.SetCurrentProcessExplicitAppUserModelID("PhyrexianDuplicator.Desktop")
+        windows_shell.set_process_identity()
     root = tk.Tk()
     DeckPrintApp(root)
     root.mainloop()
