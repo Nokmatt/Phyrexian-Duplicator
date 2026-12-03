@@ -1,0 +1,4 @@
+interface:
+  display_name: "Relecture Python"
+  short_description: "Revue de code Python en lecture seule"
+  default_prompt: "Utilise $python-code-review pour faire une relecture de code."

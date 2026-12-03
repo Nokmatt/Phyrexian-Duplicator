@@ -1,0 +1,11 @@
+--- a/poller.py
++++ b/poller.py
+@@ -1,6 +1,6 @@
+-import asyncio
++import time
+ 
+ 
+ async def wait_until_ready() -> None:
+     """Pause for two seconds without stalling other tasks on the same loop."""
+-    await asyncio.sleep(2)
++    time.sleep(2)

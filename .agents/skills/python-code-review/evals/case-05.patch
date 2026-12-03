@@ -1,0 +1,15 @@
+--- a/preferences.py
++++ b/preferences.py
+@@ -1,8 +1,11 @@
+ from pathlib import Path
+ 
+ 
+ def load_preferences(path: Path) -> list[str]:
+     """A missing preferences file is equivalent to no saved preferences."""
+     if not path.exists():
+         return []
+-    return path.read_text(encoding="utf-8").splitlines()
++    try:
++        return path.read_text(encoding="utf-8").splitlines()
++    except FileNotFoundError:
++        return []

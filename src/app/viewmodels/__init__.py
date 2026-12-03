@@ -1,0 +1,1 @@
+"""UI-independent presentation state and use cases."""

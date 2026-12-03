@@ -1,0 +1,14 @@
+--- a/totals.py
++++ b/totals.py
+@@ -1,10 +1,10 @@
+ def parse_count(value: str) -> int:
+     """Return zero if value cannot be read as a count."""
+     try:
+         return int(value)
+     except ValueError:
+-        return 0
++        return "0"
+ 
+ 
+ def total(values: list[str]) -> int:
+     return sum(parse_count(value) for value in values)

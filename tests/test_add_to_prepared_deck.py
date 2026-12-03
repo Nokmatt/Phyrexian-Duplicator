@@ -1,0 +1,208 @@
+"""Ajouter des cartes à une préparation existante, de la fenêtre à l’export."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tkinter as tk
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from queue import Queue
+from tkinter import ttk
+from typing import Protocol, cast
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+import gatherer
+import gui
+from tests.support import dynamic_attribute
+from tests.test_gui_behaviors import (
+    _hidden_app,  # pyright: ignore[reportPrivateUsage]
+    _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
+    _virtual_items,  # pyright: ignore[reportPrivateUsage]
+)
+
+Item = dict[str, object]
+
+
+class DecklistParser(Protocol):
+    def __call__(self, text: str, *, allow_bare_names: bool = False) -> list[Item]: ...
+
+
+parse_list_text = cast(DecklistParser, dynamic_attribute(gatherer, "parse_list_text"))
+
+
+def visible_widgets(widget: tk.Misc) -> Iterator[tk.Misc]:
+    for child in widget.winfo_children():
+        yield child
+        yield from visible_widgets(child)
+
+
+def test_append_syntax_defaults_to_one_copy_and_keeps_decklist_sections() -> None:
+    rows = parse_list_text(
+        '# Nouvelle liste\nSol Ring\n2x Forest (M21) 313\ncommander: "Savra"\n'
+        "//Tokens\nTreasure",
+        allow_bare_names=True,
+    )
+    assert [(row["input_name"], row["quantity"], row["board"]) for row in rows] == [
+        ("Sol Ring", 1, "mainboard"),
+        ("Forest", 2, "mainboard"),
+        ("Savra", 1, "commander"),
+        ("Treasure", 1, "tokens"),
+    ]
+    assert parse_list_text("Sol Ring") == []
+
+
+def test_add_cards_dialog_prepares_new_entries_and_preserves_export_choices(
+    tmp_path: Path,
+) -> None:
+    first, new = _virtual_items(2)
+    original, discovered = _virtual_items(2, kind="token")
+    original.update(oracle_id="already-known", quantity=0)
+    token_printing = dict(
+        cast(Item, discovered["selected"]), id="token-print", name="New token",
+        oracle_id="new-token", isToken=True,
+    )
+    discovered.update(
+        oracle_id="new-token", name="New token", quantity=2,
+        selected=token_printing, candidates=[token_printing],
+    )
+    first_printing = cast(Item, first["selected"])
+    alternate = dict(first_printing, id="first-alt")
+    first.update(
+        quantity=2, copy_printing_ids=["first-alt", "printing-0"],
+        candidates=[first_printing, alternate], face_mode="back",
+    )
+    duplicate = dict(first, quantity=3)
+    new["quantity"] = 1
+
+    with _hidden_app() as app:
+        assert app.add_cards_button.instate(["disabled"])
+        _install_virtual_items(app, [first], [original])
+        app.prepared_languages = frozenset({"fr"})
+        app.language_fr.set(False)
+        app.include_tokens.set(False)
+        old_index = first["grid_index"]
+        app.add_cards_button.invoke()
+        dialog = next(
+            widget for widget in app.root.winfo_children()
+            if isinstance(widget, tk.Toplevel)
+        )
+        text = next(w for w in visible_widgets(dialog) if isinstance(w, tk.Text))
+        text.insert("1.0", "3 Test Creature 0\nTest Creature 1")
+        submit = next(
+            w for w in visible_widgets(dialog)
+            if isinstance(w, ttk.Button) and w.cget("text") == "Ajouter"
+        )
+
+        queue = cast(Queue[tuple[str, object]], dynamic_attribute(app, "events"))
+
+        def work(
+            source: str, url: bool, tokens: bool, languages: set[str], *, append: bool,
+        ) -> None:
+            rows = parse_list_text(source, allow_bare_names=True)
+            assert not url and tokens and languages == {"fr"} and append
+            queue.put(("cards_added", {
+                "rows": rows, "cards": [duplicate, new],
+                "tokens": [dict(original, quantity=1), discovered], "catalog": None,
+            }))
+
+        with (
+            patch.object(app, "_prepare_worker", side_effect=work) as prepare,
+            patch.object(app, "_queue_preview"),
+            patch.object(app, "_maybe_search_placeholder_editions"),
+        ):
+            submit.invoke()
+            assert app.add_cards_button.instate(["disabled"])
+            assert app.generate_button.instate(["disabled"])
+            assert app.worker is not None
+            app.worker.join(5)
+            prepare.assert_called_once()
+            assert not app.worker.is_alive()
+            poll = cast(Callable[[], None], dynamic_attribute(app, "_poll_events"))
+            poll()
+
+        cards = cast(list[Item], dynamic_attribute(app, "card_items"))
+        assert cards[0] is first
+        assert first["grid_index"] == old_index and first["face_mode"] == "back"
+        assert first["copy_printing_ids"] == ["first-alt", "printing-0", "printing-0",
+                                             "printing-0", "printing-0"]
+        assert new["index"] == 1 and new["grid_index"] != old_index
+        assert dynamic_attribute(app, "token_items") == [original, discovered]
+        assert original["quantity"] == 0
+        rows = cast(list[Item], dynamic_attribute(app, "rows"))
+        printable = gui.printable_card_entries(rows, cards)
+        assert [row["quantity"] for row, _ in printable] == [5, 1]
+        assert not app.add_cards_button.instate(["disabled"])
+
+        out = tmp_path / "output"
+        app.output_dir.set(str(out))
+        with (
+            patch.object(gui, "CACHE_DIR", tmp_path / "cache"),
+            patch.object(gui.threading, "Thread") as thread,
+        ):
+            app.generate()
+        argv, env, inputs = thread.call_args.kwargs["args"]
+        run = cast(Callable[..., None], thread.call_args.kwargs["target"])
+        with patch.object(gui.subprocess, "Popen", return_value=Mock(stdout=[])):
+            run(argv, env, inputs)
+        assert "--include-tokens" in cast(list[str], argv)
+        prepared, selections = [json.loads(contents) for _, contents in inputs]
+        assert [(row["input_name"], row["quantity"]) for row in prepared["rows"]] == [
+            ("Test Creature 0", 5), ("Test Creature 1", 1),
+        ]
+        assert [item["name"] for item in prepared["tokens"]] == ["New token"]
+        assert selections["card_copies"]["0"] == first["copy_printing_ids"]
+
+    def fake_download(
+        printing: Item, image_dir: Path, *_args: object, **_kwargs: object,
+    ) -> tuple[list[str], str]:
+        filename = f"{printing['id']}.png"
+        with Image.new("RGB", (750, 1050), "white") as image:
+            image.save(image_dir / filename)
+        return [filename], ""
+
+    with (
+        patch.object(sys, "argv", argv[1:]),
+        patch.object(gatherer, "GathererCatalog"),
+        patch.object(gatherer, "download_card", side_effect=fake_download),
+    ):
+        assert gatherer.main() == 0
+
+    report = cast(list[Item], json.loads((out / "report.json").read_text("utf-8")))
+    assert [(row["input_name"], row["quantity"]) for row in report] == [
+        ("Test Creature 0", 5), ("Test Creature 1", 1), ("New token", 2),
+    ]
+    assert (out / "deck-a4.pdf").read_bytes().startswith(b"%PDF-")
+
+
+def test_append_worker_keeps_existing_cards_and_handles_empty_input() -> None:
+    with _hidden_app() as app:
+        original = _virtual_items(1)[0]
+        _install_virtual_items(app, [original])
+        catalog = Mock()
+        catalog.iter_printings.return_value = [("Sol Ring", [], None)]
+        app.prepared_catalog = catalog
+        worker = cast(Callable[..., None], dynamic_attribute(app, "_prepare_worker"))
+        with patch.object(app, "_prepare_card", return_value=_virtual_items(1)[0]):
+            worker("Sol Ring", False, False, {"fr"}, append=True)
+        queue = cast(Queue[tuple[str, object]], dynamic_attribute(app, "events"))
+        events: list[tuple[str, object]] = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        assert all(kind != "prepared_item" for kind, _ in events)
+        kind, result = events[-1]
+        assert kind == "cards_added"
+        payload = cast(Item, result)
+        assert cast(list[Item], payload["rows"])[0]["input_name"] == "Sol Ring"
+        assert payload["catalog"] is catalog
+
+        worker("0 Sol Ring\n# Commentaire", False, False, {"fr"}, append=True)
+        with patch.object(gui.messagebox, "showerror") as warning:
+            poll = cast(Callable[[], None], dynamic_attribute(app, "_poll_events"))
+            poll()
+        warning.assert_called_once()
+        assert cast(list[Item], dynamic_attribute(app, "card_items"))[0] is original
+        assert not app.generate_button.instate(["disabled"])
+

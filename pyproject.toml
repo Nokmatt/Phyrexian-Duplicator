@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "phyrexian-duplicator"
+version = "1.0.0"
+description = "Desktop client for preparing printable Magic: The Gathering card decks"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "pyside6>=6.8",
+    "pydantic>=2.10",
+    "platformdirs>=4.3",
+    "requests>=2.32,<3",
+    "pillow>=11,<14",
+    "reportlab>=4.2,<6",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.9",
+    "pyright>=1.1.390",
+    "pytest>=8.3",
+    "pytest-qt>=4.4",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/app"]
+
+[tool.ruff]
+target-version = "py313"
+include = ["src/**/*.py", "tests/**/*.py"]
+exclude = ["output", ".venv", "__pycache__"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.pyright]
+typeCheckingMode = "strict"
+include = ["src/app", "tests"]
+extraPaths = ["src"]

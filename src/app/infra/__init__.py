@@ -1,0 +1,1 @@
+"""Adapters for files, networks, and external services."""

@@ -1,0 +1,4847 @@
+#!/usr/bin/env python3
+"""Two-step desktop interface for preparing and printing an MTG deck."""
+from __future__ import annotations
+
+import hashlib
+from heapq import heappop, heappush
+import io
+from itertools import batched, count, product
+import json
+from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import unicodedata
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import NamedTuple
+from urllib.parse import urlencode
+from weakref import WeakKeyDictionary
+
+import requests
+from PIL import Image, ImageDraw, ImageTk
+
+import generator
+from edition_picker import EditionPicker, EditionRow
+
+BASE_DIR = Path(__file__).resolve().parent
+CACHE_DIR = BASE_DIR / "output" / "cache"
+PREVIEW_DIR = CACHE_DIR / "previews"
+UI_EVENT_BUDGET_MS = 8.0
+PREVIEW_TILE_BIND_BUDGET_MS = 6.0
+PREVIEW_WORKERS = 4
+PREPARATION_WORKERS = 6
+SCRYFALL_GROUP_SIZE = 8
+BASIC_LAND_NAMES = frozenset({"plains", "island", "swamp", "mountain", "forest", "wastes"})
+PREVIEW_IMAGE_LOCKS = 64
+PREVIEW_TILE_OVERSCAN_ROWS = 2
+PREVIEW_ROW_ESTIMATE = 520
+PREVIEW_HOVER_ZOOM = 3
+PREVIEW_CARD_MIN_WIDTH = 248
+def pdf_path_from_log(line: str) -> Path | None:
+    prefix = "[PDF_PATH] "
+    if not line.startswith(prefix):
+        return None
+    value = line[len(prefix):].strip()
+    return Path(value) if value else None
+
+
+def candidate_label(card: dict) -> str:
+    lang = {"fr": "FR", "en": "EN"}.get(card.get("lang"), card.get("lang", "").upper())
+    image_urls = card.get("image_uris") or {}
+    is_scryfall = bool(card.get("scryfall_uri") or any("scryfall.io" in str(uri) for uri in image_urls.values()))
+    quality = "image Scryfall" if is_scryfall else "image Gatherer"
+    fallback = {
+        "large": " · JPEG large de secours", "normal": " · JPEG normal de secours",
+        "mixed": " · JPEG large et normal de secours",
+    }
+    return f"{card.get('set_name', card.get('set', '?'))} ({card.get('set', '?').upper()}) #{card.get('collector_number', '?')} · {lang} · {quality}{fallback.get(card.get("image_format"), "")}"
+
+
+def candidate_labels(cards: list[dict], dpis: dict[int, float],
+                     errors: set[int] | None = None) -> list[str]:
+    errors = errors or set()
+    return [f"{candidate_label(card)}  ·  {dpi_label(index, dpis, errors, pending='DPI en attente')}"
+            for index, card in enumerate(cards)]
+
+
+def dpi_label(index: int, dpis: dict[int, float], errors: set[int],
+              pending: str = "Mesure en cours…") -> str:
+    if index in errors:
+        return "DPI indisponibles"
+    if index in dpis:
+        return f"{dpis[index]:.0f} dpi"
+    return pending
+
+
+def edition_rows(item: dict) -> list[EditionRow]:
+    cards = item.get("candidates", [])
+    dpis = item.get("candidate_dpis", {})
+    errors = item.get("candidate_dpi_errors", set())
+    best = {}
+    for i, card in enumerate(cards):
+        if i in dpis and i not in errors:
+            lang = card.get("lang")
+            best[lang] = max(dpis[i], best.get(lang, 0))
+    return [
+        EditionRow(str(card["id"]), candidate_label(card), dpi_label(i, dpis, errors),
+                   i in dpis and i not in errors
+                   and best[card.get("lang")] - dpis[i] < 0.1)
+        for i, card in enumerate(cards)
+    ]
+
+
+def gui_candidates(cards: list[dict], allowed_languages: set[str] | None = None) -> list[dict]:
+    """Offer only requested languages, with French first and newest prints first."""
+    allowed_languages = allowed_languages or {"fr", "en"}
+    candidates = [card for card in cards if card.get("lang") in allowed_languages]
+    candidates.sort(key=lambda card: card.get("released_at", ""), reverse=True)
+    candidates.sort(key=lambda card: 0 if card.get("lang") == "fr" else 1)
+    return candidates
+
+
+def copy_printing_ids(
+    current_ids: list[str], selected_id: str | None, quantity: int
+) -> list[str]:
+    """Resize per-copy choices, retaining existing choices and filling new ones."""
+    retained = [str(value) for value in current_ids[:quantity] if value]
+    fallback = selected_id or (retained[0] if retained else "")
+    return (retained + [fallback] * max(0, quantity - len(retained)))[:quantity]
+
+
+def printable_card_entries(
+    rows: list[dict[str, object]], items: list[dict[str, object]]
+) -> list[tuple[dict[str, object], dict[str, object]]]:
+    """Keep the input row and its edition choices together when omitting cards."""
+    return [
+        ({**row, "quantity": quantity}, item)
+        for row, item in zip(rows, items, strict=True)
+        if (quantity := int(str(item.get("quantity", 1)))) > 0
+    ]
+
+
+PREVIEW_TYPE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("land", ("Land", "Terrain")),
+    ("creature", ("Creature", "Créature")),
+    ("artifact", ("Artifact", "Artefact")),
+    ("enchantment", ("Enchantment", "Enchantement")),
+    ("planeswalker", ("Planeswalker",)),
+    ("battle", ("Battle", "Bataille")),
+    ("instant", ("Instant", "Éphémère", "Ephemere")),
+    ("sorcery", ("Sorcery", "Rituel")),
+    ("kindred", ("Kindred", "Parenté", "Parente")),
+    ("plane", ("Plane", "Plan")),
+    ("phenomenon", ("Phenomenon", "Phénomène", "Phenomene")),
+    ("scheme", ("Scheme", "Stratagème", "Stratageme")),
+    ("conspiracy", ("Conspiracy", "Conspiration")),
+    ("dungeon", ("Dungeon", "Donjon")),
+    ("vanguard", ("Vanguard", "Avant-garde")),
+)
+
+PREVIEW_SECTION_LABELS = {
+    "commander": "Commandant",
+    "creature": "Créatures",
+    "planeswalker": "Planeswalkers",
+    "battle": "Batailles",
+    "instant": "Éphémères",
+    "sorcery": "Rituels",
+    "artifact": "Artefacts",
+    "enchantment": "Enchantements",
+    "land": "Terrains",
+    "kindred": "Parenté",
+    "plane": "Plans",
+    "phenomenon": "Phénomènes",
+    "scheme": "Stratagèmes",
+    "conspiracy": "Conspirations",
+    "dungeon": "Donjons",
+    "vanguard": "Avant-garde",
+    "other": "Autres cartes",
+    "tokens": "Tokens",
+}
+
+PREVIEW_SECTION_ORDER = (
+    "commander", "creature", "planeswalker", "battle", "instant", "sorcery",
+    "artifact", "enchantment", "land", "kindred", "plane", "phenomenon",
+    "scheme", "conspiracy", "dungeon", "vanguard", "other", "tokens",
+)
+
+
+# Strokes on a 16 px grid for the small icons in the type filter.
+PREVIEW_TYPE_ICONS = {
+    PREVIEW_SECTION_LABELS[key]: strokes
+    for key, strokes in {
+        "commander": (((1, 4), (5, 8), (8, 2), (11, 8), (15, 4), (13, 13), (3, 13), (1, 4)),),
+        "creature": (((4, 12), (7, 8), (9, 8), (12, 12), (11, 14), (5, 14), (4, 12)),
+                     ((3, 7), (2, 5)), ((6, 5), (5, 2)), ((10, 5), (11, 2)), ((13, 7), (14, 5))),
+        "planeswalker": (((8, 1), (11, 5), (15, 8), (11, 11), (8, 15), (5, 11), (1, 8), (5, 5), (8, 1)),
+                         ((8, 6), (8, 10)), ((6, 8), (10, 8))),
+        "battle": (((2, 2), (6, 4), (13, 11)), ((10, 12), (14, 8)), ((12, 10), (15, 13)),
+                   ((14, 2), (10, 4), (3, 11)), ((6, 12), (2, 8)), ((4, 10), (1, 13))),
+        "instant": (((9, 1), (2, 9), (7, 9), (7, 15), (14, 6), (9, 6), (9, 1)),),
+        "sorcery": (((8, 2), (9, 7), (14, 8), (9, 9), (8, 14), (7, 9), (2, 8), (7, 7), (8, 2)),
+                    ((3, 3), (3, 5)), ((2, 4), (4, 4)), ((12, 12), (14, 14))),
+        "artifact": (((2, 5), (8, 2), (14, 5), (14, 11), (8, 14), (2, 11), (2, 5)),
+                     ((2, 5), (8, 8), (14, 5)), ((8, 8), (8, 14))),
+        "enchantment": (((7, 2), (10, 2), (13, 5), (14, 8), (12, 12), (9, 14),
+                         (5, 14), (2, 11), (2, 7), (4, 4), (7, 2)),
+                        ((8, 5), (8, 11)), ((5, 8), (11, 8))),
+        "land": (((1, 13), (6, 4), (9, 9), (11, 6), (15, 13), (1, 13)), ((4, 8), (8, 8))),
+        "kindred": (((6, 6), (7, 5), (8, 2), (12, 2), (14, 4), (14, 7), (11, 9), (9, 9)),
+                    ((10, 10), (9, 11), (8, 14), (4, 14), (2, 12), (2, 9), (5, 7), (7, 7))),
+        "plane": (((5, 3), (11, 3), (13, 5), (13, 10), (10, 13), (5, 13), (3, 10), (3, 6), (5, 3)),
+                  ((1, 10), (2, 12), (7, 11), (13, 7), (15, 4), (14, 3))),
+        "phenomenon": (((8, 1), (8, 4)), ((8, 12), (8, 15)), ((1, 8), (4, 8)), ((12, 8), (15, 8)),
+                       ((8, 5), (11, 8), (8, 11), (5, 8), (8, 5))),
+        "scheme": (((3, 2), (13, 2), (13, 14), (3, 14), (3, 2)),
+                   ((6, 5), (10, 5)), ((6, 8), (10, 8)), ((6, 11), (8, 11))),
+        "conspiracy": (((1, 6), (5, 5), (8, 7), (11, 5), (15, 6), (13, 11), (10, 11),
+                        (8, 9), (6, 11), (3, 11), (1, 6)), ((3, 8), (5, 8)), ((11, 8), (13, 8))),
+        "dungeon": (((3, 14), (3, 6), (5, 3), (8, 2), (11, 3), (13, 6), (13, 14), (3, 14)),
+                    ((8, 3), (8, 14)), ((10, 9), (11, 9))),
+        "vanguard": (((2, 4), (8, 2), (14, 4), (13, 10), (10, 13), (8, 14), (6, 13), (3, 10), (2, 4)),
+                     ((5, 8), (7, 10), (11, 6))),
+        "other": (((4, 2), (12, 2), (12, 14), (4, 14), (4, 2)), ((6, 5), (10, 5)), ((6, 8), (10, 8))),
+        "tokens": (((6, 2), (14, 2), (14, 10)), ((2, 6), (10, 6), (10, 14), (2, 14), (2, 6))),
+    }.items()
+}
+
+
+# Small action glyphs use the same 16 px stroke grid as the type filters.
+ACTION_ICON_STROKES = {
+    "up": (((3, 10), (8, 5), (13, 10)),),
+    "down": (((3, 6), (8, 11), (13, 6)),),
+    "filters-open": (((2, 3), (14, 3)), ((4, 6), (12, 6)), ((4, 13), (8, 9), (12, 13))),
+    "filters-closed": (((2, 3), (14, 3)), ((4, 6), (12, 6)), ((4, 10), (8, 14), (12, 10))),
+    "import": (((2, 10), (2, 14), (14, 14), (14, 10)), ((8, 1), (8, 10)), ((5, 7), (8, 10), (11, 7))),
+    "prepare": (((9, 3), (2, 3), (2, 14), (14, 14), (14, 7)),
+                ((2, 12), (6, 8), (9, 11), (11, 9), (14, 12)),
+                ((13, 1), (13, 5)), ((11, 3), (15, 3))),
+    "close": (((4, 4), (12, 12)), ((12, 4), (4, 12))),
+    "back": (((14, 8), (2, 8)), ((7, 3), (2, 8), (7, 13))),
+    "next": (((2, 8), (14, 8)), ((9, 3), (14, 8), (9, 13))),
+    "folder": (((1, 13), (1, 4), (6, 4), (8, 6), (15, 6), (15, 13), (1, 13)),),
+    "folder-open": (((2, 13), (1, 4), (6, 4), (8, 6), (14, 6)),
+                    ((2, 13), (4, 8), (15, 8), (13, 13), (2, 13))),
+    "warning": (((8, 2), (15, 14), (1, 14), (8, 2)), ((8, 6), (8, 9)), ((8, 11), (8, 12))),
+    "pdf": (((3, 1), (10, 1), (13, 4), (13, 15), (3, 15), (3, 1)),
+            ((8, 6), (8, 12)), ((6, 10), (8, 12), (10, 10))),
+    "file-open": (((8, 2), (3, 2), (3, 14), (13, 14), (13, 9)),
+                  ((8, 8), (14, 2)), ((10, 2), (14, 2), (14, 6))),
+    "swap": (((2, 5), (14, 5)), ((11, 2), (14, 5), (11, 8)),
+             ((14, 11), (2, 11)), ((5, 8), (2, 11), (5, 14))),
+    "minus": (((3, 8), (13, 8)),),
+    "plus": (((3, 8), (13, 8)), ((8, 3), (8, 13))),
+    "remove": (((2, 4), (14, 4)), ((6, 4), (6, 2), (10, 2), (10, 4)),
+               ((4, 4), (5, 14), (11, 14), (12, 4)), ((7, 7), (7, 11)), ((9, 7), (9, 11))),
+    "search": (((5, 2), (9, 2), (11, 4), (11, 8), (9, 10), (5, 10), (3, 8), (3, 4), (5, 2)),
+               ((10, 9), (14, 13))),
+    "check": (((2, 8), (6, 12), (14, 4)),),
+    "card": (((4, 1), (12, 1), (12, 15), (4, 15), (4, 1)), ((6, 6), (10, 6)), ((6, 10), (10, 10))),
+    "grid": (((1, 2), (7, 2), (7, 7), (1, 7), (1, 2)), ((9, 2), (15, 2), (15, 7), (9, 7), (9, 2)),
+             ((1, 9), (7, 9), (7, 14), (1, 14), (1, 9)), ((9, 9), (15, 9), (15, 14), (9, 14), (9, 9))),
+}
+
+
+def preview_card_type(card: dict[str, object] | None) -> str:
+    """Prioritize Creature, then use the first other recognized printed type."""
+    if not card:
+        return "other"
+    type_line = ""
+    for field in ("type_line", "instanceTypeLine", "oracleTypeLine", "typeLine"):
+        value = card.get(field)
+        if isinstance(value, str) and value.strip():
+            type_line = value.strip()
+            break
+    if not type_line:
+        faces = card.get("card_faces")
+        if isinstance(faces, list) and faces and isinstance(faces[0], dict):
+            value = faces[0].get("type_line") or faces[0].get("instanceTypeLine")
+            if isinstance(value, str):
+                type_line = value.strip()
+    if not type_line:
+        return "other"
+
+    # A two-faced type_line may contain both faces; classify by its front face.
+    type_line = re.split(r"\s+//\s+", type_line, maxsplit=1)[0]
+    type_line = re.split(r"\s+[—–]\s+", type_line, maxsplit=1)[0]
+
+    # A Planeswalker remains in that section even when it also has another
+    # recognized card type, such as an Artifact Planeswalker.
+    planeswalker_aliases = dict(PREVIEW_TYPE_ALIASES)["planeswalker"]
+    if any(
+        re.search(rf"\b{re.escape(alias)}\b", type_line, re.IGNORECASE)
+        for alias in planeswalker_aliases
+    ):
+        return "planeswalker"
+
+    # Creature takes precedence in any other multi-type combination,
+    # independent of how the type words are ordered.
+    creature_aliases = dict(PREVIEW_TYPE_ALIASES)["creature"]
+    if any(
+        re.search(rf"\b{re.escape(alias)}\b", type_line, re.IGNORECASE)
+        for alias in creature_aliases
+    ):
+        return "creature"
+
+    matches: list[tuple[int, str]] = []
+    for section, aliases in PREVIEW_TYPE_ALIASES:
+        for alias in aliases:
+            match = re.search(rf"\b{re.escape(alias)}\b", type_line, re.IGNORECASE)
+            if match:
+                matches.append((match.start(), section))
+    return min(matches)[1] if matches else "other"
+
+
+def preview_quantity_visible(item: dict[str, object]) -> bool:
+    return int(str(item.get("quantity", 1))) > 0 or bool(item.get("show_zero_quantity"))
+
+
+def group_preview_sections(
+    cards: list[dict[str, object]], tokens: list[dict[str, object]]
+) -> list[tuple[str, int, list[tuple[str, dict[str, object]]]]]:
+    """Group preview tiles into present card-type sections, with tokens last."""
+    groups: dict[str, list[tuple[str, dict[str, object]]]] = {
+        key: [] for key in PREVIEW_SECTION_ORDER
+    }
+    for kind, items in (("card", cards), ("token", tokens)):
+        for item in items:
+            board = generator.norm(str(item.get("board", "")))
+            if kind == "token" or board in {"token", "tokens"}:
+                section = "tokens"
+            elif board in {"commander", "commanders"}:
+                section = "commander"
+            else:
+                selected = item.get("selected")
+                section = preview_card_type(selected if isinstance(selected, dict) else None)
+                if section == "other":
+                    candidates = item.get("candidates")
+                    if isinstance(candidates, list):
+                        section = next(
+                            (candidate_type for candidate in candidates
+                             if isinstance(candidate, dict)
+                             and (candidate_type := preview_card_type(candidate)) != "other"),
+                            "other",
+                        )
+            groups[section].append((kind, item))
+
+    sections = []
+    for section in PREVIEW_SECTION_ORDER:
+        entries = [
+            (kind, item)
+            for kind, item in groups[section]
+            if preview_quantity_visible(item)
+        ]
+        if entries:
+            count = sum(int(item.get("quantity", 1)) for _, item in entries)
+            sections.append((PREVIEW_SECTION_LABELS[section], count, entries))
+    return sections
+
+
+def preview_sticky_title(headings: list[tuple[int, str]], scroll_top: int) -> str | None:
+    """Find the last preview section header that has reached the viewport top."""
+    active: str | None = None
+    for header_y, title in headings:
+        if header_y <= scroll_top:
+            active = title
+        else:
+            break
+    return active
+
+
+def preview_section_heading(title: str, count: int) -> str:
+    """Format section title and exemplar count as one consistently styled label."""
+    if title == "Commandant":
+        title = "Commandant" if count == 1 else "Commandants"
+    return f"{title} ({count})"
+
+
+def preview_uri(card: dict, face_index: int = 0) -> str | None:
+    return generator.printing_image_uri(card, face_index)
+
+
+def preview_rgb(image: Image.Image) -> Image.Image:
+    """Composite transparent card PNGs onto white without Pillow palette warnings."""
+    if "transparency" in image.info or image.mode in {"RGBA", "LA"}:
+        rgba = image.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, "white")
+        result = Image.alpha_composite(background, rgba).convert("RGB")
+        rgba.close()
+        background.close()
+        return result
+    return image.convert("RGB")
+
+
+def render_preview_thumbnails(
+    path: Path, has_two_faces: bool
+) -> tuple[float, bytes, bytes | None]:
+    """Downsize screen previews in a worker while preserving their source files."""
+    with Image.open(path) as source:
+        width, height = source.size
+        dpi = min(width / (63.5 / 25.4), height / (88.9 / 25.4))
+        rgb = preview_rgb(source)
+    try:
+        standard = rgb.copy()
+        standard.thumbnail((220, 308), Image.Resampling.LANCZOS)
+        standard_buffer = io.BytesIO()
+        standard.save(standard_buffer, format="PNG", compress_level=1)
+        standard.close()
+        paired_bytes = None
+        if has_two_faces:
+            paired = rgb.copy()
+            paired.thumbnail((198, 278), Image.Resampling.LANCZOS)
+            paired_buffer = io.BytesIO()
+            paired.save(paired_buffer, format="PNG", compress_level=1)
+            paired_bytes = paired_buffer.getvalue()
+            paired.close()
+        return dpi, standard_buffer.getvalue(), paired_bytes
+    finally:
+        rgb.close()
+
+
+def render_copy_popup_thumbnail(path: Path, bounds: tuple[int, int]) -> bytes:
+    """Fit the original image into the requested on-screen bounds."""
+    with Image.open(path) as source:
+        image = preview_rgb(source)
+        scale = min(bounds[0] / image.width, bounds[1] / image.height)
+        size = tuple(max(1, round(dimension * scale)) for dimension in image.size)
+        image = image.resize(size, Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", optimize=False, compress_level=1)
+        return buffer.getvalue()
+
+
+class PreviewJob(NamedTuple):
+    priority: int
+    sequence: int
+    arguments: tuple[object, ...]
+    retries: int = 0
+
+
+class PreviewJobs:
+    """Service visible jobs first, without reserving work during export."""
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._jobs: list[PreviewJob] = []
+        self._delayed: list[tuple[float, int, PreviewJob]] = []
+        self._sequence = count()
+        self._paused = False
+        self._closed = False
+
+    def put(self, job: tuple[object, ...], *, priority: int = 0) -> None:
+        with self._condition:
+            if not self._closed:
+                heappush(self._jobs, PreviewJob(priority, next(self._sequence), job))
+                self._condition.notify()
+
+    def defer(self, job: PreviewJob, retry_at: float, retries: int) -> None:
+        with self._condition:
+            if not self._closed:
+                heappush(self._delayed, (retry_at, job.sequence, job._replace(retries=retries)))
+                self._condition.notify()
+
+    def take(self) -> PreviewJob | None:
+        with self._condition:
+            while not self._closed:
+                if self._paused:
+                    self._condition.wait()
+                    continue
+                now = time.monotonic()
+                while self._delayed and self._delayed[0][0] <= now:
+                    heappush(self._jobs, heappop(self._delayed)[2])
+                if self._jobs:
+                    return heappop(self._jobs)
+                # Wake periodically without overflowing a platform wait on a distant deadline.
+                timeout = min(self._delayed[0][0] - now, 60.0) if self._delayed else None
+                self._condition.wait(timeout)
+            return None
+
+    def qsize(self) -> int:
+        with self._condition:
+            return len(self._jobs) + len(self._delayed)
+
+    def pause(self) -> None:
+        with self._condition:
+            self._paused = True
+
+    def resume(self) -> None:
+        with self._condition:
+            self._paused = False
+            self._condition.notify_all()
+
+    @property
+    def closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._jobs.clear()
+            self._delayed.clear()
+            self._condition.notify_all()
+
+
+def print_face_indexes(card: dict, face_mode: str) -> tuple[int, ...]:
+    count = len(list(generator.image_candidates(card)))
+    if face_mode in {"face1", "face2"}:
+        return (0 if face_mode == "face1" else 1,) if count == 2 else ()
+    return tuple(range(count))
+
+
+def print_face_uris(card: dict, face_mode: str) -> tuple[str | None, ...]:
+    return tuple(preview_uri(card, face) for face in print_face_indexes(card, face_mode)) or (None,)
+
+
+def selected_printings(item: dict) -> list[dict]:
+    selected = item.get("selected")
+    quantity = int(item.get("quantity", 1))
+    if not selected or quantity < 1:
+        return []
+    ids = dict.fromkeys(copy_printing_ids(item.get("copy_printing_ids", []), selected.get("id"), quantity))
+    candidates = {str(card["id"]): card for card in item.get("candidates", []) if card.get("id")}
+    return [candidates.get(printing_id, selected) for printing_id in ids]
+
+
+def measured_print_dpi(card: dict, face_mode: str, measurements: dict[str, float | None]) -> float | None:
+    uris = print_face_uris(card, face_mode)
+    scores = [measurements.get(uri) for uri in uris if uri is not None]
+    if len(scores) != len(uris) or any(score is None for score in scores):
+        return None
+    return min(score for score in scores if score is not None)
+
+
+def recommend_printing(item: dict, minimum: float, measurements: dict[str, float | None]) -> tuple[dict, float] | None:
+    """Use measured gains, prioritizing French before English."""
+    mode = item.get("face_mode", "both")
+    best: dict[str, tuple[dict, float]] = {}
+    french_pending = False
+    for card in item.get("candidates", []):
+        lang = card.get("lang")
+        if lang not in {"fr", "en"}:
+            continue
+        if lang == "fr":
+            french_pending |= any(uri is not None and uri not in measurements
+                                  for uri in print_face_uris(card, mode))
+        dpi = measured_print_dpi(card, mode, measurements)
+        current = best.get(lang)
+        if dpi is not None and dpi > minimum and (current is None or dpi > current[1]):
+            best[lang] = card, dpi
+    french_pending |= item.get("placeholder_search_state") == "running"
+    return best.get("fr") or (None if french_pending else best.get("en"))
+
+
+class DeckPrintApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Phyrexian Duplicator")
+        icon = BASE_DIR / "assets" / "proxymancer"
+        if sys.platform == "win32":
+            self.root.iconbitmap(default=str(icon.with_suffix(".ico")))
+        else:
+            self.root.iconphoto(True, tk.PhotoImage(master=root, file=icon.with_suffix(".png")))
+        self.root.geometry("1100x820")
+        self.root.minsize(800, 620)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.dark_mode = True
+        self.ui_colors: dict[str, str] = {}
+        self.theme_images: dict[str, list[ImageTk.PhotoImage]] = {}
+        self._setup_styles()
+        self.missing_card_preview = tk.PhotoImage(
+            master=root, file=BASE_DIR / "assets" / "card-not-found.png"
+        )
+
+        self.mode = tk.StringVar(value="decklist")
+        self.moxfield_url = tk.StringVar()
+        self.output_dir = tk.StringVar(value=str(BASE_DIR / "output"))
+        self.include_tokens = tk.BooleanVar(value=True)
+        self.language_fr = tk.BooleanVar(value=True)
+        self.language_en = tk.BooleanVar(value=True)
+        self.status = tk.StringVar(value="Étape 1 : colle la decklist ou une URL Moxfield publique.")
+        self.progress_clock = tk.StringVar()
+        self.progress_started: float | None = None
+        self.progress_phase: str | None = None
+        self.progress_durations: dict[str, str] = {}
+        self.progress_second = -1
+        self.checking_preparation = False
+        self.waiting_export_checks = False
+        self.events: queue.Queue = queue.Queue()
+        self.preview_jobs = PreviewJobs()
+        self.image_requests = generator.ImageRequestPacer()
+        self.preview_image_locks = tuple(threading.Lock() for _ in range(PREVIEW_IMAGE_LOCKS))
+        self.preview_measured_dpis: dict[str, float] = {}
+        self.preview_image_stamps: dict[str, tuple[int, int]] = {}
+        self.quality_enabled = False
+        self.edition_jobs: queue.Queue = queue.Queue()
+        self.candidate_label_jobs: dict[int, str] = {}
+        self.quality_job: str | None = None
+        self.quality_dialog: tk.Toplevel | None = None
+        self.quality_table: ttk.Treeview | None = None
+        self.quality_all_button: ttk.Button | None = None
+        self.quality_dialog_items: dict[str, dict] = {}
+        self.image_dpis: dict[str, float | None] = {}
+        self.quality_pending: set[str] = set()
+        self.format_searches: set[tuple[int, str, str]] = set()
+        self.quality_status = tk.StringVar(value="Prépare un deck pour contrôler la résolution.")
+        self.preview_generation = object()
+        self.preparation_loading = False
+        self.prepared_catalog = None
+        self.preparation_layout_job: str | None = None
+        self.preview_item_indexes: dict[int, int] = {}
+        self.open_variant_choice: ttk.Combobox | None = None
+        self.wheel_pixel_remainder = 0.0
+        self.copy_popup_state: dict | None = None
+        self.hover_zoom_enabled = tk.BooleanVar(root, value=True)
+        self.api_logger = generator.ApiLogger(
+            CACHE_DIR / "api.log", callback=lambda message: self.events.put(("log", message)))
+        self.process: subprocess.Popen | None = None
+        self.worker: threading.Thread | None = None
+        self.last_pdf: Path | None = None
+        self.rows: list[dict] = []
+        self.card_items: list[dict] = []
+        self.token_items: list[dict] = []
+        self.preview_widgets: dict[tuple[str, int], tuple[list[ttk.Label], ttk.Combobox]] = {}
+        self.preview_section_headers: list[tuple[int, str]] = []
+        self.preview_layout_sections: list[dict] = []
+        self.preview_tile_pool: list[ttk.Frame] = []
+        self.preview_tile_states: dict[ttk.Frame, dict] = {}
+        self.preview_active_tiles: dict[tuple[str, int], dict] = {}
+        self.preview_sync_job: str | None = None
+        self.preview_search_job: str | None = None
+        self.preview_content_width = 1
+        self.photo_refs: dict[tuple[str, int, int], ImageTk.PhotoImage] = {}
+        self.prepared = False
+        self.adding_cards = False
+        self.prepared_include_tokens: bool = False
+        self.prepared_languages: frozenset[str] = frozenset({"fr", "en"})
+        self.preview_columns = tk.IntVar(value=4)
+        self.preview_type_buttons: dict[str, ttk.Button] = {}
+        self.preview_type_images: dict[str, tuple[ImageTk.PhotoImage, ...]] = {}
+        self.hidden_preview_types: set[str] = set()
+        self.preview_review_items: set[int] | None = None
+        self.preview_review_all = False
+        self.preview_review_filters: tuple[str, set[str]] | None = None
+        self.preview_search_text = tk.StringVar(value="")
+        self.preview_search_text.trace_add("write", self._on_preview_search_changed)
+
+        self.action_icons: dict[tuple[str, str], tuple[ImageTk.PhotoImage, ImageTk.PhotoImage]] = {}
+        self.action_button_icons: WeakKeyDictionary[ttk.Button, tuple[str, str]] = WeakKeyDictionary()
+        self.action_hint_button: ttk.Button | None = None
+        self.action_hint_job: str | None = None
+        self.action_hint: tk.Toplevel | None = None
+        for event in ("<Enter>", "<FocusIn>"):
+            self.root.bind_class("DeckAction", event, self._schedule_action_hint)
+        for event in ("<Leave>", "<FocusOut>", "<ButtonPress>", "<Unmap>", "<Destroy>"):
+            self.root.bind_class("DeckAction", event, self._hide_action_hint)
+
+        self._build()
+        for _ in range(PREVIEW_WORKERS):
+            threading.Thread(target=self._preview_worker, daemon=True).start()
+        for _ in range(2):
+            threading.Thread(target=self._edition_worker, daemon=True).start()
+        self.root.bind_all("<MouseWheel>", self._on_preview_mousewheel)
+        self.root.bind_all("<Button-4>", self._on_preview_mousewheel)
+        self.root.bind_all("<Button-5>", self._on_preview_mousewheel)
+        self.root.after(100, self._poll_events)
+
+    def _setup_styles(self):
+        """Apply a restrained screen-only palette without touching PDF rendering."""
+        self.ui_colors.update({
+            "background": "#F2F5F9",
+            "surface": "#FFFFFF",
+            "surface_alt": "#F8FAFC",
+            "text": "#243247",
+            "muted": "#63738A",
+            "border": "#D9E1EB",
+            "accent": "#2D8879",
+            "accent_hover": "#267568",
+            "accent_pressed": "#205F55",
+            "accent_soft": "#E4F3EF",
+            "disabled": "#E8EDF3",
+            "warning": "#96520B",
+            "warning_soft": "#FCE8C9",
+            "error": "#A63F48",
+            "error_soft": "#FBE7E9",
+            "on_accent": "#FFFFFF",
+            "control_hover": "#F4F7FA",
+            "tab_hover": "#E9EEF4",
+            "disabled_text": "#91A0B1",
+            "error_border": "#EAC6CB",
+            "error_pressed": "#F2C5CA",
+            "error_hover": "#F7D6DA",
+            "warning_border": "#E9CA96",
+            "warning_pressed": "#F2CE98",
+            "warning_hover": "#F8DDB4",
+            "warning_disabled": "#FBF1E2",
+            "progress_track": "#E2E9F0",
+            "scroll_thumb": "#A5B4C6",
+            "best_dpi": "#fff2cc",
+        } if not self.dark_mode else {
+            "background": "#151D25",
+            "surface": "#202B35",
+            "surface_alt": "#1A242E",
+            "text": "#E6EEF4",
+            "muted": "#ACBAC8",
+            "border": "#3A4A59",
+            "accent": "#70C7B5",
+            "accent_hover": "#8FD5C6",
+            "accent_pressed": "#9DE1D2",
+            "accent_soft": "#24473F",
+            "disabled": "#293541",
+            "warning": "#F3C48A",
+            "warning_soft": "#403127",
+            "error": "#F3A5AE",
+            "error_soft": "#42303B",
+            "on_accent": "#142C27",
+            "control_hover": "#2C3B48",
+            "tab_hover": "#273542",
+            "disabled_text": "#7D8D9D",
+            "error_border": "#714957",
+            "error_pressed": "#65404E",
+            "error_hover": "#553742",
+            "warning_border": "#74593B",
+            "warning_pressed": "#624A31",
+            "warning_hover": "#503C2C",
+            "warning_disabled": "#342C28",
+            "progress_track": "#2B3A48",
+            "scroll_thumb": "#687E91",
+            "best_dpi": "#483B27",
+        })
+        colors = self.ui_colors
+        self.root.configure(background=colors["background"])
+        for option, value in (
+            ("*Toplevel.background", colors["background"]),
+            ("*Canvas.background", colors["surface_alt"]),
+            ("*TCombobox*Listbox.background", colors["surface"]),
+            ("*TCombobox*Listbox.foreground", colors["text"]),
+            ("*TCombobox*Listbox.selectBackground", colors["accent_soft"]),
+            ("*TCombobox*Listbox.selectForeground", colors["text"]),
+            ("*TCombobox*Listbox.font", ("Segoe UI", 9)),
+        ):
+            self.root.option_add(option, value)
+
+        style = ttk.Style(self.root)
+        theme = "phyrexian-duplicator-dark" if self.dark_mode else "clam"
+        if theme not in style.theme_names():
+            style.theme_create(theme, parent="clam")
+        if style.theme_use() != theme:
+            style.theme_use(theme)
+        if theme in self.theme_images:
+            return
+        self.theme_images[theme] = []
+        style.configure(
+            ".", font=("Segoe UI", 10), background=colors["background"],
+            foreground=colors["text"], fieldbackground=colors["surface"],
+            selectbackground=colors["accent_soft"], selectforeground=colors["text"],
+            insertcolor=colors["text"], arrowcolor=colors["text"],
+            lightcolor=colors["border"], darkcolor=colors["border"], bordercolor=colors["border"],
+        )
+        style.configure(
+            "Treeview", background=colors["surface"], fieldbackground=colors["surface"],
+            foreground=colors["text"],
+        )
+        style.map(
+            "Treeview", background=[("selected", colors["accent_soft"])],
+            foreground=[("selected", colors["text"])],
+        )
+        style.configure("TFrame", background=colors["background"])
+        style.configure("App.TFrame", background=colors["background"])
+        style.configure("Surface.TFrame", background=colors["surface"])
+        style.configure("Preview.TFrame", background=colors["surface_alt"])
+        style.configure(
+            "Card.TFrame", background=colors["surface"], relief="solid",
+            borderwidth=1, bordercolor=colors["border"],
+        )
+        style.configure(
+            "Section.TFrame", background=colors["surface"], relief="solid",
+            borderwidth=1, bordercolor=colors["border"],
+        )
+        style.configure("Options.TFrame", background=colors["background"])
+        style.configure("Status.TFrame", background=colors["background"])
+        style.configure("TLabel", background=colors["background"], foreground=colors["text"])
+        style.configure(
+            "Heading.TLabel", background=colors["background"], foreground=colors["text"],
+            font=("Segoe UI", 19, "bold"),
+        )
+        style.configure(
+            "Surface.TLabel", background=colors["surface"], foreground=colors["text"]
+        )
+        style.configure(
+            "SurfaceMuted.TLabel", background=colors["surface"], foreground=colors["muted"]
+        )
+        style.configure(
+            "CardMuted.TLabel", background=colors["surface"], foreground=colors["muted"]
+        )
+        style.configure(
+            "Muted.TLabel", background=colors["background"], foreground=colors["muted"]
+        )
+        style.configure(
+            "Summary.TLabel", background=colors["background"], foreground=colors["muted"],
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Status.TLabel", background=colors["background"], foreground=colors["muted"],
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Card.TLabel", background=colors["surface"], foreground=colors["text"]
+        )
+        style.configure(
+            "CardName.TLabel", background=colors["surface"], foreground=colors["text"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.configure(
+            "SectionTitle.TLabel", background=colors["surface"],
+            foreground=colors["text"], font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "Warning.TLabel", background=colors["surface"], foreground=colors["error"]
+        )
+        style.configure(
+            "Dpi.TLabel", background=colors["surface"], foreground=colors["warning"]
+        )
+        style.configure(
+            "TNotebook", background=colors["background"], borderwidth=0, tabmargins=(0, 0, 0, 0)
+        )
+        style.configure(
+            "TNotebook.Tab", background=colors["background"], foreground=colors["muted"],
+            padding=(15, 10), borderwidth=0, font=("Segoe UI", 10, "bold"),
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", colors["surface"]), ("active", colors["tab_hover"])],
+            foreground=[("selected", colors["accent"]), ("active", colors["text"])],
+        )
+        style.configure(
+            "TLabelframe", background=colors["surface"], foreground=colors["text"],
+            bordercolor=colors["border"], borderwidth=1, relief="solid", padding=10,
+        )
+        style.configure(
+            "TLabelframe.Label", background=colors["surface"],
+            foreground=colors["accent"], font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "TButton", background=colors["surface"], foreground=colors["text"],
+            bordercolor=colors["border"], borderwidth=1, relief="solid",
+            padding=(11, 7), font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "TButton",
+            background=[("disabled", colors["disabled"]), ("pressed", colors["disabled"]),
+                        ("active", colors["control_hover"])],
+            foreground=[("disabled", colors["disabled_text"]), ("!disabled", colors["text"])],
+        )
+        style.configure(
+            "Accent.TButton", background=colors["accent"], foreground=colors["on_accent"],
+            bordercolor=colors["accent"], borderwidth=0, relief="flat",
+            padding=(13, 8), font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("disabled", colors["disabled"]), ("pressed", colors["accent_pressed"]),
+                        ("active", colors["accent_hover"])],
+            foreground=[("disabled", colors["disabled_text"]), ("!disabled", colors["on_accent"])],
+        )
+        style.configure("Compact.Accent.TButton", font=("Segoe UI", 8, "bold"))
+        style.configure(
+            "Quiet.TButton", background=colors["surface"], foreground=colors["accent"],
+            bordercolor=colors["border"], borderwidth=1, relief="solid",
+            padding=(8, 5), font=("Segoe UI", 8, "bold"),
+        )
+        style.map(
+            "Quiet.TButton",
+            background=[("disabled", colors["disabled"]), ("pressed", colors["accent_soft"]),
+                        ("active", colors["accent_soft"])],
+            foreground=[("disabled", colors["disabled_text"]), ("!disabled", colors["accent"])],
+        )
+        style.configure(
+            "Remove.TButton", background=colors["error_soft"], foreground=colors["error"],
+            bordercolor=colors["error_border"], padding=(8, 5),
+        )
+        style.map(
+            "Remove.TButton",
+            background=[("disabled", colors["disabled"]), ("pressed", colors["error_pressed"]),
+                        ("active", colors["error_hover"])],
+            foreground=[("disabled", colors["muted"]), ("!disabled", colors["error"])],
+            bordercolor=[("focus", colors["error"])],
+        )
+        style.configure(
+            "Quality.TButton", background=colors["warning_soft"], foreground=colors["warning"],
+            bordercolor=colors["warning_border"], padding=(9, 6), font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Quality.TButton",
+            background=[("disabled", colors["warning_disabled"]), ("pressed", colors["warning_pressed"]), ("active", colors["warning_hover"])],
+            foreground=[("disabled", colors["muted"]), ("!disabled", colors["warning"])],
+            bordercolor=[("focus", colors["warning"])],
+        )
+        style.configure("Columns.TFrame", background=colors["surface_alt"], padding=2)
+        style.layout("Columns.TRadiobutton", style.layout("TButton"))
+        style.configure(
+            "Columns.TRadiobutton", background=colors["surface_alt"], foreground=colors["muted"],
+            bordercolor=colors["surface_alt"], borderwidth=1, relief="flat",
+            padding=(10, 4), font=("Segoe UI", 9, "bold"), anchor="center",
+        )
+        style.map(
+            "Columns.TRadiobutton",
+            background=[("pressed", colors["border"]), ("selected", colors["accent_soft"]),
+                        ("active", colors["disabled"])],
+            foreground=[("selected", colors["accent_pressed"]), ("!selected", colors["muted"])],
+            bordercolor=[("focus", colors["accent"]), ("selected", colors["accent_soft"])],
+        )
+        style.configure(
+            "PreviewType.TButton", background=colors["surface_alt"],
+            foreground=colors["muted"], borderwidth=0, relief="flat",
+            padding=(7, 3), font=("Segoe UI", 8),
+        )
+        style.map(
+            "PreviewType.TButton",
+            background=[("!disabled", colors["surface_alt"])],
+            foreground=[("selected", colors["accent_pressed"]), ("!selected", colors["muted"])],
+            focuscolor=[("focus", colors["accent"])],
+        )
+        style.configure(
+            "PreviewFilter.TLabel", background=colors["surface_alt"], foreground=colors["muted"],
+            font=("Segoe UI", 9),
+        )
+        self._setup_selection_indicators(style)
+        style.configure(
+            "TCheckbutton", background=colors["background"], foreground=colors["text"],
+            padding=(2, 3),
+        )
+        style.map(
+            "TCheckbutton", background=[("active", colors["background"])],
+            foreground=[("disabled", colors["disabled_text"]), ("active", colors["accent"])],
+        )
+        style.configure(
+            "Surface.TCheckbutton", background=colors["surface"], foreground=colors["text"],
+            padding=(2, 3),
+        )
+        style.configure(
+            "TRadiobutton", background=colors["surface"], foreground=colors["text"],
+            padding=(2, 3),
+        )
+        style.map(
+            "TRadiobutton", background=[("active", colors["surface"])],
+            foreground=[("selected", colors["accent"]), ("active", colors["accent"])],
+        )
+        style.configure(
+            "TEntry", fieldbackground=colors["surface"], foreground=colors["text"],
+            insertcolor=colors["text"], bordercolor=colors["border"], padding=(9, 7),
+        )
+        style.map(
+            "TEntry", bordercolor=[("focus", colors["accent"])],
+            fieldbackground=[("disabled", colors["surface_alt"])],
+        )
+        style.configure(
+            "CardName.TEntry", fieldbackground=colors["surface"], foreground=colors["text"],
+            bordercolor=colors["surface"], lightcolor=colors["surface"], darkcolor=colors["surface"],
+            padding=(4, 5),
+        )
+        style.map(
+            "CardName.TEntry",
+            fieldbackground=[("readonly", colors["surface"]), ("disabled", colors["surface"])],
+            foreground=[("readonly", colors["text"]), ("disabled", colors["muted"])],
+            bordercolor=[("focus", colors["accent"]), ("readonly", colors["surface"])],
+        )
+        style.configure(
+            "Quantity.TEntry", fieldbackground=colors["surface_alt"],
+            padding=(4, 3), font=("Segoe UI", 9, "bold"),
+        )
+        style.configure(
+            "Stepper.TButton", background=colors["surface_alt"], bordercolor=colors["border"],
+            borderwidth=1, relief="flat", padding=(4, 2),
+        )
+        style.map(
+            "Stepper.TButton",
+            background=[("disabled", colors["disabled"]), ("pressed", colors["border"]),
+                        ("active", colors["accent_soft"])],
+            bordercolor=[("focus", colors["accent"])],
+        )
+        style.configure(
+            "TCombobox", fieldbackground=colors["surface"], foreground=colors["text"],
+            background=colors["surface"], bordercolor=colors["border"], padding=(8, 7),
+            arrowsize=14,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", colors["surface"]), ("disabled", colors["surface_alt"])],
+            foreground=[("readonly", colors["text"]), ("disabled", colors["muted"])],
+            bordercolor=[("focus", colors["accent"])],
+        )
+        style.configure(
+            "Edition.TCombobox", fieldbackground=colors["surface_alt"], background=colors["surface_alt"],
+            bordercolor=colors["border"], lightcolor=colors["surface_alt"], darkcolor=colors["surface_alt"],
+            arrowcolor=colors["accent_pressed"], arrowsize=13, padding=(9, 6), font=("Segoe UI", 9),
+        )
+        style.map(
+            "Edition.TCombobox",
+            fieldbackground=[("disabled", colors["disabled"]), ("readonly", colors["surface_alt"])],
+            background=[("active", colors["accent_soft"])],
+            bordercolor=[("focus", colors["accent"]), ("active", colors["muted"])],
+        )
+        style.configure(
+            "TSeparator", background=colors["border"],
+        )
+        style.configure(
+            "Accent.Horizontal.TProgressbar", background=colors["accent"],
+            troughcolor=colors["progress_track"], bordercolor=colors["progress_track"], lightcolor=colors["accent"],
+            darkcolor=colors["accent"], thickness=8,
+        )
+        self._setup_scrollbars(style)
+
+    def _setup_selection_indicators(self, style: ttk.Style) -> None:
+        """Draw themed indicators while retaining the native control bindings."""
+        colors = self.ui_colors
+        for control in ("Checkbutton", "Radiobutton"):
+            images = []
+            for state in ("idle", "active", "selected", "disabled", "disabled-selected"):
+                disabled = state.startswith("disabled")
+                selected = state.endswith("selected")
+                if disabled:
+                    fill, outline = colors["disabled"], colors["border"]
+                elif selected:
+                    fill = outline = colors["accent"]
+                elif state == "active":
+                    fill, outline = colors["accent_soft"], colors["accent"]
+                else:
+                    fill, outline = colors["surface"], colors["muted"]
+                image = Image.new("RGBA", (66, 54))
+                draw = ImageDraw.Draw(image)
+                bounds = (3, 3, 48, 48)
+                if control == "Checkbutton":
+                    draw.rounded_rectangle(bounds, radius=11, fill=fill, outline=outline, width=4)
+                    if selected:
+                        ink = colors["muted"] if disabled else colors["on_accent"]
+                        draw.line(((13, 26), (22, 35), (38, 17)), fill=ink, width=5, joint="curve")
+                else:
+                    draw.ellipse(bounds, fill=fill, outline=outline, width=4)
+                    if selected:
+                        draw.ellipse((17, 17, 34, 34), fill=colors["muted"] if disabled else colors["on_accent"])
+                images.append(ImageTk.PhotoImage(
+                    image.resize((22, 18), Image.Resampling.LANCZOS), master=self.root,
+                ))
+            self.theme_images[style.theme_use()].extend(images)
+            idle, active, selected, disabled, disabled_selected = images
+            element = f"Flat.{control}.indicator"
+            style.element_create(
+                element, "image", idle, ("disabled selected", disabled_selected),
+                ("disabled", disabled), ("selected", selected), ("active", active), ("focus", active),
+            )
+            name = f"T{control}"
+            style.layout(name, [(f"{control}.padding", {
+                "sticky": "nsew", "children": [
+                    (element, {"side": "left"}),
+                    (f"{control}.focus", {"side": "left", "sticky": "w", "children": [
+                        (f"{control}.label", {"sticky": "nsew"}),
+                    ]}),
+                ],
+            })])
+
+    def _setup_scrollbars(self, style: ttk.Style) -> None:
+        """Keep native scrollbar bindings and style the thumb with fixed caps."""
+        colors = self.ui_colors
+        for orientation in ("Vertical", "Horizontal"):
+            vertical = orientation == "Vertical"
+            element = f"{orientation}.RoundedScrollbar.thumb"
+            variants = []
+            for color in (colors["scroll_thumb"], colors["muted"], colors["accent"]):
+                image = Image.new("RGBA", (42, 72))
+                ImageDraw.Draw(image).rounded_rectangle((9, 0, 32, 71), radius=12, fill=color)
+                image = image.resize((14, 24), Image.Resampling.LANCZOS)
+                if not vertical:
+                    image = image.transpose(Image.Transpose.ROTATE_90)
+                variants.append(ImageTk.PhotoImage(image, master=self.root))
+            self.theme_images[style.theme_use()].extend(variants)
+            normal, hover, pressed = variants
+            style.element_create(
+                element, "image", normal, ("pressed", pressed), ("active", hover),
+                border=(0, 6, 0, 6) if vertical else (6, 0, 6, 0), sticky="nsew",
+            )
+            name = f"{orientation}.TScrollbar"
+            style.configure(
+                name, troughcolor=colors["surface_alt"], bordercolor=colors["surface_alt"],
+                borderwidth=0, troughrelief="flat",
+            )
+            style.layout(name, [(f"{orientation}.Scrollbar.trough", {
+                "sticky": "nsew", "children": [(element, {"sticky": "ns" if vertical else "ew"})],
+            })])
+
+    def _action_icon(
+        self, icon: str, *, foreground: str | None = None,
+    ) -> tuple[ImageTk.PhotoImage, str, ImageTk.PhotoImage]:
+        foreground = foreground or self.ui_colors["accent_pressed"]
+        key = icon, foreground
+        images = self.action_icons.get(key)
+        if images is None:
+            images = (
+                self._draw_action_icon(icon, foreground),
+                self._draw_action_icon(icon, self.ui_colors["muted"]),
+            )
+            self.action_icons[key] = images
+        normal, disabled = images
+        return normal, "disabled", disabled
+
+    def _draw_action_icon(self, icon: str, color: str) -> ImageTk.PhotoImage:
+        image = Image.new("RGBA", (60, 60))
+        draw = ImageDraw.Draw(image)
+        for stroke in ACTION_ICON_STROKES[icon]:
+            points = [((x + 2) * 3, (y + 2) * 3) for x, y in stroke]
+            draw.line(points, fill=color, width=5, joint="curve")
+        return ImageTk.PhotoImage(image.resize((20, 20), Image.Resampling.LANCZOS), master=self.root)
+
+    def _icon_button(
+        self, parent: tk.Misc, icon: str, *, text: str, command: Callable[[], object],
+        style: str = "TButton", state: str = "normal", compound: str = "image",
+    ) -> ttk.Button:
+        foreground_key = "on_accent" if style.endswith("Accent.TButton") else (
+            "error" if style == "Remove.TButton" else "accent_pressed"
+        )
+        button = ttk.Button(
+            parent, text=text, compound=compound, command=command, style=style, state=state,
+        )
+        self._set_action_icon(button, icon, foreground_key)
+        tags = button.bindtags()
+        button.bindtags((tags[0], "DeckAction", *tags[1:]))
+        return button
+
+    def _set_action_icon(
+        self, button: ttk.Button, icon: str, foreground: str = "accent_pressed",
+    ) -> None:
+        self.action_button_icons[button] = icon, foreground
+        button.configure(image=self._action_icon(icon, foreground=self.ui_colors[foreground]))
+
+    def _toggle_theme(self) -> None:
+        self._hide_action_hint()
+        if isinstance(self.open_variant_choice, EditionPicker):
+            self.open_variant_choice.dismiss()
+        self.dark_mode = not self.dark_mode
+        self._setup_styles()
+        colors = self.ui_colors
+
+        for widget, surface in ((self.deck_text, "surface"), (self.log, "surface_alt")):
+            widget.configure(
+                background=colors[surface], foreground=colors["text"],
+                insertbackground=colors["accent"], selectbackground=colors["accent_soft"],
+                selectforeground=colors["text"], highlightbackground=colors["border"],
+                highlightcolor=colors["accent"],
+            )
+        self.preview_canvas.configure(
+            background=colors["surface_alt"], highlightbackground=colors["border"],
+            highlightcolor=colors["border"],
+        )
+        self.preview_canvas.itemconfigure("section-heading", fill=colors["text"])
+        self.preview_canvas.itemconfigure("section-divider", fill=colors["border"])
+
+        self.action_icons.clear()
+        for button, (icon, foreground) in list(self.action_button_icons.items()):
+            if button.winfo_exists():
+                self._set_action_icon(button, icon, foreground)
+        self.preview_type_images.clear()
+        for label, button in self.preview_type_buttons.items():
+            button.configure(image=self._preview_type_image_spec(label))
+        self.theme_button.configure(text="Mode clair" if self.dark_mode else "Mode sombre")
+
+    def _schedule_action_hint(self, event: tk.Event) -> None:
+        self._hide_action_hint()
+        if isinstance(event.widget, ttk.Button):
+            self.action_hint_button = event.widget
+            self.action_hint_job = self.root.after(400, self._show_action_hint)
+
+    def _hide_action_hint(self, event: tk.Event | None = None) -> None:
+        if event is not None and event.widget is not self.action_hint_button:
+            return
+        if self.action_hint_job is not None:
+            self.root.after_cancel(self.action_hint_job)
+            self.action_hint_job = None
+        if self.action_hint is not None:
+            self.action_hint.destroy()
+            self.action_hint = None
+        self.action_hint_button = None
+
+    def _show_action_hint(self) -> None:
+        self.action_hint_job = None
+        button = self.action_hint_button
+        if button is None or not button.winfo_viewable():
+            return
+        parent = button.winfo_toplevel()
+        hint = self.action_hint = tk.Toplevel(parent)
+        hint.withdraw()
+        hint.overrideredirect(True)
+        frame = ttk.Frame(hint, padding=(7, 4), style="Section.TFrame")
+        frame.pack()
+        ttk.Label(frame, text=button.cget("text"), style="Surface.TLabel").pack()
+        hint.update_idletasks()
+        left, top = parent.winfo_rootx(), parent.winfo_rooty()
+        x = max(left, min(button.winfo_rootx(), left + parent.winfo_width() - hint.winfo_reqwidth()))
+        y = button.winfo_rooty() + button.winfo_height() + 5
+        if y + hint.winfo_reqheight() > top + parent.winfo_height():
+            y = button.winfo_rooty() - hint.winfo_reqheight() - 5
+        hint.geometry(f"+{x}+{max(top, y)}")
+        hint.deiconify()
+        hint.lift()
+
+    @staticmethod
+    def _notify_completion() -> None:
+        """Play the Windows unlock sound independently of the desktop UI."""
+        windows = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        if not windows:
+            return
+        sound = Path(windows) / "Media" / "Windows Unlock.wav"
+        try:
+            import winsound
+
+            winsound.PlaySound(str(sound), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+        except (ImportError, RuntimeError):
+            pass
+
+    def _notify_completion_async(self) -> None:
+        threading.Thread(target=self._notify_completion, daemon=True).start()
+
+    def _start_progress(self, message: str, *, phase: str | None = None) -> None:
+        if phase == "Préparation":
+            self.progress_durations.clear()
+        self.progress_phase = phase
+        self.progress.stop()
+        self.progress.configure(mode="indeterminate", maximum=100, value=0)
+        self.progress.start(15)
+        self.progress_started = time.monotonic()
+        self.progress_second = -1
+        self.status.set(message)
+        self._refresh_progress_clock()
+
+    def _set_progress(self, percent: float, message: str) -> None:
+        if str(self.progress.cget("mode")) == "indeterminate":
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+        self.progress.configure(value=max(float(self.progress.cget("value")), percent))
+        self.status.set(message)
+
+    def _end_progress(self, message: str, *, success: bool) -> None:
+        self._set_progress(100 if success else 0, message)
+        if self.progress_phase is not None and self.progress_started is not None:
+            seconds = int(time.monotonic() - self.progress_started)
+            self.progress_durations[self.progress_phase] = self._format_duration(seconds)
+        self.progress_started = None
+        self.progress_phase = None
+        self.progress_clock.set(" · ".join(
+            f"{phase} {duration}" for phase, duration in self.progress_durations.items()
+        ))
+
+    @staticmethod
+    def _format_duration(seconds: int) -> str:
+        minutes, remaining = divmod(seconds, 60)
+        return f"{minutes} min {remaining:02d} s"
+
+    def _refresh_progress_clock(self) -> None:
+        if self.progress_started is None:
+            return
+        seconds = int(time.monotonic() - self.progress_started)
+        if seconds != self.progress_second:
+            self.progress_second = seconds
+            self.progress_clock.set(f"Temps écoulé {self._format_duration(seconds)}")
+
+    def _create_preview_face_widgets(
+        self, container: ttk.Frame, face_count: int
+    ) -> tuple[list[ttk.Label], list[ttk.Label]]:
+        labels: list[ttk.Label] = []
+        captions: list[ttk.Label] = []
+        columns = max(1, face_count)
+        if face_count > 1:
+            for column in range(face_count):
+                container.columnconfigure(column, weight=1, uniform="card-faces")
+        for face_index in range(columns):
+            if face_count > 1:
+                caption = ttk.Label(
+                    container, text=f"Face {face_index + 1}", style="CardMuted.TLabel"
+                )
+                caption.grid(row=0, column=face_index, sticky="ew", padx=2, pady=(0, 3))
+                captions.append(caption)
+                label = ttk.Label(
+                    container, text="Chargement de l’aperçu…", anchor="center",
+                    style="Card.TLabel",
+                )
+                label.grid(row=1, column=face_index, sticky="n", padx=2, pady=(0, 5))
+            else:
+                label = ttk.Label(
+                    container, text="Chargement de l’aperçu…", anchor="center",
+                    width=22, style="Card.TLabel",
+                )
+                label.pack(fill="x", pady=(0, 5))
+            labels.append(label)
+        return labels, captions
+
+    def _apply_face_mode_to_preview(self, item: dict) -> None:
+        """Display only selected faces and size each image for the current mode."""
+        labels = item.get("image_widgets", [])
+        captions = item.get("face_caption_widgets", [])
+        if len(labels) != 2 or len(captions) != 2:
+            return
+        mode = item.get("face_mode", "both")
+        visible = [0, 1] if mode == "both" else [1 if mode == "face2" else 0]
+        container = item["face_container"]
+        for column in range(2):
+            container.columnconfigure(column, weight=0, uniform="")
+            if column not in visible:
+                captions[column].grid_remove()
+                labels[column].grid_remove()
+        for target_column, face_index in enumerate(visible):
+            captions[face_index].grid(
+                row=0, column=target_column, sticky="ew", padx=2, pady=(0, 3)
+            )
+            labels[face_index].grid(
+                row=1, column=target_column, sticky="n", padx=2, pady=(0, 5)
+            )
+            container.columnconfigure(target_column, weight=1, uniform="card-faces")
+            path = item.get("preview_face_paths", {}).get(face_index)
+            if path:
+                self._show_preview(item["kind"], item["grid_index"], face_index, path)
+
+    def _update_face_mode_control(self, item: dict, face_count: int) -> None:
+        """Show a two-face PDF choice only for double-faced printings."""
+        choice = item.get("face_mode_widget")
+        if face_count != 2:
+            if choice is not None:
+                choice.pack_forget()
+            return
+        labels = ("Les deux faces", "Face 1 uniquement", "Face 2 uniquement")
+        modes = ("both", "face1", "face2")
+        if choice is None or not choice.winfo_exists():
+            choice = ttk.Combobox(
+                item["tile"], values=labels, state="readonly", width=30,
+                style="Edition.TCombobox",
+            )
+            choice.bind(
+                "<<ComboboxSelected>>",
+                lambda _event, tile=item["tile"]: self._face_mode_for_tile(tile),
+            )
+            item["face_mode_widget"] = choice
+        mode = item.get("face_mode", "both")
+        choice.current(modes.index(mode) if mode in modes else 0)
+        if not choice.winfo_manager():
+            choice.pack(fill="x", pady=(0, 5), before=item["choice_widget"])
+
+    def _face_mode_changed(self, kind: str, grid_index: int) -> None:
+        item = self._item_for(kind, grid_index)
+        choice = item.get("face_mode_widget")
+        if choice is None:
+            return
+        selected = choice.current()
+        item["face_mode"] = ("both", "face1", "face2")[selected] if selected >= 0 else "both"
+        self._apply_face_mode_to_preview(item)
+        self._queue_item_quality(item)
+
+    def _build(self):
+        outer = ttk.Frame(self.root, padding=18, style="App.TFrame")
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.grid(row=0, column=0, sticky="nsew")
+        self.prep_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
+        self.pdf_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
+        self.notebook.add(self.prep_tab, text="1. Préparation")
+        self.notebook.add(self.pdf_tab, text="2. Génération du PDF")
+        self._build_preparation_tab()
+        self._build_pdf_tab()
+
+        status = ttk.Frame(outer, style="Status.TFrame", padding=(2, 8, 2, 0))
+        status.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        status.columnconfigure(0, weight=1)
+        self.progress = ttk.Progressbar(
+            status, mode="determinate", maximum=100,
+            style="Accent.Horizontal.TProgressbar",
+        )
+        self.progress.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.theme_button = ttk.Button(
+            status, text="Mode clair", command=self._toggle_theme, style="Quiet.TButton",
+        )
+        self.theme_button.grid(row=0, column=2, sticky="e", padx=(12, 0), pady=(0, 4))
+        ttk.Label(status, textvariable=self.status, style="Status.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 4)
+        )
+        ttk.Label(status, textvariable=self.progress_clock, style="Status.TLabel").grid(
+            row=0, column=1, sticky="e", padx=(12, 0), pady=(0, 4)
+        )
+
+    def _build_preparation_tab(self):
+        self.prep_tab.columnconfigure(0, weight=1)
+        self.prep_tab.rowconfigure(1, weight=1)
+        source_section = ttk.Frame(self.prep_tab, style="App.TFrame")
+        source_section.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        source_section.columnconfigure(0, weight=1)
+        source_heading = ttk.Frame(source_section, style="App.TFrame")
+        source_heading.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(
+            source_heading, text="Paramètres de la prochaine préparation", style="SectionTitle.TLabel"
+        ).pack(side="left")
+        self.settings_toggle_button = self._icon_button(
+            source_heading, "up",
+            text="Masquer les paramètres",
+            style="Quiet.TButton",
+            command=lambda: self._set_settings_expanded(not self.settings_content.winfo_manager()),
+        )
+        self.settings_toggle_button.pack(side="right")
+        self.settings_content = ttk.Frame(source_section, style="App.TFrame")
+        self.settings_content.grid(row=1, column=0, sticky="ew")
+        self.settings_content.columnconfigure(0, weight=1)
+        source_fields = ttk.Frame(self.settings_content, padding=12, style="Section.TFrame")
+        source_fields.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        source_fields.columnconfigure(0, weight=1)
+        choices = ttk.Frame(source_fields, style="Surface.TFrame")
+        choices.grid(row=0, column=0, sticky="w", pady=(0, 6))
+        ttk.Radiobutton(choices, text="Decklist à coller", value="decklist", variable=self.mode,
+                        command=self._switch_source).pack(side="left", padx=(0, 18))
+        ttk.Radiobutton(choices, text="URL Moxfield publique", value="moxfield", variable=self.mode,
+                        command=self._switch_source).pack(side="left")
+        self.deck_text = tk.Text(
+            source_fields, height=6, wrap="none", undo=True, font=("Consolas", 10),
+            background=self.ui_colors["surface"], foreground=self.ui_colors["text"],
+            insertbackground=self.ui_colors["accent"],
+            selectbackground=self.ui_colors["accent_soft"],
+            selectforeground=self.ui_colors["text"], relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=self.ui_colors["border"],
+            highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
+        )
+        self.deck_text.grid(row=1, column=0, sticky="ew")
+        self.url_entry = ttk.Entry(source_fields, textvariable=self.moxfield_url)
+        self.url_entry.grid(row=1, column=0, sticky="ew")
+        self.url_entry.grid_remove()
+
+        options = ttk.Frame(self.settings_content, style="Options.TFrame")
+        options.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        ttk.Checkbutton(
+            options, text="Prévisualiser et inclure les tokens associés",
+            variable=self.include_tokens,
+        ).pack(side="left")
+        ttk.Label(options, text="Langues :").pack(side="left", padx=(18, 5))
+        ttk.Checkbutton(options, text="Français", variable=self.language_fr,
+                        command=lambda: self._language_filter_changed(self.language_fr)).pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(options, text="Anglais", variable=self.language_en,
+                        command=lambda: self._language_filter_changed(self.language_en)).pack(side="left")
+        self._icon_button(
+            options, "import", text="Charger un fichier…", command=self._load_deck_file,
+            style="TButton",
+        ).pack(side="right", padx=(8, 0))
+        self.prepare_button = self._icon_button(
+            options, "prepare", text="Préparer les visuels", command=self.prepare,
+            style="Compact.Accent.TButton", compound="left",
+        )
+        self.prepare_button.pack(side="right")
+
+        preview_frame = ttk.LabelFrame(
+            self.prep_tab, text="Aperçu des cartes et des impressions",
+            padding=8, style="TLabelframe",
+        )
+        preview_frame.grid(row=1, column=0, sticky="nsew")
+        preview_frame.rowconfigure(2, weight=1)
+        preview_frame.columnconfigure(0, weight=1)
+        preview_toolbar = ttk.Frame(preview_frame, style="Surface.TFrame")
+        preview_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        self.preview_summary = ttk.Label(
+            preview_toolbar, text="Aucun deck préparé.", style="SurfaceMuted.TLabel"
+        )
+        self.preview_summary.grid(row=1, column=0, columnspan=4, sticky="w", pady=(5, 0))
+        self.preview_search_toggle = self._icon_button(
+            preview_toolbar, "filters-open", text="Masquer la recherche et les filtres", style="Quiet.TButton",
+            command=lambda: self._set_preview_search_expanded(
+                not self.preview_search_bar.winfo_manager()
+            ),
+        )
+        self.preview_search_toggle.grid(row=0, column=0, sticky="w")
+        preview_toolbar.columnconfigure(2, weight=1)
+        self.add_cards_button = self._icon_button(
+            preview_toolbar, "plus", text="Ajouter des cartes", style="Quiet.TButton",
+            command=self._open_add_cards, state="disabled", compound="left",
+        )
+        self.add_cards_button.grid(row=0, column=2, sticky="w", padx=(8, 0))
+        self.preview_search_bar = search_bar = ttk.Frame(preview_frame, style="Surface.TFrame")
+        search_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        search_bar.columnconfigure(1, weight=1)
+        ttk.Label(
+            search_bar, text="Rechercher parmi les visuels :", style="SurfaceMuted.TLabel"
+        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.preview_search_entry = ttk.Entry(
+            search_bar, textvariable=self.preview_search_text
+        )
+        self.preview_search_entry.grid(row=0, column=1, sticky="ew")
+        self.preview_search_result = tk.StringVar(value="Aucun visuel chargé")
+        ttk.Label(
+            search_bar, textvariable=self.preview_search_result, style="SurfaceMuted.TLabel"
+        ).grid(row=0, column=2, sticky="e", padx=(10, 8))
+        self.preview_search_clear = self._icon_button(
+            search_bar, "close", text="Effacer", style="Quiet.TButton",
+            command=lambda: self.preview_search_text.set(""),
+        )
+        self.preview_search_clear.grid(row=0, column=3, sticky="e")
+        columns_control = ttk.Frame(preview_toolbar, style="Surface.TFrame")
+        columns_control.grid(row=0, column=3, sticky="e")
+        ttk.Label(columns_control, text="Cartes par ligne :", style="SurfaceMuted.TLabel").pack(
+            side="left", padx=(0, 7)
+        )
+        self.preview_column_segments = ttk.Frame(columns_control, style="Columns.TFrame")
+        self.preview_column_segments.pack(side="left")
+        for column_count in (3, 4):
+            ttk.Radiobutton(
+                self.preview_column_segments, text=str(column_count), value=column_count,
+                variable=self.preview_columns, command=self._preview_columns_changed,
+                style="Columns.TRadiobutton",
+            ).pack(side="left")
+        self.preview_filters = ttk.Frame(search_bar, style="Preview.TFrame", padding=(7, 4))
+        self.preview_filters.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(5, 0))
+        self.preview_filters.columnconfigure(1, weight=1)
+        ttk.Label(
+            self.preview_filters, text="Types de carte", style="PreviewFilter.TLabel",
+        ).grid(row=0, column=0, sticky="nw", padx=(0, 9), pady=(4, 0))
+        self.preview_tag_bar = ttk.Frame(self.preview_filters, style="Preview.TFrame")
+        self.preview_tag_bar.grid(row=0, column=1, sticky="ew")
+        self.preview_tag_bar.bind("<Configure>", self._layout_preview_type_tags)
+        self.preview_all_types = ttk.Button(
+            self.preview_filters, text="Tout masquer", style="Quiet.TButton",
+            command=self._toggle_all_preview_types,
+        )
+        self.preview_all_types.grid(row=0, column=2, sticky="ne", padx=(8, 0))
+        self.preview_all_types.grid_remove()
+        self.preview_type_hint = ttk.Label(
+            self.preview_tag_bar, text="Les filtres apparaissent après la préparation.",
+            style="PreviewFilter.TLabel",
+        )
+        self.preview_type_hint.grid(row=0, column=0, sticky="w", pady=4)
+        self.preview_review_exit = self._icon_button(
+            preview_toolbar, "back", text="Quitter la vue qualité",
+            command=self._leave_preview_review, style="Quiet.TButton",
+        )
+        self.preview_review_exit.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.preview_review_exit.grid_remove()
+        self.edition_activity = tk.StringVar(value="")
+        ttk.Label(
+            search_bar, textvariable=self.edition_activity, style="SurfaceMuted.TLabel"
+        ).grid(row=2, column=0, columnspan=5, sticky="w")
+        self.preview_canvas_host = ttk.Frame(preview_frame, style="App.TFrame")
+        self.preview_canvas_host.grid(row=2, column=0, sticky="nsew")
+        self.preview_canvas_host.rowconfigure(0, weight=1)
+        self.preview_canvas_host.columnconfigure(0, weight=1)
+        self.preview_canvas = tk.Canvas(
+            self.preview_canvas_host, background=self.ui_colors["surface_alt"],
+            highlightthickness=1, highlightbackground=self.ui_colors["border"],
+            highlightcolor=self.ui_colors["border"], bd=0, yscrollincrement=1,
+        )
+        self.preview_scrollbar = ttk.Scrollbar(
+            preview_frame, orient="vertical", command=self.preview_canvas.yview
+        )
+        self.preview_canvas.configure(yscrollcommand=self._on_preview_yview)
+        self.preview_canvas.grid(row=0, column=0, sticky="nsew")
+        self.preview_scrollbar.grid(row=2, column=1, sticky="ns")
+        self.preview_horizontal_scrollbar = ttk.Scrollbar(
+            preview_frame, orient="horizontal", command=self.preview_canvas.xview
+        )
+        self.preview_canvas.configure(
+            xscrollcommand=self.preview_horizontal_scrollbar.set
+        )
+        self.preview_horizontal_scrollbar.grid(
+            row=3, column=0, sticky="ew"
+        )
+        self.preview_horizontal_scrollbar.grid_remove()
+        # Card windows stay virtualized inside the canvas. The sticky heading
+        # is a sibling overlay, so embedded card widgets cannot cover it.
+        self.preview_grid = self.preview_canvas
+        self.preview_tile_windows: dict[ttk.Frame, int] = {}
+        self.preview_sticky_frame = ttk.Frame(
+            self.preview_canvas_host, padding=(8, 6), style="Section.TFrame"
+        )
+        self.preview_sticky_label = ttk.Label(
+            self.preview_sticky_frame,
+            font=("Segoe UI", 10, "bold"),
+            style="SectionTitle.TLabel",
+            anchor="w",
+        )
+        self.preview_sticky_label.pack(fill="x")
+        self.preview_sticky_frame.place_forget()
+        self.preview_canvas.bind("<Configure>", self._resize_preview_canvas)
+        self.continue_button = self._icon_button(
+            self.prep_tab, "next", text="Continuer vers la génération PDF",
+            command=lambda: self.notebook.select(self.pdf_tab), state="disabled",
+            style="Compact.Accent.TButton", compound="left",
+        )
+        self.continue_button.grid(row=2, column=0, sticky="e", pady=(8, 0))
+
+    @staticmethod
+    def _normalize_preview_search(value: object) -> str:
+        decomposed = unicodedata.normalize("NFKD", str(value).casefold())
+        without_accents = "".join(char for char in decomposed if not unicodedata.combining(char))
+        return " ".join(re.findall(r"\w+", without_accents, flags=re.UNICODE))
+
+    def _refresh_item_search_cache(self, item: dict) -> None:
+        names = [item.get("name", ""), item.get("input_name", "")]
+        for printing in item.get("candidates") or []:
+            if not isinstance(printing, dict):
+                continue
+            names.extend(
+                printing.get(field, "")
+                for field in (
+                    "name", "printed_name", "printedName", "oracleName",
+                    "oracle_name", "instanceName",
+                )
+            )
+            for face in printing.get("card_faces") or []:
+                if isinstance(face, dict):
+                    names.extend(
+                        face.get(field, "")
+                        for field in ("name", "printed_name", "printedName")
+                    )
+        item["normalized_search_names"] = tuple(
+            self._normalize_preview_search(name) for name in names if name
+        )
+
+    def _preview_item_matches(self, item: dict, query: str) -> bool:
+        if not query:
+            return True
+        normalized = item.get("normalized_search_names")
+        if normalized is None:
+            self._refresh_item_search_cache(item)
+            normalized = item["normalized_search_names"]
+        return any(query in name for name in normalized)
+
+    def _on_preview_search_changed(self, *_args) -> None:
+        if not hasattr(self, "preview_canvas") or not self.preview_canvas.winfo_exists():
+            return
+        if self.preview_search_job is not None:
+            self.root.after_cancel(self.preview_search_job)
+        self.preview_search_job = self.root.after(100, self._apply_preview_search)
+
+    def _apply_preview_search(self) -> None:
+        if self.preview_search_job is not None:
+            self.root.after_cancel(self.preview_search_job)
+            self.preview_search_job = None
+        if not self.preview_canvas.winfo_exists():
+            return
+        self.preview_canvas.yview_moveto(0)
+        self._relayout_preview_grid()
+
+    def _preview_type_badges(self, label: str) -> tuple[ImageTk.PhotoImage, ...]:
+        if label in self.preview_type_images:
+            return self.preview_type_images[label]
+        colors = self.ui_colors
+        scale = 3
+        width, height = 48, 23
+        icon_x, icon_y = (width - 16) / 2, (height - 16) / 2
+        badges = []
+        for background, ink in (
+            (None, colors["muted"]),
+            (colors["accent_soft"], colors["accent_pressed"]),
+            (colors["disabled"], colors["text"]),
+        ):
+            image = Image.new("RGBA", (width * scale, height * scale))
+            draw = ImageDraw.Draw(image)
+            if background:
+                draw.rounded_rectangle(
+                    (0, 0, width * scale - 1, height * scale - 1),
+                    radius=height * scale // 2, fill=background,
+                )
+            for stroke in PREVIEW_TYPE_ICONS[label]:
+                points = [((x + icon_x) * scale, (y + icon_y) * scale) for x, y in stroke]
+                draw.line(points, fill=ink, width=5, joint="curve")
+            badges.append(ImageTk.PhotoImage(
+                image.resize((width, height), Image.Resampling.LANCZOS), master=self.root
+            ))
+        self.preview_type_images[label] = tuple(badges)
+        return self.preview_type_images[label]
+
+    def _preview_type_image_spec(self, label: str) -> tuple[ImageTk.PhotoImage | str, ...]:
+        inactive, active, hover = self._preview_type_badges(label)
+        return inactive, "selected", active, "active", hover, "focus", hover
+
+    def _sync_preview_type_tags(self, labels: list[str]) -> None:
+        buttons = self.preview_type_buttons
+        if list(buttons) != labels:
+            for label in buttons.keys() - set(labels):
+                buttons.pop(label).destroy()
+            for label in labels:
+                if label not in buttons:
+                    buttons[label] = ttk.Button(
+                        self.preview_tag_bar, text=label, style="PreviewType.TButton", compound="top",
+                        image=self._preview_type_image_spec(label),
+                        command=lambda label=label: self._toggle_preview_type(label),
+                    )
+            self.preview_type_buttons = {label: buttons[label] for label in labels}
+            self._layout_preview_type_tags()
+
+        for label, button in self.preview_type_buttons.items():
+            button.state(("!selected",) if label in self.hidden_preview_types else ("selected",))
+        if labels:
+            self.preview_all_types.configure(
+                text="Tout afficher" if self.hidden_preview_types.intersection(labels)
+                else "Tout masquer"
+            )
+            self.preview_all_types.grid()
+        else:
+            self.preview_all_types.grid_remove()
+        if self.preview_review_items is None:
+            self.preview_review_exit.grid_remove()
+        else:
+            self.preview_review_exit.grid()
+
+    def _layout_preview_type_tags(self, _event=None) -> None:
+        if not self.preview_type_buttons:
+            self.preview_type_hint.grid()
+            self.preview_tag_bar.configure(height=0)
+            return
+
+        # Reserve a full row before the first Configure event so place-managed
+        # buttons are visible even when the deck arrives before the window maps.
+        self.preview_type_hint.grid_remove()
+        width = self.preview_tag_bar.winfo_width()
+        if width <= 1:
+            width = max(240, self.preview_filters.winfo_width() - 120)
+        x = y = height = 0
+        for button in self.preview_type_buttons.values():
+            requested = button.winfo_reqwidth()
+            if x and x + requested > width:
+                y += height + 4
+                x = height = 0
+            button.place(x=x, y=y)
+            x += requested + 6
+            height = max(height, button.winfo_reqheight())
+        if int(self.preview_tag_bar.cget("height")) != y + height:
+            self.preview_tag_bar.configure(height=y + height)
+
+    def _toggle_all_preview_types(self) -> None:
+        if self.hidden_preview_types.intersection(self.preview_type_buttons):
+            self.hidden_preview_types.clear()
+        else:
+            self.hidden_preview_types.update(self.preview_type_buttons)
+        self._apply_preview_search()
+
+    def _toggle_preview_type(self, label: str) -> None:
+        self.hidden_preview_types.symmetric_difference_update({label})
+        self._apply_preview_search()
+
+    def _show_preview_review(self, items: list[dict], *, update_findings: bool) -> None:
+        if not items:
+            return
+        if self.preview_review_filters is None:
+            self.preview_review_filters = self.preview_search_text.get(), self.hidden_preview_types.copy()
+        self.preview_review_all = update_findings
+        self.preview_review_items = {id(item) for item in items}
+        self.hidden_preview_types.clear()
+        self.preview_search_text.set("")
+        self._close_quality_details()
+        self.notebook.select(self.prep_tab)
+        self._apply_preview_search()
+
+    def _leave_preview_review(self) -> None:
+        previous = self.preview_review_filters
+        if previous is None:
+            return
+        query, self.hidden_preview_types = previous
+        self.preview_review_filters = None
+        self.preview_review_items = None
+        self.preview_review_all = False
+        self.preview_search_text.set(query)
+        self._apply_preview_search()
+
+    def _set_preview_search_expanded(self, expanded: bool) -> None:
+        if expanded:
+            self.preview_search_bar.grid()
+            self.preview_search_toggle.configure(text="Masquer la recherche et les filtres")
+            self._set_action_icon(self.preview_search_toggle, "filters-open")
+        else:
+            self.preview_search_bar.grid_remove()
+            self.preview_search_toggle.configure(text="Afficher la recherche et les filtres")
+            self._set_action_icon(self.preview_search_toggle, "filters-closed")
+
+    def _preview_columns_changed(self) -> None:
+        if self.preview_canvas.winfo_exists():
+            self._relayout_preview_grid()
+
+    def _configure_preview_choice_width(self, item: dict) -> None:
+        choice = item.get("choice_widget")
+        if choice is None:
+            return
+        if int(self.preview_columns.get()) == 3:
+            choice.configure(width=96)
+            return
+        rect = item.get("virtual_rect")
+        tile_width = int(rect[2]) if rect else 240
+        choice.configure(width=max(18, min(96, (tile_width - 20) // 7)))
+
+    def _estimated_tile_height(self, item: dict) -> int:
+        face_count = len(list(generator.image_candidates(item.get("selected") or {})))
+        height = 438 if face_count < 2 else 486
+        if item.get("warning"):
+            height += 40
+        if face_count == 2:
+            height += 30
+        if item.get("effective_dpi") is not None and item["effective_dpi"] < generator.LOW_RESOLUTION_DPI:
+            height += 58
+        return max(PREVIEW_ROW_ESTIMATE, int(item.get("virtual_height", height)), height)
+
+    def _relayout_preview_grid(self) -> None:
+        """Lay out a lightweight virtual canvas, without visiting offscreen cards."""
+        query = self._normalize_preview_search(self.preview_search_text.get())
+        total_entries = 0
+        visible_entries = 0
+        present_types = []
+        review_items = self.preview_review_items
+        width = max(1, int(self.preview_canvas.winfo_width()))
+        viewport_content_width = max(1, width - 12)
+        column_count = max(1, int(self.preview_columns.get()))
+        column_width = max(
+            PREVIEW_CARD_MIN_WIDTH, viewport_content_width / column_count
+        )
+        content_width = max(1, int(round(column_width * column_count)))
+        self.preview_content_width = content_width
+        y = 10
+
+        for index, section in enumerate(self.preview_layout_sections):
+            entries = [(kind, item) for kind, item in section["entries"]
+                       if preview_quantity_visible(item)]
+            total_entries += len(entries)
+            count = sum(item["quantity"] for _, item in entries)
+            label = section["label"]
+            if entries:
+                present_types.append(label)
+            title = preview_section_heading(label, count)
+            if title != section["title"]:
+                section["title"] = title
+                heading = section["heading"]
+                self.preview_canvas.itemconfigure(heading, text=title)
+                self.preview_section_headers[index] = (heading, title)
+            matching = []
+            if label not in self.hidden_preview_types:
+                matching = [
+                    (kind, item) for kind, item in entries
+                    if (review_items is None or id(item) in review_items)
+                    and self._preview_item_matches(item, query)
+                ]
+            section["matching"] = matching
+            section["visible"] = bool(matching)
+            if not matching:
+                self.preview_canvas.itemconfigure(section["heading"], state="hidden")
+                self.preview_canvas.itemconfigure(section["separator"], state="hidden")
+                section["y"] = None
+                continue
+
+            visible_entries += len(matching)
+            section["y"] = y
+            heading = section["heading"]
+            self.preview_canvas.coords(heading, 12, y + 16)
+            self.preview_canvas.itemconfigure(heading, state="normal")
+            separator = section["separator"]
+            self.preview_canvas.coords(
+                separator, 5, y + 38, content_width + 5, y + 38
+            )
+            self.preview_canvas.itemconfigure(separator, state="normal")
+            y += 46
+
+            row_entries: list[tuple[str, dict, int, int]] = []
+            row_height = 0
+            column = 0
+
+            def finish_row() -> None:
+                nonlocal y, row_entries, row_height, column
+                if not row_entries:
+                    return
+                height = max(PREVIEW_ROW_ESTIMATE, row_height)
+                for row_kind, row_item, row_column, span in row_entries:
+                    row_item["virtual_rect"] = (
+                        int(round(row_column * column_width + 4)),
+                        y,
+                        max(1, int(round(span * column_width - 10))),
+                        height,
+                    )
+                    self._configure_preview_choice_width(row_item)
+                y += height + 10
+                row_entries = []
+                row_height = 0
+                column = 0
+
+            for kind, item in matching:
+                face_count = len(list(generator.image_candidates(item.get("selected") or {})))
+                span = 2 if face_count == 2 else 1
+                if column + span > column_count:
+                    finish_row()
+                row_entries.append((kind, item, column, span))
+                item["virtual_height"] = max(
+                    int(item.get("virtual_height", 0)), self._estimated_tile_height(item)
+                )
+                row_height = max(row_height, int(item["virtual_height"]))
+                item["tile_columnspan"] = span
+                column += span
+                if column == column_count:
+                    finish_row()
+            finish_row()
+            y += 6
+
+        self.preview_content_height = max(y, 1)
+        self.preview_canvas.configure(
+            scrollregion=(0, 0, content_width, self.preview_content_height)
+        )
+        if content_width > viewport_content_width:
+            self.preview_horizontal_scrollbar.grid()
+        else:
+            self.preview_horizontal_scrollbar.grid_remove()
+            self.preview_canvas.xview_moveto(0)
+        self._sync_preview_type_tags(present_types)
+        filtered = bool(query or self.hidden_preview_types or review_items is not None)
+        if self.preview_review_all and not review_items:
+            summary = "Aucun visuel à vérifier"
+        elif filtered:
+            summary = f"{visible_entries} / {total_entries} visuels" if visible_entries else "Aucun résultat"
+            if review_items is not None and visible_entries:
+                summary += " · Vue qualité"
+        else:
+            summary = f"{total_entries} visuels chargés"
+        self.preview_search_result.set(summary)
+        self._schedule_virtual_tile_sync()
+        self._update_sticky_preview_heading()
+
+    def _refresh_preview_scrollregion(self, _event=None):
+        self.preview_canvas.configure(
+            scrollregion=(0, 0, max(1, getattr(
+                              self, "preview_content_width",
+                              self.preview_canvas.winfo_width())),
+                          max(1, getattr(self, "preview_content_height", 1)))
+        )
+        self._schedule_virtual_tile_sync()
+
+    def _resize_preview_canvas(self, _event):
+        self._relayout_preview_grid()
+
+    def _on_preview_yview(self, first: str, last: str):
+        self.preview_scrollbar.set(first, last)
+        self._update_sticky_preview_heading()
+        self._schedule_virtual_tile_sync()
+
+    def _update_sticky_preview_heading(self):
+        if not self.preview_section_headers or not self.preview_canvas.winfo_exists():
+            self.preview_sticky_frame.place_forget()
+            return
+        scroll_top = int(round(float(self.preview_canvas.canvasy(0))))
+        if scroll_top <= 0:
+            self.preview_sticky_frame.place_forget()
+            return
+        headings = [
+            (int(section["y"]), section["title"])
+            for section in self.preview_layout_sections
+            if section.get("visible") and section.get("y") is not None
+        ]
+        title = preview_sticky_title(headings, scroll_top)
+        if title is None:
+            self.preview_sticky_frame.place_forget()
+            return
+        self.preview_sticky_label.configure(text=title)
+        self.preview_sticky_frame.place(x=0, y=0, relwidth=1.0)
+        self.preview_sticky_frame.lift()
+
+    def _schedule_virtual_tile_sync(self, delay: int = 12) -> None:
+        if self.preview_sync_job is None and self.preview_canvas.winfo_exists():
+            self.preview_sync_job = self.root.after(delay, self._sync_virtual_tiles)
+
+    def _relayout_preview_if_ready(self) -> None:
+        canvas = getattr(self, "preview_canvas", None)
+        if canvas is not None and canvas.winfo_exists():
+            self._relayout_preview_grid()
+
+    def _sync_virtual_tiles(self) -> None:
+        self.preview_sync_job = None
+        if not self.preview_canvas.winfo_exists():
+            return
+        top = float(self.preview_canvas.canvasy(0))
+        bottom = top + max(1, self.preview_canvas.winfo_height())
+        overscan = PREVIEW_TILE_OVERSCAN_ROWS * PREVIEW_ROW_ESTIMATE
+        wanted: dict[tuple[str, int], tuple[str, dict]] = {}
+        for section in self.preview_layout_sections:
+            if not section.get("visible"):
+                continue
+            for kind, item in section["matching"]:
+                x, y, width, height = item.get("virtual_rect", (0, 0, 0, 0))
+                if y + height < top - overscan or y > bottom + overscan:
+                    continue
+                key = (kind, int(item["grid_index"]))
+                wanted[key] = (kind, item)
+
+        if self.copy_popup_state:
+            state = self.copy_popup_state
+            wanted[(state["kind"], state["grid_index"])] = (state["kind"], state["item"])
+        if self.open_variant_choice is not None:
+            for key, item in self.preview_active_tiles.items():
+                if item.get("choice_widget") is self.open_variant_choice:
+                    wanted.setdefault(key, (str(item["kind"]), item))
+
+        for key, item in list(self.preview_active_tiles.items()):
+            if key not in wanted:
+                self._release_preview_tile(key, item)
+
+        missing_tiles = []
+        for key, (kind, item) in wanted.items():
+            rect = item.get("virtual_rect")
+            if not rect:
+                continue
+            if self.preview_active_tiles.get(key) is not item:
+                missing_tiles.append((key, kind, item, rect))
+                continue
+            tile = item.get("tile")
+            if tile is not None and tile.winfo_exists():
+                window_id = item.get("canvas_window")
+                if window_id is not None:
+                    self.preview_canvas.coords(window_id, rect[0], rect[1])
+                    self.preview_canvas.itemconfigure(
+                        window_id, width=rect[2], height=rect[3], state="normal"
+                    )
+
+        deadline = time.perf_counter() + PREVIEW_TILE_BIND_BUDGET_MS / 1000
+        deferred = False
+        for tile_index, (key, kind, item, rect) in enumerate(missing_tiles):
+            self._add_preview_tile(kind, item, int(item["grid_index"]))
+            tile = item.get("tile")
+            if tile is not None and tile.winfo_exists():
+                window_id = item.get("canvas_window")
+                if window_id is not None:
+                    self.preview_canvas.coords(window_id, rect[0], rect[1])
+                    self.preview_canvas.itemconfigure(
+                        window_id, width=rect[2], height=rect[3], state="normal"
+                    )
+            if time.perf_counter() >= deadline:
+                deferred = tile_index < len(missing_tiles) - 1
+                break
+        if deferred:
+            self._schedule_virtual_tile_sync(1)
+        # Tile windows can be created after the scroll callback; restack the
+        # sticky section heading last so it remains above every visible card.
+        self._update_sticky_preview_heading()
+
+    def _release_preview_tile(self, key: tuple[str, int], item: dict) -> None:
+        tile = item.get("tile")
+        if tile is None:
+            return
+        self._commit_preview_quantity(item)
+        self.preview_widgets.pop(key, None)
+        for photo_key in [photo_key for photo_key in self.photo_refs if photo_key[:2] == key]:
+            self.photo_refs.pop(photo_key, None)
+        window_id = item.get("canvas_window")
+        if window_id is not None:
+            self.preview_canvas.itemconfigure(window_id, state="hidden")
+        tile.preview_item = None
+        for field in (
+            "choice_widget", "name_entry", "quantity_var", "quantity_plus", "quantity_minus",
+            "copy_choice_button", "remove_button", "image_widgets",
+            "face_caption_widgets", "face_container", "tile", "resolution_label",
+            "scryfall_button", "face_mode_widget", "canvas_window", "edition_status_label",
+        ):
+            item.pop(field, None)
+        self.preview_active_tiles.pop(key, None)
+        self.preview_tile_pool.append(tile)
+
+    def _take_preview_tile(self) -> ttk.Frame:
+        if self.preview_tile_pool:
+            return self.preview_tile_pool.pop()
+        return ttk.Frame(
+            self.preview_canvas, relief="solid", borderwidth=1, padding=7,
+            style="Card.TFrame",
+        )
+
+    def _close_variant_popup(self, choice: ttk.Combobox) -> None:
+        if self.open_variant_choice is choice:
+            self.open_variant_choice = None
+            self._schedule_virtual_tile_sync()
+
+    def _edition_menu_opened(self, choice: EditionPicker, kind: str, index: int):
+        self.open_variant_choice = choice
+        self._hide_copy_zoom()
+        self._schedule_variant_scan(kind, index)
+
+    def _schedule_variant_scan(self, kind: str, index: int) -> None:
+        item = self._item_for(kind, index)
+        if item.get("dpi_scan_started"):
+            return
+
+        def start():
+            try:
+                current = self._item_for(kind, index)
+            except StopIteration:
+                return
+            if current is item:
+                self._scan_variant_dpis(kind, index)
+
+        # Let Tk paint and handle the opening click before queuing the image work.
+        self.root.after(1, start)
+
+    def _on_preview_mousewheel(self, event):
+        canvas = self.preview_canvas
+        if not canvas.winfo_exists() or not canvas.winfo_viewable():
+            return
+
+        # An open edition popup owns the wheel regardless of pointer position.
+        if isinstance(self.open_variant_choice, EditionPicker):
+            return self.open_variant_choice.scroll_menu(event)
+        if self.open_variant_choice is not None or self.copy_popup_state is not None:
+            return
+
+        pointer_x, pointer_y = self.root.winfo_pointerxy()
+        event_widget = getattr(event, "widget", None)
+        if isinstance(event_widget, ttk.Combobox):
+            return
+        try:
+            pointer_widget = self.root.winfo_containing(pointer_x, pointer_y)
+        except tk.TclError:
+            pointer_widget = None
+        if isinstance(pointer_widget, ttk.Combobox):
+            return
+
+        left, top = canvas.winfo_rootx(), canvas.winfo_rooty()
+        if not (left <= pointer_x < left + canvas.winfo_width()
+                and top <= pointer_y < top + canvas.winfo_height()):
+            return
+        if getattr(event, "num", None) == 4:
+            pixels = -60
+        elif getattr(event, "num", None) == 5:
+            pixels = 60
+        else:
+            # Tk reports 120 units per standard Windows wheel notch. Apply
+            # high-resolution deltas immediately and retain half-pixel remainder.
+            accumulated = self.wheel_pixel_remainder - float(event.delta) * 0.5
+            pixels = int(accumulated)
+            self.wheel_pixel_remainder = accumulated - pixels
+        if pixels:
+            canvas.yview_scroll(pixels, "units")
+        return "break"
+
+    def _build_pdf_tab(self):
+        self.pdf_tab.columnconfigure(0, weight=1)
+        self.pdf_tab.rowconfigure(3, weight=1)
+        ttk.Label(self.pdf_tab, text="2. Génération du PDF", style="Heading.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 10))
+        output = ttk.LabelFrame(
+            self.pdf_tab, text="Sortie", padding=12, style="TLabelframe"
+        )
+        output.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        output.columnconfigure(0, weight=1)
+        ttk.Label(output, text="Dossier de sortie", style="Surface.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Entry(output, textvariable=self.output_dir).grid(row=1, column=0, sticky="ew", pady=(3, 0))
+        self._icon_button(
+            output, "folder", text="Choisir le dossier de sortie…", command=self._browse_output, style="TButton"
+        ).grid(
+            row=1, column=1, padx=(8, 0), pady=(3, 0))
+        ttk.Label(
+            output,
+            text="63,5 × 88,9 mm · 9 cartes par page · espace : 0,02 pouce · impression à 100 %.",
+            style="SurfaceMuted.TLabel",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        ttk.Label(output, textvariable=self.quality_status, style="SurfaceMuted.TLabel").grid(
+            row=3, column=0, sticky="w", pady=(8, 0)
+        )
+        self.quality_details = self._icon_button(
+            output, "warning", text="Voir les visuels à vérifier", command=self._open_quality_details,
+            style="Quality.TButton", compound="left",
+        )
+        self.quality_details.grid(row=3, column=1, sticky="e", padx=(8, 0), pady=(8, 0))
+        self.quality_details.grid_remove()
+
+        actions = ttk.Frame(self.pdf_tab, style="App.TFrame")
+        actions.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self.generate_button = self._icon_button(
+            actions, "pdf", text="Générer le PDF", command=self.generate,
+            state="disabled", style="Accent.TButton", compound="left",
+        )
+        self.generate_button.pack(side="left")
+        self.open_pdf_button = self._icon_button(
+            actions, "file-open", text="Ouvrir le PDF", command=self._open_pdf,
+            state="disabled", style="TButton",
+        )
+        self.open_pdf_button.pack(side="left", padx=(8, 0))
+        self.open_folder_button = self._icon_button(
+            actions, "folder-open", text="Ouvrir le dossier", command=self._open_folder,
+            state="disabled", style="TButton",
+        )
+        self.open_folder_button.pack(side="left", padx=(8, 0))
+
+        log_frame = ttk.LabelFrame(
+            self.pdf_tab, text="Journal de génération", padding=10, style="TLabelframe"
+        )
+        log_frame.grid(row=3, column=0, sticky="nsew")
+        log_frame.rowconfigure(0, weight=1)
+        log_frame.columnconfigure(0, weight=1)
+        self.log = tk.Text(
+            log_frame, height=14, wrap="word", state="disabled", font=("Consolas", 9),
+            background=self.ui_colors["surface_alt"], foreground=self.ui_colors["text"],
+            insertbackground=self.ui_colors["accent"], selectbackground=self.ui_colors["accent_soft"],
+            selectforeground=self.ui_colors["text"], relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=self.ui_colors["border"],
+            highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
+        )
+        scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=scrollbar.set)
+        self.log.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+
+    def _set_settings_expanded(self, expanded: bool) -> None:
+        if expanded:
+            self.settings_content.grid()
+            self.settings_toggle_button.configure(text="Masquer les paramètres")
+            self._set_action_icon(self.settings_toggle_button, "up")
+        else:
+            self.settings_content.grid_remove()
+            self.settings_toggle_button.configure(text="Afficher les paramètres")
+            self._set_action_icon(self.settings_toggle_button, "down")
+
+    def _switch_source(self):
+        if self.mode.get() == "decklist":
+            self.url_entry.grid_remove()
+            self.deck_text.grid()
+        else:
+            self.deck_text.grid_remove()
+            self.url_entry.grid()
+
+    def _load_deck_file(self):
+        path = filedialog.askopenfilename(
+            title="Charger une decklist", initialdir=str(BASE_DIR),
+            filetypes=(("Listes de deck", "*.txt *.dek *.dec *.csv"), ("Tous les fichiers", "*.*")))
+        if path:
+            self._set_settings_expanded(True)
+            self.mode.set("decklist")
+            self._switch_source()
+            self.deck_text.delete("1.0", "end")
+            self.deck_text.insert("1.0", Path(path).read_text(encoding="utf-8-sig"))
+
+    def _browse_output(self):
+        path = filedialog.askdirectory(title="Choisir le dossier du PDF",
+                                       initialdir=self.output_dir.get() or str(BASE_DIR))
+        if path:
+            self.output_dir.set(path)
+
+    def _language_filter_changed(self, toggled: tk.BooleanVar):
+        if not self.language_fr.get() and not self.language_en.get():
+            toggled.set(True)
+            self.status.set("Au moins une langue doit rester cochée.")
+
+    def _open_add_cards(self) -> None:
+        if not self._can_add_cards():
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Ajouter des cartes au deck")
+        dialog.transient(self.root)
+        form = ttk.Frame(dialog, padding=16, style="App.TFrame")
+        form.pack(fill="both", expand=True)
+        ttk.Label(
+            form, text="Un nom par ligne. Tu peux préciser une quantité, par exemple « 2 Forêt ».",
+        ).pack(anchor="w", pady=(0, 8))
+        list_input = tk.Text(
+            form, height=8, width=58, wrap="word", undo=True,
+            font="TkDefaultFont", relief="solid", borderwidth=1,
+            background=self.ui_colors["surface"], foreground=self.ui_colors["text"],
+        )
+        list_input.pack(fill="both", expand=True)
+
+        def submit() -> None:
+            source = list_input.get("1.0", "end-1c").strip()
+            if source and self._can_add_cards():
+                dialog.destroy()
+                self._start_add_cards(source)
+
+        actions = ttk.Frame(form, style="App.TFrame")
+        actions.pack(fill="x", pady=(10, 0))
+        self._icon_button(
+            actions, "plus", text="Ajouter", command=submit, compound="left",
+            style="Compact.Accent.TButton",
+        ).pack(side="right")
+        ttk.Button(actions, text="Annuler", command=dialog.destroy).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.bind("<Control-Return>", lambda _event: submit())
+        dialog.grab_set()
+        list_input.focus_set()
+
+    def _can_add_cards(self) -> bool:
+        return (self.prepared and not self.adding_cards and not self.checking_preparation
+                and not self.waiting_export_checks and self.progress_phase != "PDF"
+                and self.process is None)
+
+    def _start_add_cards(self, source: str) -> None:
+        self.adding_cards = True
+        self.prepare_button.configure(state="disabled")
+        self._update_export_buttons()
+        self._start_progress("Lecture des cartes à ajouter…", phase="Ajout")
+        self.worker = threading.Thread(
+            target=self._prepare_worker,
+            args=(source, False, self.prepared_include_tokens, set(self.prepared_languages)),
+            kwargs={"append": True}, daemon=True,
+        )
+        self.worker.start()
+
+    def prepare(self):
+        if self.adding_cards or (self.worker and self.worker.is_alive()):
+            return
+        if self.mode.get() == "moxfield":
+            source = self.moxfield_url.get().strip()
+            if not source.startswith(("https://", "http://")):
+                messagebox.showerror("URL invalide", "Colle une URL complète de deck Moxfield public.")
+                return
+            is_url = True
+        else:
+            source = self.deck_text.get("1.0", "end-1c").strip()
+            if not source:
+                messagebox.showerror("Decklist vide", "Colle une decklist avant de préparer les visuels.")
+                return
+            is_url = False
+        self._set_settings_expanded(False)
+        self.prepared = False
+        self.prepare_button.configure(state="disabled")
+        self._update_export_buttons()
+        self.preview_summary.configure(text="Les visuels apparaissent à mesure qu’ils sont prêts.")
+        self._clear_preview()
+        self._start_progress(
+            "Import du deck Moxfield…" if is_url else "Lecture de la decklist…",
+            phase="Préparation",
+        )
+        self.preparation_loading = True
+        self.quality_enabled = True
+        allowed_languages = {lang for lang, enabled in (("fr", self.language_fr.get()), ("en", self.language_en.get())) if enabled}
+        self.worker = threading.Thread(target=self._prepare_worker,
+                                       args=(source, is_url, self.include_tokens.get(), allowed_languages), daemon=True)
+        self.worker.start()
+
+    def _prepare_worker(self, source: str, is_url: bool, include_tokens: bool,
+                        allowed_languages: set[str], *, append: bool = False):
+        try:
+            if is_url:
+                with requests.Session() as session:
+                    session.headers.update(generator.HEADERS)
+                    parsed = generator.parse_moxfield(source, session, self.api_logger)
+            elif append:
+                parsed = [row for row in generator.parse_list_text(source, allow_bare_names=True)
+                          if row["quantity"] > 0]
+            else:
+                parsed = generator.parse_list_text(source)
+            rows, related = generator.split_token_rows(parsed)
+            if not rows and not (append and include_tokens and related):
+                raise ValueError("Aucune carte n'a été reconnue dans la decklist.")
+            catalog = (self.prepared_catalog if append else None) or generator.GathererCatalog(
+                CACHE_DIR, self.api_logger
+            )
+            indexed_rows = defaultdict(list)
+            for index, row in enumerate(rows):
+                indexed_rows[generator.norm(row["input_name"])].append((index, row))
+            card_total = len(rows)
+            gatherer_total = len(indexed_rows)
+            names = (entries[0][1]["input_name"] for key, entries in indexed_rows.items()
+                     if key not in BASIC_LAND_NAMES and not key.startswith("snow covered "))
+            # Basic lands can fill several pages on their own.
+            groups = (
+                [group for group in batched(names, SCRYFALL_GROUP_SIZE) if len(group) > 1]
+                if gatherer_total >= SCRYFALL_GROUP_SIZE else []
+            )
+            gathered = groups_done = cards_done = 0
+            checking_cards = True
+            progress_lock = threading.Lock()
+            card_end = 73 if include_tokens else 92
+            prefetch_jobs = {}
+
+            def report_cards():
+                # Late batches must not replace the status for the tokens.
+                if not checking_cards:
+                    return
+                group_share = 7 if groups else 0
+                percent = (3 + 12 * gathered / gatherer_total
+                           + (card_end - 15 - group_share) * cards_done / card_total)
+                message = f"Préparation des cartes {cards_done}/{card_total} · Gatherer {gathered}/{gatherer_total}"
+                if groups:
+                    percent += group_share * groups_done / len(groups)
+                    message += f" · Scryfall {groups_done}/{len(groups)} lots"
+                else:
+                    message += " · Vérification Scryfall"
+                self.events.put(("prepare_progress", (percent, message)))
+
+            def prefetch_editions(group):
+                nonlocal groups_done
+                try:
+                    generator.prefetch_scryfall_printings(
+                        group, CACHE_DIR, generator.metadata_session(catalog), self.api_logger,
+                        languages=allowed_languages | ({"en"} if include_tokens else set()),
+                    )
+                finally:
+                    with progress_lock:
+                        groups_done += 1
+                        report_cards()
+
+            def prepare_entry(index, row, printings, gatherer_error):
+                nonlocal cards_done
+                name = next((card.get("oracleName") for card in printings
+                             if card.get("oracleName")), row["input_name"])
+                prefetch = (
+                    prefetch_jobs.get(generator.norm(name))
+                    or prefetch_jobs.get(generator.norm(row["input_name"]))
+                )
+                if prefetch is not None:
+                    try:
+                        prefetch.result()
+                    except OSError as exc:
+                        self.api_logger.write(f"[AVERTISSEMENT] Cache Scryfall ignoré : {exc}")
+                item = self._prepare_card(catalog, row, index, printings, gatherer_error,
+                                          allowed_languages)
+                if not append:
+                    self.events.put(("prepared_item", dict(item)))
+                refs = generator.related_token_refs(
+                    catalog, item["selected"] or {"name": name}, item["candidates"]
+                ) if include_tokens else {}
+                with progress_lock:
+                    cards_done += 1
+                    report_cards()
+                return item, refs
+
+            report_cards()
+            cards = []
+            tokens = []
+            with (
+                ThreadPoolExecutor(max_workers=PREPARATION_WORKERS,
+                                   thread_name_prefix="préparation") as pool,
+                ThreadPoolExecutor(max_workers=2, thread_name_prefix="prélecture-scryfall") as prefetch,
+            ):
+                for group in groups:
+                    work = prefetch.submit(prefetch_editions, group)
+                    for name in group:
+                        prefetch_jobs[generator.norm(name)] = work
+                card_jobs = {}
+                # Keep the source order for token precedence and export.
+                for name, printings, gatherer_error in catalog.iter_printings(
+                    [row["input_name"] for row in rows]
+                ):
+                    with progress_lock:
+                        gathered += 1
+                        report_cards()
+                    for index, row in indexed_rows[generator.norm(name)]:
+                        card_jobs[index] = pool.submit(prepare_entry, index, row, printings, gatherer_error)
+                for index in sorted(card_jobs):
+                    item, refs = card_jobs[index].result()
+                    cards.append(item)
+                    related.extend(refs.values())
+                with progress_lock:
+                    checking_cards = False
+
+                if include_tokens:
+                    exact_ids = dict.fromkeys(ref["scryfall_id"] for ref in related if ref.get("scryfall_id"))
+                    exact_total = len(exact_ids)
+                    self.events.put(("prepare_progress", (
+                        73, f"Identification des tokens · Scryfall 0/{exact_total}" if exact_total else
+                        "Identification des tokens à partir du deck…"
+                    )))
+                    refs_done = 0
+
+                    def lookup_printing(card_id):
+                        nonlocal refs_done
+                        printing = generator.scryfall_card_by_id(
+                            card_id, CACHE_DIR, generator.metadata_session(catalog), self.api_logger)
+                        with progress_lock:
+                            refs_done += 1
+                            self.events.put(("prepare_progress", (73 + 8 * refs_done / exact_total,
+                                f"Identification des tokens · Scryfall {refs_done}/{exact_total}")))
+                        return printing
+
+                    identified = dict(zip(exact_ids, pool.map(lookup_printing, exact_ids), strict=True))
+                    token_refs = generator.resolve_token_refs(related, identified.get)
+                    token_total = len(token_refs)
+                    if token_total:
+                        self.events.put(("prepare_progress", (
+                            81, f"Préparation des tokens 0/{token_total} · Gatherer et Scryfall"
+                        )))
+                    tokens_done = 0
+
+                    def prepare_token(ref):
+                        nonlocal tokens_done
+                        token = self._prepare_token(catalog, ref, allowed_languages)
+                        with progress_lock:
+                            tokens_done += 1
+                            self.events.put(("prepare_progress", (81 + 11 * tokens_done / token_total,
+                                f"Préparation des tokens {tokens_done}/{token_total} · {ref['name']}")))
+                        return token
+
+                    for token in pool.map(prepare_token, token_refs):
+                        tokens.append(token)
+                        if not append:
+                            self.events.put(("prepared_item", dict(token)))
+            self.events.put(("prepare_progress", (92, "Mise en place des aperçus…")))
+            result = {"rows": rows, "cards": cards, "tokens": tokens,
+                      "include_tokens": include_tokens, "languages": sorted(allowed_languages),
+                      "source": source, "is_url": is_url, "catalog": catalog}
+            self.events.put(("cards_added" if append else "prepared", result))
+        except Exception as exc:
+            self.events.put(("add_cards_error" if append else "prepare_error", str(exc)))
+
+    def _prepare_card(self, catalog, row: dict, index: int, printings: list[dict],
+                      gatherer_error: requests.RequestException | None,
+                      allowed_languages: set[str]) -> dict:
+        session = generator.metadata_session(catalog)
+        editions = {card["id"]: card for card in printings if card.get("id")}
+        searched = set()
+        input_name = row["input_name"]
+        search_name = input_name
+        if " // " not in input_name:
+            search_name = next(
+                (card["oracleName"] for card in printings if card.get("oracleName")), input_name
+            )
+        if gatherer_error:
+            self.api_logger.write(
+                f"[AVERTISSEMENT] Recherche initiale Gatherer indisponible pour « {input_name} » : {gatherer_error}"
+            )
+
+        def load_editions(name, languages):
+            for language in ("fr", "en"):
+                if language not in languages or (name, language) in searched:
+                    continue
+                searched.add((name, language))
+                try:
+                    gathered = generator.printings_for_language(catalog, name, language)
+                except requests.RequestException as exc:
+                    self.api_logger.write(
+                        f"[AVERTISSEMENT] Recherche Gatherer {language.upper()} échouée pour « {name} » : {exc}"
+                    )
+                else:
+                    for card in gathered:
+                        editions.setdefault(card["id"], card)
+                try:
+                    scryfall = generator.scryfall_printings_for_name(
+                        name, language, CACHE_DIR, session, self.api_logger
+                    )
+                except requests.RequestException as exc:
+                    self.api_logger.write(
+                        f"[AVERTISSEMENT] Recherche Scryfall {language.upper()} échouée pour « {name} » : {exc}"
+                    )
+                else:
+                    editions.update((card["id"], card) for card in scryfall)
+
+        def complete_localized_lookup(languages):
+            # A pasted French name can resolve through Scryfall even when it
+            # yields no Gatherer match. The exact translated result identifies
+            # the English name needed to list all printings on both sites.
+            canonical = next((
+                card["name"] for card in editions.values()
+                if card.get("name") and card.get("printed_name")
+                and generator.norm(card["printed_name"]) == generator.norm(input_name)
+                and generator.norm(card["name"]) != generator.norm(search_name)
+            ), None)
+            if canonical:
+                load_editions(canonical, languages)
+
+        def printable_in(languages):
+            return gui_candidates(
+                [card for card in editions.values() if generator.has_printable_image(card)], languages
+            )
+
+        load_editions(search_name, allowed_languages)
+        complete_localized_lookup(allowed_languages)
+        candidates = printable_in(allowed_languages)
+        fallback_used = False
+        if not candidates:
+            fallback_languages = {"fr", "en"}
+            load_editions(search_name, fallback_languages)
+            complete_localized_lookup(fallback_languages)
+            candidates = printable_in(allowed_languages)
+            if not candidates:
+                candidates = printable_in(fallback_languages)
+                fallback_used = bool(candidates)
+
+        localized_placeholder_seen = any(generator.is_localized_placeholder(card)
+                                         for card in editions.values())
+        selected, warning = generator.choose_from_printings(candidates) if candidates else (
+            None, "Aucune impression FR/EN avec image disponible dans Gatherer ou Scryfall.")
+        if fallback_used:
+            warning = "Aucune image dans les langues demandées; variantes FR/EN ajoutées en secours."
+        item = {"kind": "card", "index": index, "name": row["input_name"],
+                "quantity": row["quantity"], "board": row.get("board", "mainboard"),
+                "candidates": candidates, "selected": selected, "warning": warning,
+                "localized_placeholder_seen": localized_placeholder_seen}
+        return item
+
+    def _prepare_token(self, catalog, ref: dict, allowed_languages: set[str]) -> dict:
+        candidates = self._token_printings(catalog, ref, allowed_languages)
+        selected, warning = generator.choose_from_printings(candidates)
+        # Preserve the explicit Moxfield printing when its language already won.
+        exact = ref.get("printing")
+        if (selected and ref.get("source") == "Moxfield" and exact
+                and exact.get("lang") == selected.get("lang")
+                and generator.has_printable_image(exact)):
+            selected = exact
+        if selected and selected.get("lang") not in allowed_languages:
+            warning = "Aucun token dans les langues demandées; variantes FR/EN ajoutées en secours."
+        if not selected:
+            warning = "Token identifié, mais aucun visuel FR/EN disponible."
+            self.api_logger.write(f"[AVERTISSEMENT TOKEN] {ref['name']} : {warning}")
+        return {
+            "kind": "token", "board": "token",
+            "name": (selected or {}).get("printed_name") or ref["name"],
+            "search_name": ref["name"], "quantity": ref.get("quantity", 1),
+            "oracle_id": ref.get("oracle_id"), "scryfall_id": ref.get("scryfall_id"),
+            "id": ref.get("id"), "source": ref.get("source"), "printing": exact,
+            "candidates": candidates, "selected": selected, "warning": warning,
+        }
+
+    def _token_printings(self, catalog, ref: dict, languages: set[str]) -> list[dict]:
+        session = generator.metadata_session(catalog)
+        name = ref["name"]
+        exact = ref.get("printing")
+        options = [exact] if exact else []
+
+        def load_editions(requested: set[str]) -> None:
+            oracle = exact.get("oracle_id") if exact else None
+            for language in sorted(requested):
+                try:
+                    gathered = generator.printings_for_language(catalog, name, language)
+                except requests.RequestException as exc:
+                    self.api_logger.write(
+                        f"[AVERTISSEMENT TOKEN] Gatherer {language.upper()} indisponible pour {name} : {exc}"
+                    )
+                else:
+                    options.extend(card for card in gathered if generator.gatherer_token_matches(card, ref))
+                results = generator.scryfall_printings_for_name(
+                    name, language, CACHE_DIR, session, self.api_logger,
+                    oracle_id=oracle, tokens_only=True)
+                options.extend(card for card in results
+                               if generator.is_scryfall_token_printing(card, oracle))
+
+        def available(requested: set[str]) -> list[dict]:
+            distinct = {card["id"]: card for card in options
+                        if card.get("id") and generator.has_printable_image(card)}
+            return gui_candidates(list(distinct.values()), requested)
+
+        load_editions(languages)
+        if ref.get("id"):
+            linked = generator.print_by_id(catalog, ref["id"])
+            if isinstance(linked, dict) and generator.gatherer_token_matches(linked, ref):
+                options.append(linked)
+        selected_languages = available(languages)
+        if not selected_languages:
+            load_editions({"en", "fr"} - languages)
+            selected_languages = available({"en", "fr"})
+        return selected_languages
+
+    def _install_preparation(self, result: dict):
+        if self.preparation_loading:
+            self.preparation_loading = False
+            if self.preparation_layout_job is not None:
+                self.root.after_cancel(self.preparation_layout_job)
+                self.preparation_layout_job = None
+            self.card_items.sort(key=lambda item: item["index"])
+        else:
+            self._clear_preview()
+            self.card_items = result["cards"]
+            self.token_items = result["tokens"]
+        self.prepared_catalog = result.get("catalog")
+        self.rows = result["rows"]
+        self.prepared_include_tokens = result["include_tokens"]
+        self.prepared_languages = frozenset(result["languages"])
+        self._refresh_prepared_sections()
+        if self.preview_search_job is not None:
+            self.root.after_cancel(self.preview_search_job)
+            self.preview_search_job = None
+        copies, token_copies = self._update_preview_summary()
+        self.prepared = True
+        self.prepare_button.configure(state="normal")
+        self.checking_preparation = self.quality_enabled
+        self._update_export_buttons()
+        if self.checking_preparation:
+            self._set_progress(92, "Vérification des visuels sélectionnés…")
+            for item in (*self.card_items, *self.token_items):
+                if item["quantity"] > 0:
+                    self._maybe_search_placeholder_editions(
+                        item["kind"], item["grid_index"], item.get("selected")
+                    )
+            self._schedule_quality_refresh()
+        self._append_log(f"Préparation : {len(self.card_items)} entrées deck, {copies} cartes, {token_copies} tokens prévisualisés.")
+        self.notebook.select(self.prep_tab)
+        if not self.checking_preparation:
+            self._finish_preparation()
+
+    def _install_added_cards(self, result: dict) -> None:
+        def entry_key(row: dict) -> tuple[str, str]:
+            board = row.get("board", "mainboard")
+            return ("commander" if board == "commanders" else board, generator.norm(row["input_name"]))
+
+        entries = {entry_key(row): item for row, item in zip(self.rows, self.card_items, strict=True)}
+        added_copies = 0
+        for row, item in zip(result["rows"], result["cards"], strict=True):
+            added_copies += item["quantity"]
+            key = entry_key(row)
+            existing = entries.get(key)
+            if existing is not None and (existing.get("selected") or not item.get("selected")):
+                self._update_item_quantity(existing, existing["quantity"] + item["quantity"])
+                continue
+            item["index"] = len(self.rows)
+            self.rows.append(row)
+            self.card_items.append(item)
+            entries[key] = item
+
+        known_tokens = {generator.token_selection_key(item) for item in self.token_items}
+        added_tokens = 0
+        for item in result["tokens"]:
+            key = generator.token_selection_key(item)
+            if key in known_tokens:
+                continue
+            known_tokens.add(key)
+            self.token_items.append(item)
+            added_tokens += item["quantity"]
+
+        self.prepared_catalog = result["catalog"]
+        self._refresh_prepared_sections()
+        self._schedule_quality_refresh()
+        self.adding_cards = False
+        self.prepare_button.configure(state="normal")
+        self._update_export_buttons()
+        message = f"Ajout terminé · {added_copies} carte(s) et {added_tokens} nouveau(x) token(s)."
+        self._end_progress(message, success=True)
+        self._append_log(message)
+
+    def _finish_preparation(self) -> None:
+        self.checking_preparation = False
+        self._update_export_buttons()
+        self._end_progress("Préparation terminée. Vérifie les avertissements de résolution.", success=True)
+        self._notify_completion_async()
+
+    def _append_prepared_item(self, item: dict) -> None:
+        if not self.preparation_loading:
+            return
+        items = self.token_items if item["kind"] == "token" else self.card_items
+        items.append(item)
+        if self.preparation_layout_job is None:
+            self.preparation_layout_job = self.root.after(40, self._refresh_prepared_sections)
+
+    def _queue_item_quality(self, item: dict) -> None:
+        if not self.quality_enabled:
+            return
+        for card in selected_printings(item):
+            for uri in print_face_uris(card, item.get("face_mode", "both")):
+                if uri and uri not in self.image_dpis and uri not in self.quality_pending:
+                    self.quality_pending.add(uri)
+                    self.preview_jobs.put(("quality_dpi", self.preview_generation, uri), priority=2)
+        self._schedule_quality_refresh()
+
+    def _record_image_dpi(self, uri: str, dpi: float | None) -> None:
+        self.quality_pending.discard(uri)
+        if dpi is None and self.image_dpis.get(uri) is not None:
+            return  # A successful preview can overtake a separate failed job.
+        self.image_dpis[uri] = dpi
+        self._schedule_quality_refresh()
+
+    def _schedule_quality_refresh(self) -> None:
+        if getattr(self, "quality_enabled", False) and self.quality_job is None:
+            self.quality_job = self.root.after(150, self._refresh_print_quality)
+
+    def _preview_scroll_anchor(self) -> tuple[dict | None, float]:
+        top = float(self.preview_canvas.canvasy(0))
+        if top <= 0:
+            return None, 0
+        for section in self.preview_layout_sections:
+            for _, item in section.get("matching", []):
+                rect = item.get("virtual_rect")
+                if rect and rect[1] + rect[3] > top:
+                    return item, top - rect[1]
+        return None, 0
+
+    def _refresh_prepared_sections(self) -> None:
+        anchor, offset = self._preview_scroll_anchor()
+        self.preparation_layout_job = None
+        self.preview_canvas.delete("preview-section")
+        self.preview_section_headers.clear()
+        self.preview_layout_sections.clear()
+        for title, count, entries in group_preview_sections(self.card_items, self.token_items):
+            section_title = preview_section_heading(title, count)
+            heading = self.preview_canvas.create_text(
+                12, 0, anchor="w", text=section_title, font=("Segoe UI", 10, "bold"),
+                fill=self.ui_colors["text"], tags=("preview-section", "section-heading"),
+            )
+            separator = self.preview_canvas.create_line(
+                5, 0, 5, 0, fill=self.ui_colors["border"],
+                tags=("preview-section", "section-divider"),
+            )
+            self.preview_section_headers.append((heading, section_title))
+            self.preview_layout_sections.append({
+                "heading": heading, "separator": separator, "title": section_title,
+                "label": title, "entries": entries,
+            })
+            for kind, item in entries:
+                item["kind"] = kind
+                key = id(item)
+                index = self.preview_item_indexes.get(key)
+                if index is not None:
+                    continue
+                index = self.preview_item_indexes[key] = len(self.preview_item_indexes)
+                item["grid_index"] = index
+                item.setdefault("face_mode", "both")
+                item["copy_printing_ids"] = copy_printing_ids(
+                    item.get("copy_printing_ids", []),
+                    item.get("selected", {}).get("id") if item.get("selected") else None,
+                    int(item.get("quantity", 1)),
+                )
+                item.setdefault("preview_faces_ready", set())
+                item.setdefault("preview_face_dpi", {})
+                item.setdefault("preview_face_paths", {})
+                item.setdefault("preview_thumbnail_bytes", {})
+                item.setdefault("preview_requested", set())
+                item.setdefault("preview_errors", {})
+                item.setdefault("candidate_dpis", {})
+                item.setdefault("candidate_dpi_errors", set())
+                item.setdefault("candidate_dpi_parts", {})
+                item.setdefault("candidate_face_counts", {})
+                item.setdefault("candidate_dpi_pending", [])
+                item.setdefault("effective_dpi", None)
+                item.setdefault("scryfall_check_started", False)
+                item.setdefault("dpi_scan_started", False)
+                self._refresh_item_search_cache(item)
+                self._queue_item_quality(item)
+        self._relayout_preview_grid()
+        if anchor is not None and any(
+            item is anchor for section in self.preview_layout_sections
+            for _, item in section["matching"]
+        ):
+            top = max(0.0, anchor["virtual_rect"][1] + offset)
+            self.preview_canvas.yview_moveto(top / self.preview_content_height)
+        self._update_preview_summary()
+
+    def _add_preview_tile(
+        self, kind: str, item: dict, grid_index: int,
+        grid_position: tuple[int, int] | None = None, columnspan: int = 1,
+    ):
+        column_count = max(1, int(self.preview_columns.get()))
+        canvas_width = max(1, int(self.preview_canvas.winfo_width()))
+        column_width = max(
+            PREVIEW_CARD_MIN_WIDTH, max(1, canvas_width - 12) / column_count
+        )
+        row, col = grid_position or divmod(grid_index, column_count)
+        tile = self._take_preview_tile()
+        rect = item.get("virtual_rect") or (
+            int(round(col * column_width + 4)), row * PREVIEW_ROW_ESTIMATE + 5,
+            max(1, int(round(columnspan * column_width - 10))),
+            self._estimated_tile_height(item),
+        )
+        window_id = self.preview_tile_windows.get(tile)
+        if window_id is None:
+            window_id = self.preview_canvas.create_window(
+                rect[0], rect[1], window=tile, anchor="nw",
+                width=rect[2], height=rect[3], tags=("preview-card",),
+            )
+            self.preview_tile_windows[tile] = window_id
+        else:
+            self.preview_canvas.coords(window_id, rect[0], rect[1])
+            self.preview_canvas.itemconfigure(
+                window_id, window=tile, width=rect[2], height=rect[3], state="normal"
+            )
+        state = self.preview_tile_states.get(tile)
+        if state is None:
+            state = self._create_preview_tile_state(tile)
+            self.preview_tile_states[tile] = state
+        self._bind_preview_tile(tile, state, kind, item, grid_index, window_id)
+
+    def _create_preview_tile_state(self, tile: ttk.Frame) -> dict:
+        name_entry = ttk.Entry(
+            tile, style="CardName.TEntry", justify="left", font=("Segoe UI", 12, "bold"),
+        )
+        name_entry.configure(state="readonly")
+        name_entry.pack(fill="x", pady=(0, 5))
+
+        face_container = ttk.Frame(tile, style="Card.TFrame")
+        face_container.pack(fill="x")
+        face_labels, face_captions = self._create_preview_face_widgets(face_container, 1)
+
+        choice = EditionPicker(
+            tile, width=96, style="Edition.TCombobox", palette=self.ui_colors,
+            rows=lambda: edition_rows(tile.preview_item),
+            on_open=lambda picker: self._edition_menu_opened(picker, *self._tile_key(tile)),
+            on_close=self._close_variant_popup,
+        )
+        choice.pack(anchor="center")
+        choice.bind("<<ComboboxSelected>>", lambda _event, t=tile: self._tile_variant_selected(t))
+
+        actions = ttk.Frame(tile, style="Surface.TFrame")
+        actions.columnconfigure(4, weight=1)
+        quantity_var = tk.StringVar(value="1")
+        minus = self._icon_button(
+            actions, "minus", text="Retirer un exemplaire", style="Stepper.TButton",
+            command=lambda t=tile: self._change_tile_quantity(t, -1),
+        )
+        minus.grid(row=0, column=0)
+        quantity_entry = ttk.Entry(
+            actions, width=4, justify="center", textvariable=quantity_var, style="Quantity.TEntry",
+        )
+        quantity_entry.grid(row=0, column=1, sticky="ns")
+        for event in ("<FocusOut>", "<Return>"):
+            quantity_entry.bind(event, lambda _event, t=tile: self._change_tile_quantity(t))
+        plus = self._icon_button(
+            actions, "plus", text="Ajouter un exemplaire", style="Stepper.TButton",
+            command=lambda t=tile: self._change_tile_quantity(t, 1),
+        )
+        plus.grid(row=0, column=2)
+        copy_button = self._icon_button(
+            actions, "swap", text="Choisir l’édition", style="Quiet.TButton",
+            command=lambda t=tile: self._open_tile_copy_editions(t),
+        )
+        copy_button.grid(row=0, column=3, padx=(8, 0))
+        remove_button = self._icon_button(
+            actions, "remove", text="Retirer de l’impression…", style="Remove.TButton",
+            command=lambda t=tile: self._remove_tile_copies(t),
+        )
+        remove_button.grid(row=0, column=5, sticky="e", padx=(8, 0))
+        warning_label = ttk.Label(tile, wraplength=290, style="Warning.TLabel")
+        resolution_label = ttk.Label(tile, style="Dpi.TLabel")
+        scryfall_button = self._icon_button(
+            tile, "search", text="Chercher sur Scryfall", style="Quiet.TButton",
+            command=lambda t=tile: self._search_tile_scryfall(t),
+        )
+        return {
+            "name_entry": name_entry,
+            "face_container": face_container,
+            "face_count": 1,
+            "image_widgets": face_labels,
+            "face_caption_widgets": face_captions,
+            "choice_widget": choice,
+            "quantity_var": quantity_var,
+            "quantity_minus": minus,
+            "quantity_plus": plus,
+            "actions": actions,
+            "copy_choice_button": copy_button,
+            "remove_button": remove_button,
+            "warning_label": warning_label,
+            "resolution_label": resolution_label,
+            "scryfall_button": scryfall_button,
+            "face_mode_widget": None,
+            "edition_status_label": ttk.Label(tile, style="CardMuted.TLabel"),
+        }
+
+    def _bind_preview_tile(
+        self, tile: ttk.Frame, state: dict, kind: str, item: dict,
+        grid_index: int, window_id: int,
+    ) -> None:
+        item["kind"] = kind
+        item["grid_index"] = grid_index
+        tile.preview_item = item
+        self.preview_active_tiles[(kind, grid_index)] = item
+
+        item.setdefault("face_mode", "both")
+        item.setdefault("preview_faces_ready", set())
+        item.setdefault("preview_face_dpi", {})
+        item.setdefault("preview_face_paths", {})
+        item.setdefault("preview_thumbnail_bytes", {})
+        item.setdefault("preview_requested", set())
+        item.setdefault("preview_errors", {})
+        item.setdefault("effective_dpi", None)
+        item.setdefault("scryfall_check_started", False)
+        item.setdefault("low_res_followup_started", False)
+        item.setdefault("dpi_scan_started", False)
+        item.setdefault("candidate_dpis", {})
+        item.setdefault("candidate_dpi_errors", set())
+        item.setdefault("candidate_dpi_parts", {})
+        item.setdefault("candidate_face_counts", {})
+        item.setdefault("candidate_dpi_pending", [])
+        item.setdefault("placeholder_search_state", "idle")
+        item["copy_printing_ids"] = copy_printing_ids(
+            item.get("copy_printing_ids", []),
+            item.get("selected", {}).get("id") if item.get("selected") else None,
+            int(item.get("quantity", 1)),
+        )
+
+        name_entry = state["name_entry"]
+        name_entry.configure(state="normal")
+        name_entry.delete(0, "end")
+        name_entry.insert(0, item["name"])
+        name_entry.configure(state="readonly")
+        item["name_entry"] = name_entry
+
+        options = item.get("candidates", [])
+        selected = item.get("selected")
+        selected_index = next(
+            (index for index, card in enumerate(options)
+             if selected and card.get("id") == selected.get("id")),
+            -1,
+        )
+        choice = state["choice_widget"]
+        choice.configure(
+            values=candidate_labels(options, item["candidate_dpis"], item["candidate_dpi_errors"]),
+            state="readonly" if options else "disabled",
+        )
+        if selected_index >= 0:
+            choice.current(selected_index)
+        else:
+            choice.set("")
+        item["choice_widget"] = choice
+        self._configure_preview_choice_width(item)
+
+        face_count = len(list(generator.image_candidates(selected or {})))
+        needed_face_widgets = max(1, face_count)
+        if state["face_count"] != needed_face_widgets:
+            for child in state["face_container"].winfo_children():
+                child.destroy()
+            labels, captions = self._create_preview_face_widgets(
+                state["face_container"], face_count
+            )
+            state["face_count"] = needed_face_widgets
+            state["image_widgets"] = labels
+            state["face_caption_widgets"] = captions
+        image_widgets = state["image_widgets"]
+        for face_index, image_widget in enumerate(image_widgets):
+            error = item.get("preview_errors", {}).get(face_index)
+            image_widget.configure(
+                image=self.missing_card_preview if not options else "",
+                text="" if not options
+                else "Aperçu indisponible" if error
+                else "Chargement de l’aperçu…",
+            )
+        item["image_widgets"] = image_widgets
+        item["face_caption_widgets"] = state["face_caption_widgets"]
+        item["face_container"] = state["face_container"]
+        item["tile"] = tile
+        item["canvas_window"] = window_id
+        item["copy_choice_button"] = state["copy_choice_button"]
+        item["remove_button"] = state["remove_button"]
+        item["resolution_label"] = state["resolution_label"]
+        item["scryfall_button"] = state["scryfall_button"]
+        item["face_mode_widget"] = state.get("face_mode_widget")
+        item["edition_status_label"] = state["edition_status_label"]
+        self._set_tile_edition_activity(item)
+
+        for field in ("quantity_var", "quantity_minus", "quantity_plus"):
+            item[field] = state[field]
+        self._refresh_quantity_controls(item)
+
+        if item.get("warning"):
+            state["warning_label"].configure(text=item["warning"])
+            state["warning_label"].pack(fill="x", pady=(4, 0))
+        else:
+            state["warning_label"].pack_forget()
+        state["resolution_label"].pack_forget()
+        state["scryfall_button"].pack_forget()
+
+        self._update_face_mode_control(item, face_count)
+        state["face_mode_widget"] = item.get("face_mode_widget")
+        self._refresh_copy_controls(item)
+        state["actions"].pack(fill="x", pady=(4, 0))
+        self.preview_widgets[(kind, grid_index)] = (image_widgets, choice)
+        self._apply_face_mode_to_preview(item)
+        if face_count == 1 and item.get("preview_face_paths", {}).get(0):
+            self._show_preview(kind, grid_index, 0, item["preview_face_paths"][0])
+        if item.get("resolution_message"):
+            state["resolution_label"].configure(text=item["resolution_message"])
+            state["resolution_label"].pack(fill="x", pady=(5, 0))
+        if item.get("scryfall_button_visible"):
+            state["scryfall_button"].pack(pady=(4, 0))
+
+        if selected_index >= 0:
+            for face_index in range(face_count):
+                if (face_index not in item.get("preview_errors", {})
+                        and face_index not in item.get("preview_thumbnail_bytes", {})):
+                    self._queue_preview(kind, grid_index, options[selected_index], face_index)
+            self._maybe_search_placeholder_editions(kind, grid_index, selected)
+
+    def _tile_key(self, tile: ttk.Frame) -> tuple[str, int] | None:
+        item = getattr(tile, "preview_item", None)
+        if not isinstance(item, dict):
+            return None
+        return str(item["kind"]), int(item["grid_index"])
+
+    def _tile_variant_selected(self, tile: ttk.Frame) -> None:
+        key = self._tile_key(tile)
+        if key is not None:
+            self._close_variant_popup(tile.preview_item["choice_widget"])
+            self._variant_changed(*key)
+
+    def _change_tile_quantity(self, tile: ttk.Frame, delta: int = 0) -> None:
+        item = getattr(tile, "preview_item", None)
+        if item is not None:
+            self._commit_preview_quantity(item, delta)
+
+    def _open_tile_copy_editions(self, tile: ttk.Frame) -> None:
+        key = self._tile_key(tile)
+        if key is not None:
+            self._open_copy_editions(*key)
+
+    def _remove_tile_copies(self, tile: ttk.Frame) -> None:
+        key = self._tile_key(tile)
+        if key is None:
+            return
+        kind, index = key
+        item = self._item_for(kind, index)
+        self._commit_preview_quantity(item)
+        quantity = int(item["quantity"])
+        if quantity <= 0:
+            return
+        name = item["name"]
+        if quantity == 1:
+            if not messagebox.askyesno(
+                "Retirer de l’impression", f"Retirer « {name} » de l’impression ?",
+                parent=self.root,
+            ):
+                return
+            removed = 1
+        else:
+            removed = simpledialog.askinteger(
+                "Retirer des exemplaires",
+                f"Combien d’exemplaires de « {name} » retirer (1 à {quantity}) ?\n"
+                "Les derniers exemplaires sont retirés en premier.",
+                parent=self.root, initialvalue=1, minvalue=1, maxvalue=quantity,
+            )
+            if removed is None:
+                return
+
+        remaining = quantity - removed
+        self._set_preview_quantity(item, remaining)
+        self._append_log(f"[PRÉPARATION] {removed} exemplaire(s) de « {name} » retiré(s).")
+
+
+    def _face_mode_for_tile(self, tile: ttk.Frame) -> None:
+        key = self._tile_key(tile)
+        if key is not None:
+            self._face_mode_changed(*key)
+
+    def _search_tile_scryfall(self, tile: ttk.Frame) -> None:
+        key = self._tile_key(tile)
+        if key is not None:
+            self._search_scryfall(*key)
+
+    def _item_for(self, kind: str, grid_index: int) -> dict:
+        items = self.card_items if kind == "card" else self.token_items
+        return next(item for item in items if item.get("grid_index") == grid_index)
+
+    def _refresh_copy_controls(self, item: dict):
+        """Refresh the per-copy edition button and any open edition popup."""
+        self._update_copy_choice_button(item)
+        self._refresh_copy_popup_candidates(item)
+
+    def _resize_preview_faces(self, item: dict, face_count: int):
+        container = item["face_container"]
+        for child in container.winfo_children():
+            child.destroy()
+        labels, captions = self._create_preview_face_widgets(container, face_count)
+        if not face_count:
+            labels[0].configure(text="Aucun visuel disponible")
+        item["image_widgets"] = labels
+        item["face_caption_widgets"] = captions
+        state = self.preview_tile_states.get(item["tile"])
+        if state is not None:
+            state["face_count"] = max(1, face_count)
+            state["image_widgets"] = labels
+            state["face_caption_widgets"] = captions
+        self.preview_widgets[(item["kind"], item["grid_index"])] = (labels, item["choice_widget"])
+        self._update_face_mode_control(item, face_count)
+        self._apply_face_mode_to_preview(item)
+        for key in [key for key in self.photo_refs if key[0] == item["kind"] and key[1] == item["grid_index"]]:
+            self.photo_refs.pop(key, None)
+
+    def _variant_changed(
+        self, kind: str, grid_index: int, reset_copy_choices: bool = True
+    ):
+        item = self._item_for(kind, grid_index)
+        selected_index = item["choice_widget"].current()
+        if selected_index < 0:
+            return
+        item["selected"] = item["candidates"][selected_index]
+        if reset_copy_choices:
+            item["copy_printing_ids"] = [
+                item["selected"].get("id", "")
+            ] * int(item.get("quantity", 1))
+        self._update_copy_choice_button(item)
+        item["warning"] = ""
+        item["preview_faces_ready"] = set()
+        item["preview_face_dpi"] = {}
+        item["preview_face_paths"] = {}
+        item["preview_thumbnail_bytes"] = {}
+        item["preview_requested"] = set()
+        item["preview_errors"] = {}
+        item["effective_dpi"] = None
+        item["scryfall_check_started"] = False
+        item["low_res_followup_started"] = False
+        item["resolution_message"] = ""
+        item["scryfall_button_visible"] = False
+        item["virtual_height"] = 0
+        if item.get("resolution_label") is not None:
+            item["resolution_label"].pack_forget()
+        if item.get("scryfall_button") is not None:
+            item["scryfall_button"].pack_forget()
+        face_count = len(list(generator.image_candidates(item["selected"])))
+        self._resize_preview_faces(item, face_count)
+        self._relayout_preview_grid()
+        for face_index in range(face_count):
+            self._queue_preview(kind, grid_index, item["selected"], face_index)
+        self._maybe_search_placeholder_editions(kind, grid_index, item["selected"])
+        self._queue_item_quality(item)
+
+    def _update_copy_choice_button(self, item: dict):
+        button = item.get("copy_choice_button")
+        if button is None:
+            return
+        quantity = int(item.get("quantity", 1))
+        if quantity <= 0 or not item.get("candidates"):
+            button.grid_remove()
+            return
+        label = (
+            "Choisir l’édition" if quantity <= 1
+            else f"Choisir l’édition par exemplaire ({quantity})"
+        )
+        button.configure(text=label)
+        button.grid()
+
+    def _commit_preview_quantity(self, item: dict, delta: int = 0) -> None:
+        variable = item.get("quantity_var")
+        if variable is None:
+            return
+        current = int(item.get("quantity", 1))
+        try:
+            entered = int(variable.get())
+        except (TypeError, ValueError):
+            entered = current
+        quantity = max(0, entered + delta)
+        if item.get("kind") == "token":
+            quantity = min(99, quantity)
+        if quantity == current:
+            if variable.get() != str(current):
+                variable.set(str(current))
+            return
+        self._set_preview_quantity(item, quantity, keep_visible=True)
+
+    def _refresh_quantity_controls(self, item: dict) -> None:
+        quantity = item["quantity"]
+        if (variable := item.get("quantity_var")) is not None:
+            variable.set(str(quantity))
+            item["quantity_minus"].configure(state="normal" if quantity else "disabled")
+            capped = item.get("kind") == "token" and quantity >= 99
+            item["quantity_plus"].configure(state="disabled" if capped else "normal")
+            item["remove_button"].configure(state="normal" if quantity else "disabled")
+
+    def _update_item_quantity(self, item: dict, quantity: int, *, keep_visible: bool = False) -> None:
+        item["quantity"] = quantity
+        # A stepper at zero remains available to re-add the card. The explicit
+        # removal action still hides it, and both paths omit zero from export.
+        item["show_zero_quantity"] = keep_visible and quantity == 0
+        item["copy_printing_ids"] = copy_printing_ids(
+            item.get("copy_printing_ids", []),
+            (item.get("selected") or {}).get("id"),
+            quantity,
+        )
+        self._refresh_quantity_controls(item)
+        self._update_copy_choice_button(item)
+        self._queue_item_quality(item)
+
+    def _set_preview_quantity(self, item: dict, quantity: int, *, keep_visible: bool = False) -> None:
+        self._update_item_quantity(item, quantity, keep_visible=keep_visible)
+        self._update_preview_summary()
+        self._update_export_buttons()
+        if not self._has_printable_items():
+            self.status.set("Aucune carte ni aucun token à imprimer.")
+        elif self.status.get() == "Aucune carte ni aucun token à imprimer.":
+            self.status.set("Quantités d’impression mises à jour.")
+        self._relayout_preview_grid()
+
+    def _update_preview_summary(self) -> tuple[int, int]:
+        cards = [item for item in self.card_items if item["quantity"] > 0]
+        copies = sum(item["quantity"] for item in cards)
+        tokens = sum(item["quantity"] for item in self.token_items)
+        missing = sum(1 for item in cards if not item.get("selected"))
+        warning = f" · {missing} impression(s) introuvable(s)" if missing else ""
+        names = set()
+        for item in cards:
+            selected = item.get("selected") or {}
+            name = selected.get("oracleName") or selected.get("name") or item["name"]
+            reverse = (selected.get("compositeCard") or {}).get("oracleName")
+            if reverse:
+                name = f"{name} // {reverse}"
+            names.add(generator.norm(name))
+        copies_label = "carte" if copies == 1 else "cartes"
+        distinct_label = "carte différente" if len(names) == 1 else "cartes différentes"
+        self.preview_summary.configure(
+            text=f"{copies} {copies_label} hors jetons · {copies + tokens} avec jetons "
+                 f"· {len(names)} {distinct_label}{warning}"
+        )
+        return copies, tokens
+
+    def _has_printable_items(self) -> bool:
+        return any(item["quantity"] > 0 for item in (*self.card_items, *self.token_items))
+
+    def _update_export_buttons(self) -> None:
+        can_export = self.prepared and not self.adding_cards and self._has_printable_items()
+        self.add_cards_button.configure(state="normal" if self._can_add_cards() else "disabled")
+        self.continue_button.configure(state="normal" if can_export else "disabled")
+        self.generate_button.configure(
+            state="normal" if can_export and self.process is None else "disabled"
+        )
+
+    def _schedule_single_preview(self):
+        state = self.copy_popup_state
+        if not state or not state["single"]:
+            return
+        if state.get("resize_job"):
+            self.root.after_cancel(state["resize_job"])
+        def resize():
+            state["resize_job"] = None
+            if self.copy_popup_state is state:
+                self._queue_copy_popup_preview(0)
+        state["resize_job"] = self.root.after(80, resize)
+
+    def _step_copy_popup_edition(self, row_index: int, delta: int) -> None:
+        state = self.copy_popup_state
+        if state is None:
+            return
+        choice = state["rows"][row_index]["choice"]
+        destination = choice.current() + delta
+        if 0 <= destination < len(choice.cget("values")):
+            choice.current(destination)
+            self._queue_copy_popup_preview(row_index)
+
+    @staticmethod
+    def _update_copy_edition_arrows(row: dict) -> None:
+        choice = row["choice"]
+        current = choice.current()
+        count = len(choice.cget("values"))
+        row["previous_edition"].configure(state="normal" if current > 0 else "disabled")
+        row["next_edition"].configure(state="normal" if current + 1 < count else "disabled")
+
+    def _queue_copy_popup_preview(self, row_index: int, purpose: str = "preview"):
+        state = self.copy_popup_state
+        if not state or row_index >= len(state["rows"]):
+            return
+        row = state["rows"][row_index]
+        preview = row["preview"]
+        index = row["choice"].current()
+        if purpose == "preview":
+            self._update_copy_edition_arrows(row)
+        cards = state["item"]["candidates"]
+        card = cards[index] if 0 <= index < len(cards) else {}
+        printing_id = str(card.get("id") or "")
+        if row.get("selected_id") != printing_id:
+            self._hide_copy_zoom()
+            row["selected_id"] = printing_id
+            row["photo"] = None
+            row.pop("render_key", None)
+            preview.configure(image="", text="Chargement de l’aperçu…")
+        face = 1 if (state["item"].get("face_mode") == "face2"
+                     and len(list(generator.image_candidates(card))) == 2) else 0
+        uri = preview_uri(card, face)
+        if purpose == "zoom":
+            photo = row.get("photo")
+            if not photo:
+                return
+            bounds = (photo.width() * PREVIEW_HOVER_ZOOM, photo.height() * PREVIEW_HOVER_ZOOM)
+        elif state["single"]:
+            bounds = (preview.winfo_width() - 4, preview.winfo_height() - 4)
+        else:
+            bounds = (104, 146)
+        key = (printing_id, uri, bounds)
+        if purpose == "preview" and row.get("render_key") == key:
+            return
+        slot = purpose + "_ticket"
+        if row.get(slot):
+            row[slot].set()
+        if not uri:
+            preview.configure(image="", text="Aucun visuel disponible")
+            return
+        if min(bounds) < 1:
+            return
+        if purpose == "preview":
+            row["render_key"] = key
+        ticket = row[slot] = threading.Event()
+        digest = hashlib.sha256(uri.encode("utf-8")).hexdigest()
+        self.preview_jobs.put(("copy_popup_image", state["generation"], row_index, purpose,
+                               ticket, uri, PREVIEW_DIR / f"{digest}.img", bounds))
+
+    def _start_copy_zoom(self, index: int):
+        self._hide_copy_zoom()
+        state = self.copy_popup_state
+        if state and self.hover_zoom_enabled.get() and not state["single"] and not self.open_variant_choice:
+            state["hover_index"] = index
+            self._queue_copy_popup_preview(index, "zoom")
+
+    def _hide_copy_zoom(self):
+        state = self.copy_popup_state
+        if not state:
+            return
+        index = state.pop("hover_index", None)
+        if index is not None:
+            ticket = state["rows"][index].pop("zoom_ticket", None)
+            if ticket:
+                ticket.set()
+        window = state.pop("zoom_window", None)
+        if window:
+            window.destroy()
+        state.pop("zoom_photo", None)
+
+
+    def _open_copy_editions(self, kind: str, grid_index: int):
+        item = self._item_for(kind, grid_index)
+        quantity = int(item.get("quantity", 1))
+        candidates = item.get("candidates", [])
+        if not candidates:
+            return
+        ids = copy_printing_ids(
+            item.get("copy_printing_ids", []),
+            (item.get("selected") or {}).get("id"), quantity,
+        )
+        popup = tk.Toplevel(self.root)
+        popup_title = (
+            f"Choisir l’édition — {item['name']}" if quantity == 1
+            else f"Éditions par exemplaire — {item['name']}"
+        )
+        popup.title(popup_title)
+        popup.transient(self.root)
+        popup.geometry("860x700")
+        popup.minsize(640, 420)
+        outer = ttk.Frame(popup, padding=10)
+        outer.pack(fill="both", expand=True)
+        content = ttk.Frame(outer)
+        content.pack(fill="both", expand=True)
+        if quantity == 1:
+            rows_frame = content
+        else:
+            ttk.Checkbutton(
+                outer, text=f"Agrandir au survol (×{PREVIEW_HOVER_ZOOM})", variable=self.hover_zoom_enabled,
+                command=self._hide_copy_zoom,
+            ).pack(anchor="w")
+            canvas = tk.Canvas(content, highlightthickness=0)
+            scrollbar = ttk.Scrollbar(content, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=scrollbar.set)
+            scrollbar.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            rows_frame = ttk.Frame(canvas)
+            win = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+            rows_frame.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+            canvas.bind("<Configure>", lambda event: canvas.itemconfigure(win, width=event.width))
+
+            def popup_scroll(event):
+                if isinstance(self.open_variant_choice, EditionPicker):
+                    return self.open_variant_choice.scroll_menu(event)
+                self._hide_copy_zoom()
+                steps = -1 if event.num == 4 or event.delta > 0 else 1
+                canvas.yview_scroll(steps, "units")
+                return "break"
+
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                popup.bind(sequence, popup_scroll)
+
+        state = {
+            "window": popup, "generation": object(), "item": item,
+            "kind": kind, "grid_index": grid_index, "rows": [], "single": quantity == 1,
+        }
+        self.copy_popup_state = state
+        labels = candidate_labels(
+            candidates, item.get("candidate_dpis", {}), item.get("candidate_dpi_errors", set())
+        )
+        for copy_index in range(quantity):
+            row_frame = ttk.Frame(rows_frame, padding=(4, 6))
+            row_frame.pack(fill="both" if quantity == 1 else "x", expand=quantity == 1)
+            choice = EditionPicker(
+                row_frame, values=labels, width=24, style="Edition.TCombobox", palette=self.ui_colors,
+                rows=lambda: edition_rows(item),
+                on_open=lambda picker: self._edition_menu_opened(picker, kind, grid_index),
+                on_close=self._close_variant_popup,
+            )
+            preview_panel = ttk.Frame(row_frame)
+            preview_panel.columnconfigure(0, weight=1)
+            preview_panel.rowconfigure(0, weight=1)
+            preview = ttk.Label(preview_panel, text="Chargement de l’aperçu…", anchor="center")
+            preview.grid(row=0, column=0, sticky="nsew")
+            navigation = ttk.Frame(preview_panel)
+            navigation.grid(row=1, column=0, pady=(4, 0))
+            previous_edition = self._icon_button(
+                navigation, "back", text="Édition précédente", style="Quiet.TButton",
+                command=lambda i=copy_index: self._step_copy_popup_edition(i, -1),
+            )
+            previous_edition.pack(side="left", padx=(0, 4))
+            next_edition = self._icon_button(
+                navigation, "next", text="Édition suivante", style="Quiet.TButton",
+                command=lambda i=copy_index: self._step_copy_popup_edition(i, 1),
+            )
+            next_edition.pack(side="left")
+            if quantity == 1:
+                row_frame.columnconfigure(0, weight=1)
+                row_frame.rowconfigure(1, weight=1)
+                choice.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+                preview_panel.grid(row=1, column=0, sticky="nsew")
+                preview.bind("<Configure>", lambda _: self._schedule_single_preview())
+            else:
+                ttk.Label(row_frame, text=f"Exemplaire {copy_index + 1}").grid(
+                    row=0, column=0, sticky="w", padx=(0, 8))
+                preview_panel.grid(row=0, column=1, padx=(0, 10))
+                choice.grid(row=0, column=2, sticky="ew")
+                row_frame.columnconfigure(2, weight=1)
+                preview.bind("<Enter>", lambda _, i=copy_index: self._start_copy_zoom(i))
+                preview.bind("<Leave>", lambda _: self._hide_copy_zoom())
+            selected_index = next(
+                (index for index, card in enumerate(candidates)
+                 if str(card.get("id", "")) == ids[copy_index]),
+                -1,
+            )
+            if selected_index < 0:
+                selected_index = next(
+                    (index for index, card in enumerate(candidates)
+                     if card.get("id") == (item.get("selected") or {}).get("id")),
+                    0,
+                )
+            choice.current(selected_index)
+            row = {
+                "choice": choice, "preview": preview,
+                "previous_edition": previous_edition, "next_edition": next_edition,
+                "selected_id": str(candidates[selected_index].get("id", "")),
+                "photo": None,
+            }
+            state["rows"].append(row)
+            self._update_copy_edition_arrows(row)
+            choice.bind("<<ComboboxSelected>>",
+                        lambda _, i=copy_index: self._queue_copy_popup_preview(i))
+            if quantity > 1:
+                ttk.Separator(rows_frame, orient="horizontal").pack(fill="x", padx=4)
+                self._queue_copy_popup_preview(copy_index)
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", pady=(8, 0))
+        self._icon_button(
+            buttons, "close", text="Annuler", command=lambda: self._close_copy_popup(False)
+        ).pack(side="right", padx=(6, 0))
+        self._icon_button(
+            buttons, "check", text="Appliquer", style="Accent.TButton",
+            command=lambda: self._close_copy_popup(True)
+        ).pack(side="right")
+        popup.protocol("WM_DELETE_WINDOW", lambda: self._close_copy_popup(False))
+        popup.grab_set()
+        self._schedule_variant_scan(kind, grid_index)
+
+    def _close_copy_popup(self, apply: bool):
+        state = self.copy_popup_state
+        if state is None:
+            return
+        self._hide_copy_zoom()
+        if state.get("resize_job"):
+            self.root.after_cancel(state["resize_job"])
+        for row in state["rows"]:
+            if row.get("preview_ticket"):
+                row["preview_ticket"].set()
+            row["choice"].dismiss()
+        self.copy_popup_state = None
+        item = state["item"]
+        if apply:
+            selected_ids = [str(row["selected_id"]) for row in state["rows"]]
+            if len(selected_ids) == int(item.get("quantity", 1)) and all(selected_ids):
+                item["copy_printing_ids"] = selected_ids
+                first = next(
+                    (index for index, card in enumerate(item["candidates"])
+                     if str(card.get("id", "")) == selected_ids[0]),
+                    -1,
+                )
+                if first >= 0:
+                    item["choice_widget"].current(first)
+                    self._variant_changed(
+                        state["kind"], state["grid_index"], reset_copy_choices=False
+                    )
+                self._update_copy_choice_button(item)
+        window = state["window"]
+        try:
+            window.grab_release()
+            window.destroy()
+        except tk.TclError:
+            pass
+
+    def _refresh_copy_popup_candidates(self, item: dict):
+        state = self.copy_popup_state
+        if state is None or state["item"] is not item:
+            return
+        labels = candidate_labels(
+            item["candidates"], item.get("candidate_dpis", {}), item.get("candidate_dpi_errors", set())
+        )
+        for row in state["rows"]:
+            selected_id = row.get("selected_id", "")
+            choice = row["choice"]
+            choice.configure(values=labels)
+            selected_index = next(
+                (index for index, card in enumerate(item["candidates"])
+                 if str(card.get("id", "")) == selected_id),
+                -1,
+            )
+            if selected_index >= 0:
+                choice.current(selected_index)
+            self._update_copy_edition_arrows(row)
+
+    def _show_copy_popup_preview(self, generation: object, row_index: int, purpose: str,
+                                 ticket: threading.Event, thumbnail: bytes | None, error: str = ""):
+        state = self.copy_popup_state
+        if not state or state["generation"] is not generation or ticket.is_set():
+            return
+        row = state["rows"][row_index]
+        if row.get(purpose + "_ticket") is not ticket:
+            return
+        label = row["preview"]
+        if purpose == "zoom" and (state.get("hover_index") != row_index
+                                  or not self.hover_zoom_enabled.get()):
+            return
+        if error or thumbnail is None:
+            if purpose == "preview":
+                label.configure(image="", text="Aperçu indisponible")
+            return
+        photo = ImageTk.PhotoImage(data=thumbnail, master=label)
+        if purpose == "preview":
+            row["photo"] = photo
+            label.configure(image=photo, text="")
+            if state.get("hover_index") == row_index:
+                self._queue_copy_popup_preview(row_index, "zoom")
+            return
+        window = state.get("zoom_window")
+        if window is None:
+            window = state["zoom_window"] = tk.Toplevel(state["window"])
+            window.withdraw()
+            window.overrideredirect(True)
+            window.transient(state["window"])
+            tk.Label(window, name="image", bd=0, highlightthickness=0).pack()
+        state["zoom_photo"] = photo
+        window.children["image"].configure(image=photo)
+        x = label.winfo_rootx() + label.winfo_width() + 6
+        if x + photo.width() > label.winfo_screenwidth():
+            x = label.winfo_rootx() - photo.width() - 6
+        y = min(label.winfo_rooty(), label.winfo_screenheight() - photo.height())
+        window.geometry(f"+{max(0, x)}+{max(0, y)}")
+        window.deiconify()
+        window.lift()
+
+
+    def _update_edition_activity(self) -> None:
+        if not hasattr(self, "edition_activity"):
+            return
+        pending = sum(item.get("placeholder_search_state") == "running"
+                      for item in (*self.card_items, *self.token_items) if item["quantity"] > 0)
+        self.edition_activity.set(f"Éditions complémentaires en cours · {pending} visuel(s)" if pending else "")
+        for item in self.preview_active_tiles.values():
+            self._set_tile_edition_activity(item)
+
+    def _set_tile_edition_activity(self, item: dict) -> None:
+        label = item.get("edition_status_label")
+        if label is None:
+            return
+        state = item.get("placeholder_search_state")
+        if state in {"running", "failed"}:
+            label.configure(text="Recherche d’éditions FR/EN en cours…"
+                            if state == "running" else "Recherche d’éditions partiellement indisponible")
+            label.pack(fill="x", pady=(3, 0))
+        else:
+            label.pack_forget()
+
+    def _maybe_search_placeholder_editions(self, kind: str, grid_index: int,
+                                           card: dict | None, *, low_resolution=False):
+        if not card or self.preparation_loading:
+            return
+        has_two_faces = (
+            len(card.get("card_faces") or []) > 1
+            or len(list(generator.image_candidates(card))) == 2
+        )
+        has_localized_placeholder = generator.is_localized_placeholder(card)
+        try:
+            item = self._item_for(kind, grid_index)
+        except StopIteration:
+            return
+        has_localized_placeholder |= bool(item.get("localized_placeholder_seen"))
+        warning = str(item.get("warning") or "").casefold()
+        has_no_french_warning = "aucune impression française trouvée" in warning
+        has_single_printing = len(item.get("candidates") or []) == 1
+        if not (
+            has_two_faces or has_localized_placeholder
+            or has_no_french_warning or has_single_printing or low_resolution
+        ):
+            return
+        if item.get("placeholder_search_state") in {"running", "complete", "failed"}:
+            if item.get("placeholder_search_state") == "complete":
+                item["scryfall_check_started"] = True
+            return
+        generation = object()
+        item["placeholder_generation"] = generation
+        item["placeholder_search_state"] = "running"
+        # Search both languages and providers once for every fallback case;
+        # this also prevents a duplicate DPI-triggered Scryfall-only lookup.
+        item["scryfall_check_started"] = True
+        name = (card.get("oracleName") or card.get("oracle_name") or card.get("name")
+                or item.get("name", ""))
+        oracle_id = (item.get("printing") or {}).get("oracle_id") or card.get("oracle_id")
+        reasons = []
+        if has_two_faces:
+            reasons.append("carte à deux faces")
+        if has_localized_placeholder:
+            reasons.append("image localisée indisponible")
+        if has_no_french_warning:
+            reasons.append("aucune impression française trouvée")
+        if has_single_printing:
+            reasons.append("une seule impression disponible")
+        if low_resolution:
+            reasons.append("résolution inférieure à 200 DPI")
+        self._update_edition_activity()
+        reason = " et ".join(reasons)
+        self._append_log(
+            f"[ÉDITIONS] {item['name']} : recherche FR/EN Gatherer et Scryfall ({reason})…")
+        self.edition_jobs.put((self.preview_generation, kind, grid_index, generation, name, oracle_id))
+
+    def _edition_worker(self) -> None:
+        while (job := self.edition_jobs.get()) is not None:
+            if job[0] is self.preview_generation:
+                self._placeholder_editions_worker(*job[1:])
+
+    def _placeholder_editions_worker(self, kind: str, grid_index: int, generation: object,
+                                     name: str, oracle_id: str | None):
+        gatherer_printings = []
+        scryfall_printings = []
+        gatherer_error = ""
+        scryfall_errors = []
+        session = requests.Session()
+        session.headers.update(generator.HEADERS)
+        try:
+            catalog = getattr(self, "prepared_catalog", None)
+            if catalog is None:
+                catalog = generator.GathererCatalog(CACHE_DIR, self.api_logger)
+            session = generator.metadata_session(catalog)
+            gatherer_printings = generator.printings_for_name(catalog, name)
+            gatherer_printings = [card for card in gatherer_printings
+                                  if card.get("lang") in {"fr", "en"} and generator.has_printable_image(card)]
+        except Exception as exc:
+            gatherer_error = str(exc)
+        for language in ("fr", "en"):
+            try:
+                results = generator.scryfall_printings_for_name(
+                    name, language, CACHE_DIR, session, self.api_logger,
+                    oracle_id=oracle_id, tokens_only=kind == "token")
+                results = [card for card in results
+                           if card.get("lang") in {"fr", "en"} and generator.has_printable_image(card)
+                           and (kind != "token" or
+                                generator.is_scryfall_token_printing(card, oracle_id))]
+                scryfall_printings.extend(results)
+            except Exception as exc:
+                scryfall_errors.append(f"{language.upper()}: {exc}")
+        self.events.put(("placeholder_editions_ready", (
+            kind, grid_index, generation, gatherer_printings, scryfall_printings,
+            gatherer_error, "; ".join(scryfall_errors))))
+
+    def _add_placeholder_editions(self, kind: str, grid_index: int, generation: object,
+                                  gatherer_printings: list[dict],
+                                  scryfall_printings: list[dict],
+                                  gatherer_error: str, scryfall_error: str):
+        try:
+            item = self._item_for(kind, grid_index)
+        except StopIteration:
+            return
+        if item.get("placeholder_generation") is not generation:
+            return
+        errors = []
+        if gatherer_error:
+            errors.append(f"Gatherer : {gatherer_error}")
+            self.api_logger.write(
+                f"[AVERTISSEMENT] Recherche des éditions Gatherer échouée pour {item['name']} : {gatherer_error}")
+        if scryfall_error:
+            errors.append(f"Scryfall : {scryfall_error}")
+            self.api_logger.write(
+                f"[AVERTISSEMENT] Recherche des éditions Scryfall échouée pour {item['name']} : {scryfall_error}")
+        item["placeholder_search_state"] = "failed" if errors else "complete"
+
+        gatherer_printings = [card for card in gatherer_printings
+                              if card.get("lang") in {"fr", "en"} and generator.has_printable_image(card)
+                              and (kind != "token" or generator.gatherer_token_matches(card, item))]
+        scryfall_printings = [card for card in scryfall_printings
+                              if card.get("lang") in {"fr", "en"} and generator.has_printable_image(card)
+                              and (kind != "token" or generator.gatherer_token_matches(card, item))]
+        known_ids = {card.get("id") for card in item.get("candidates", [])}
+        added_gatherer = []
+        added_scryfall = []
+        for provider, printings, added in (
+                ("Gatherer", gatherer_printings, added_gatherer),
+                ("Scryfall", scryfall_printings, added_scryfall)):
+            for card in printings:
+                card_id = card.get("id")
+                if card_id and card_id not in known_ids:
+                    added.append(card)
+                    known_ids.add(card_id)
+        added = added_gatherer + added_scryfall
+        if added:
+            selected_id = (item.get("selected") or {}).get("id")
+            was_scanned = item.get("dpi_scan_started", False)
+            item["candidates"] = gui_candidates(item.get("candidates", []) + added, {"fr", "en"})
+            self._refresh_item_search_cache(item)
+            item["candidate_dpis"] = {}
+            item["candidate_dpi_errors"] = set()
+            item["candidate_dpi_parts"] = {}
+            item["candidate_face_counts"] = {}
+            item["candidate_dpi_pending"] = []
+            item["dpi_scan_started"] = False
+            item["dpi_scan_token"] = None
+            choice = item.get("choice_widget")
+            if choice is not None:
+                choice.configure(
+                    values=candidate_labels(item["candidates"], item["candidate_dpis"]))
+            selected_index = next((index for index, card in enumerate(item["candidates"])
+                                   if card.get("id") == selected_id), -1)
+            if selected_index >= 0 and choice is not None:
+                choice.current(selected_index)
+            self._refresh_copy_controls(item)
+            self._apply_dpi_highlights(item)
+            if was_scanned:
+                self.root.after_idle(self._scan_variant_dpis, kind, grid_index)
+        else:
+            self._refresh_copy_controls(item)
+        detail = (f"{len(added_gatherer)} Gatherer, {len(added_scryfall)} Scryfall; "
+                  "les éditions déjà présentes sont ignorées.")
+        if errors:
+            detail += " Erreur(s) : " + "; ".join(errors)
+        self._relayout_preview_if_ready()
+        self._update_edition_activity()
+        self._schedule_quality_refresh()
+        self._append_log(f"[ÉDITIONS] {item['name']} : {detail}")
+
+    def _queue_preview(self, kind: str, grid_index: int, card: dict, face_index: int = 0):
+        generation = self.preview_generation
+        uri = preview_uri(card, face_index)
+        try:
+            item = self._item_for(kind, grid_index)
+        except StopIteration:
+            return
+        if face_index in item.get("preview_thumbnail_bytes", {}):
+            return
+        requested = item.setdefault("preview_requested", set())
+        if face_index in requested:
+            return
+        if not uri:
+            self.events.put(("preview_error", (
+                generation, kind, grid_index, face_index, uri, "URI d’aperçu indisponible."
+            )))
+            return
+        requested.add(face_index)
+        digest = hashlib.sha256(uri.encode("utf-8")).hexdigest()
+        path = PREVIEW_DIR / f"{digest}.img"
+        face_count = len(list(generator.image_candidates(card)))
+        self.preview_jobs.put(("image", generation, kind, grid_index, face_index, uri,
+                               path, face_count == 2))
+
+    def _scan_variant_dpis(self, kind: str, grid_index: int):
+        try:
+            item = self._item_for(kind, grid_index)
+        except StopIteration:
+            return
+        if item.get("dpi_scan_started"):
+            return
+        item["dpi_scan_started"] = True
+        scan_token = object()
+        item["dpi_scan_token"] = scan_token
+        item.setdefault("candidate_dpi_parts", {})
+        item.setdefault("candidate_dpis", {})
+        item.setdefault("candidate_dpi_errors", set())
+        item["candidate_face_counts"] = {}
+        item["candidate_dpi_pending"] = []
+        for index, card in enumerate(item.get("candidates", [])):
+            if index in item["candidate_dpis"]:
+                continue
+            faces = list(generator.image_candidates(card))
+            item["candidate_face_counts"][index] = len(faces)
+            parts = item["candidate_dpi_parts"].setdefault(index, {})
+            if not faces:
+                item["candidate_dpi_errors"].add(index)
+            for face in range(len(faces)):
+                if face in parts:
+                    continue
+                uri = preview_uri(card, face)
+                if not uri:
+                    item["candidate_dpi_errors"].add(index)
+                    continue
+                if uri in self.image_dpis:
+                    value = self.image_dpis[uri]
+                    if value is None:
+                        item["candidate_dpi_errors"].add(index)
+                    else:
+                        parts[face] = value
+                    continue
+                item["candidate_dpi_pending"].append((index, face, uri))
+            if parts and len(parts) == len(faces):
+                item["candidate_dpis"][index] = min(parts.values())
+        self._refresh_candidate_labels(item)
+        self._queue_next_candidate_dpi(item, scan_token)
+
+    def _quality_findings(self) -> tuple[list[tuple[dict, float | None, bool]], int]:
+        findings = []
+        pending = 0
+        for item in (*self.card_items, *self.token_items):
+            cards = selected_printings(item)
+            if not cards:
+                if item.get("quantity", 0) > 0:
+                    findings.append((item, None, True))
+                continue
+            mode = item.get("face_mode", "both")
+            uris = {uri for card in cards for uri in print_face_uris(card, mode)}
+            known = [self.image_dpis[uri] for uri in uris if uri in self.image_dpis]
+            scores = [dpi for dpi in known if dpi is not None]
+            dpi = min(scores, default=None)
+            unavailable = None in uris or None in known
+            pending += int(any(uri and uri not in self.image_dpis for uri in uris))
+            if unavailable or (dpi is not None and dpi < generator.LOW_RESOLUTION_DPI):
+                findings.append((item, dpi, unavailable))
+        return findings, pending
+
+    def _format_fallbacks(self, item: dict) -> None:
+        mode = item.get("face_mode", "both")
+        for card in selected_printings(item):
+            key = item["grid_index"], str(card.get("id")), mode
+            if card.get("image_format") or key in self.format_searches:
+                continue
+            faces = list(generator.image_candidates(card))
+            selected_faces = print_face_indexes(card, mode)
+            if any((uri := preview_uri(card, face)) and uri not in self.image_dpis
+                   for face in selected_faces):
+                continue
+            failed_faces = [
+                face for face in selected_faces
+                if (uri := preview_uri(card, face)) in self.image_dpis and self.image_dpis[uri] is None
+            ]
+            if not failed_faces:
+                continue
+            options = [
+                tuple(fmt for fmt in generator.image_formats(faces[face])
+                      if fmt != "png" and faces[face][fmt] != preview_uri(card, face))
+                for face in failed_faces
+            ]
+            if all(options):
+                self.format_searches.add(key)
+                self.preview_jobs.put((
+                    "format_dpi", self.preview_generation, item["kind"], item["grid_index"],
+                    mode, card, failed_faces, options,
+                ), priority=1)
+
+    def _refresh_print_quality(self) -> None:
+        if self.quality_job is not None:
+            self.root.after_cancel(self.quality_job)
+            self.quality_job = None
+        findings, pending = self._quality_findings()
+        low = sum(dpi is not None and dpi < generator.LOW_RESOLUTION_DPI for _, dpi, _ in findings)
+        unavailable = sum(failed for _, _, failed in findings)
+        parts = []
+        if low:
+            parts.append(f"{low} visuel(s) sous 200 DPI")
+        if unavailable:
+            parts.append(f"{unavailable} visuel(s) indisponible(s)")
+        if pending:
+            parts.append(f"{pending} mesure(s) en cours")
+        self.quality_status.set(" · ".join(parts) or "Résolution des visuels sélectionnés vérifiée.")
+        if findings:
+            self.quality_details.grid()
+        else:
+            self.quality_details.grid_remove()
+        self._render_quality_details(findings)
+        if self.preview_review_all:
+            review_items = {id(item) for item, _, _ in findings}
+            if self.preview_review_items != review_items:
+                self.preview_review_items = review_items
+                self._relayout_preview_if_ready()
+        for item, dpi, failed in findings:
+            if "grid_index" not in item:
+                continue  # A newly streamed item will be registered by the next layout.
+            if failed:
+                self._format_fallbacks(item)
+            if failed or (dpi is not None and dpi < generator.LOW_RESOLUTION_DPI):
+                self._maybe_search_placeholder_editions(
+                    item["kind"], item["grid_index"], item.get("selected"), low_resolution=True
+                )
+                self._schedule_variant_scan(item["kind"], item["grid_index"])
+        self._update_edition_activity()
+        if self.checking_preparation or self.waiting_export_checks:
+            self._update_image_check_progress(pending)
+
+    def _update_image_check_progress(self, pending: int) -> None:
+        preparing = self.checking_preparation
+        if pending:
+            total = sum(item["quantity"] > 0 for item in (*self.card_items, *self.token_items))
+            checked = total - pending
+            percent = 92 + 7 * checked / total if preparing else 99 * checked / total
+            message = "Vérification des visuels" if preparing else "Mesure des visuels avant export"
+            self._set_progress(percent, f"{message} · {checked}/{total} contrôlés · {pending} en attente")
+        elif preparing:
+            self._finish_preparation()
+        else:
+            self.waiting_export_checks = False
+            self._update_export_buttons()
+            self._end_progress("Visuels vérifiés. Clique sur « Générer le PDF ».", success=True)
+
+    def _open_quality_details(self) -> None:
+        if self.quality_dialog is not None:
+            self.quality_dialog.lift()
+            return
+        findings, _ = self._quality_findings()
+        dialog = self.quality_dialog = tk.Toplevel(self.root)
+        dialog.title("Résolution des visuels à imprimer")
+        dialog.transient(self.root)
+        results = ttk.Frame(dialog, padding=6, style="App.TFrame")
+        results.pack(fill="both", expand=True)
+        table = ttk.Treeview(results, columns=("dpi", "suggestion"), show="tree headings", height=10)
+        table.heading("#0", text="Carte ou jeton")
+        table.heading("dpi", text="Sélection actuelle")
+        table.heading("suggestion", text="Meilleure variante mesurée")
+        table.column("#0", width=230)
+        table.column("dpi", width=120)
+        table.column("suggestion", width=480)
+        scrollbar = ttk.Scrollbar(results, command=table.yview)
+        table.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        table.pack(side="top", fill="both", expand=True)
+        self.quality_table = table
+
+        def show_card(_event=None) -> None:
+            selection = table.selection()
+            if selection:
+                item = self.quality_dialog_items.get(selection[0])
+                if item is not None:
+                    self._show_preview_review([item], update_findings=False)
+
+        def show_all() -> None:
+            self._show_preview_review(list(self.quality_dialog_items.values()), update_findings=True)
+
+        actions = ttk.Frame(dialog, padding=(6, 0, 6, 6), style="App.TFrame")
+        actions.pack(fill="x")
+        self._icon_button(actions, "card", text="Voir la carte", command=show_card).pack(side="left", padx=(0, 8))
+        self.quality_all_button = self._icon_button(
+            actions, "grid", text="Voir toutes les cartes concernées", command=show_all, style="Quiet.TButton",
+        )
+        self.quality_all_button.pack(side="left")
+        self._icon_button(actions, "close", text="Fermer", command=self._close_quality_details).pack(side="right")
+        self._render_quality_details(findings)
+        table.bind("<Double-Button-1>", show_card)
+        dialog.protocol("WM_DELETE_WINDOW", self._close_quality_details)
+
+    def _close_quality_details(self) -> None:
+        if self.quality_dialog is not None:
+            self.quality_dialog.destroy()
+            self.quality_dialog = None
+        self.quality_table = None
+        self.quality_all_button = None
+        self.quality_dialog_items.clear()
+
+    def _render_quality_details(self, findings: list[tuple[dict, float | None, bool]]) -> None:
+        table = self.quality_table
+        if table is None:
+            return
+        if self.quality_all_button is not None:
+            self.quality_all_button.configure(state="normal" if findings else "disabled")
+        previous = set(table.get_children())
+        self.quality_dialog_items = {str(id(item)): item for item, _, _ in findings}
+        for key in previous - self.quality_dialog_items.keys():
+            table.delete(key)
+        for item, dpi, failed in findings:
+            proposal = recommend_printing(item, dpi if dpi is not None and not failed else 0, self.image_dpis)
+            in_progress = (item.get("dpi_scan_active")
+                           or item.get("placeholder_search_state") == "running")
+            message = "Mesure des variantes en cours" if in_progress else "Aucune meilleure variante mesurée"
+            if proposal:
+                card, measured = proposal
+                message = f"{measured:.0f} DPI · {candidate_label(card)}"
+                if in_progress:
+                    message += " · mesure en cours"
+            values = ("Indisponible" if failed else f"{dpi:.1f} DPI", message)
+            key = str(id(item))
+            if key in previous:
+                table.item(key, values=values)
+            else:
+                table.insert("", "end", iid=key, text=item["name"], values=values)
+
+
+    def _schedule_candidate_labels(self, item: dict) -> None:
+        if item.get("choice_widget") is None and not (
+            self.copy_popup_state and self.copy_popup_state["item"] is item
+        ):
+            return
+        key = id(item)
+        if key in self.candidate_label_jobs:
+            return
+        generation = self.preview_generation
+
+        def refresh() -> None:
+            self.candidate_label_jobs.pop(key, None)
+            if generation is self.preview_generation:
+                self._refresh_candidate_labels(item)
+
+        self.candidate_label_jobs[key] = self.root.after(80, refresh)
+
+    def _refresh_candidate_labels(self, item: dict):
+        choice = item.get("choice_widget")
+        selected_id = (item.get("selected") or {}).get("id")
+        labels = candidate_labels(item.get("candidates", []), item.get("candidate_dpis", {}),
+                                  item.get("candidate_dpi_errors", set()))
+        if choice is not None:
+            choice.configure(values=labels)
+        selected_index = next((index for index, card in enumerate(item.get("candidates", []))
+                               if card.get("id") == selected_id), -1)
+        if selected_index >= 0 and choice is not None:
+            choice.current(selected_index)
+        self._refresh_copy_popup_candidates(item)
+        self._apply_dpi_highlights(item)
+
+    def _queue_next_candidate_dpi(self, item: dict, scan_token):
+        if item.get("dpi_scan_token") is not scan_token:
+            return
+        pending = item.get("candidate_dpi_pending", [])
+        if not pending:
+            item["dpi_scan_active"] = False
+            return
+        item["dpi_scan_active"] = True
+        picker = self.open_variant_choice
+        visible = ()
+        if isinstance(picker, EditionPicker) and (
+            picker is item.get("choice_widget")
+            or (self.copy_popup_state and self.copy_popup_state["item"] is item)
+        ):
+            visible = picker.visible_indices
+        first = next((i for i, (index, _, _) in enumerate(pending) if index in visible), None)
+        index, face, uri = pending.pop(first if first is not None else 0)
+        self.preview_jobs.put(("candidate_dpi", self.preview_generation, item["kind"],
+                               item["grid_index"], scan_token, index, face, uri),
+                              priority=1 if first is not None else 3)
+
+    def _apply_dpi_highlights(self, item: dict):
+        picker = self.open_variant_choice
+        if isinstance(picker, EditionPicker) and (
+            picker is item.get("choice_widget")
+            or (self.copy_popup_state and self.copy_popup_state["item"] is item)
+        ):
+            picker.refresh_menu()
+
+    def _preview_image_lock(self, uri: str) -> threading.Lock:
+        # The same original may be requested by the preview, DPI scan and popup.
+        return self.preview_image_locks[hash(uri) % len(self.preview_image_locks)]
+
+    def _download_preview_file(self, uri: str, path: Path, session: requests.Session) -> bool:
+        # All workers writing this URL share its single resumable .part file.
+        with self._preview_image_lock(uri):
+            if self.preview_jobs.closed:
+                raise RuntimeError("File d’aperçus fermée.")
+            try:
+                current = path.stat()
+            except FileNotFoundError:
+                current = None
+            if current and self.preview_image_stamps.get(uri) == (current.st_mtime_ns, current.st_size):
+                return True
+            error = generator.download_image(uri, path, session, self.api_logger,
+                                             purpose="aperçu", pacer=self.image_requests)
+            if error:
+                raise RuntimeError(error)
+            validated = path.stat()
+            self.preview_image_stamps[uri] = validated.st_mtime_ns, validated.st_size
+            return current is not None
+
+    def _preview_worker(self):
+        session = requests.Session()
+        session.headers.update(generator.HEADERS)
+        try:
+            self._process_preview_jobs(session)
+        finally:
+            session.close()
+
+    def _process_preview_jobs(self, session: requests.Session) -> None:
+        measured = self.preview_measured_dpis
+        while (task := self.preview_jobs.take()) is not None:
+            job = task.arguments
+            try:
+                if job[1] is not self.preview_generation and job[0] != "copy_popup_image":
+                    continue
+                if job[0] == "image":
+                    _, generation, kind, grid_index, face_index, uri, path, has_two_faces = job
+                    self._download_preview_file(uri, path, session)
+                    dpi, standard_thumb, paired_thumb = render_preview_thumbnails(
+                        path, has_two_faces
+                    )
+                    measured[uri] = dpi
+                    self.events.put(("preview_ready", (
+                        generation, kind, grid_index, face_index, str(path),
+                        standard_thumb, paired_thumb, dpi,
+                    )))
+
+                elif job[0] == "copy_popup_image":
+                    _, generation, row_index, purpose, ticket, uri, path, bounds = job
+                    if ticket.is_set():
+                        continue
+                    self._download_preview_file(uri, path, session)
+                    if not ticket.is_set():
+                        thumbnail = render_copy_popup_thumbnail(path, bounds)
+                        self.events.put(("copy_popup_preview_ready", (
+                            generation, row_index, purpose, ticket, thumbnail, "")))
+                elif job[0] == "quality_dpi":
+                    _, generation, uri = job
+                    dpi = self._measure_preview_image(uri, session, measured)
+                    self.events.put(("quality_dpi", (generation, uri, dpi)))
+                elif job[0] == "format_dpi":
+                    _, generation, kind, grid_index, face_mode, card, faces, options = job
+                    self._measure_format_fallbacks(generation, kind, grid_index, face_mode,
+                                                   card, faces, options, session, measured)
+                else:
+                    _, generation, kind, grid_index, scan_token, candidate_index, face_index, uri = job
+                    dpi = self._measure_preview_image(uri, session, measured)
+                    self.events.put(("candidate_dpi", (kind, grid_index, scan_token,
+                                                        candidate_index, face_index, dpi)))
+            except generator.ImageDownloadDeferred as exc:
+                retries = task.retries + int(exc.request_failed)
+                if retries < generator.MAX_REQUEST_ATTEMPTS:
+                    self.preview_jobs.defer(task, exc.retry_at, retries)
+                else:
+                    self._report_preview_job_error(job, str(exc))
+            except Exception as exc:
+                if self.preview_jobs.closed:
+                    return
+                self._report_preview_job_error(job, str(exc))
+
+    def _report_preview_job_error(self, job: tuple[object, ...], error: str) -> None:
+        if job[0] == "image":
+            self.events.put(("preview_error", (*job[1:6], error)))
+        elif job[0] == "copy_popup_image":
+            self.events.put(("copy_popup_preview_ready", (*job[1:5], None, error)))
+        elif job[0] == "quality_dpi":
+            self.events.put(("quality_dpi", (job[1], job[2], None)))
+        elif job[0] == "format_dpi":
+            self.events.put(("log", f"[QUALITÉ] Format de secours indisponible : {error}"))
+        else:
+            self.events.put(("candidate_dpi_error", (*job[2:7], error)))
+
+    def _measure_preview_image(self, uri: str, session: requests.Session,
+                               measured: dict[str, float]) -> float:
+        if uri not in measured:
+            path = generator.preview_image_path(PREVIEW_DIR, uri)
+            self._download_preview_file(uri, path, session)
+            measured[uri] = generator.image_dpi(path)
+        return measured[uri]
+
+    def _measure_format_fallbacks(self, generation: object, kind: str, grid_index: int,
+                                  face_mode: str, card: dict, faces: list[int],
+                                  options: list[tuple[str, ...]], session: requests.Session,
+                                  measured: dict[str, float]) -> None:
+        unavailable = set()
+        for formats in product(*options):
+            if generation is not self.preview_generation:
+                return
+            overrides = dict(zip(map(str, faces), formats, strict=True))
+            variant = "-".join(f"{face}{fmt}" for face, fmt in overrides.items())
+            alternative = dict(card, id=f"{card['id']}#{variant}",
+                               image_format=formats[0] if len(set(formats)) == 1 else "mixed",
+                               image_formats_by_face=overrides)
+            uris = print_face_uris(alternative, face_mode)
+            if None in uris or unavailable.intersection(uris):
+                continue
+            scores = {}
+            for uri in uris:
+                try:
+                    scores[uri] = self._measure_preview_image(uri, session, measured)
+                except generator.ImageDownloadDeferred:
+                    raise
+                except (OSError, RuntimeError):
+                    unavailable.add(uri)
+                    break
+            else:
+                self.events.put(("format_ready", (
+                    generation, kind, grid_index, alternative, scores, face_mode
+                )))
+                return
+
+    def _offer_format_fallback(self, kind: str, grid_index: int,
+                               fallback: dict, scores: dict[str, float], face_mode: str) -> None:
+        try:
+            item = self._item_for(kind, grid_index)
+        except StopIteration:
+            return
+        if any(card.get("id") == fallback["id"] for card in item["candidates"]):
+            return
+        base_id = fallback["id"].rsplit("#", 1)[0]
+        if not any(str(card.get("id")) == base_id for card in item["candidates"]):
+            return
+        index = len(item["candidates"])
+        item["candidates"].append(fallback)
+        # The edition menu lists a full-print DPI. The preflight can score one face separately.
+        if face_mode == "both" or len(list(generator.image_candidates(fallback))) == 1:
+            item.setdefault("candidate_dpis", {})[index] = min(scores.values())
+        self.image_dpis.update(scores)
+        self._refresh_candidate_labels(item)
+        self._schedule_quality_refresh()
+        self._append_log(f"[QUALITÉ] {item['name']} : {candidate_label(fallback)} "
+                         f"disponible à {min(scores.values()):.1f} DPI. Sélection inchangée.")
+
+    def _show_preview(
+        self, kind: str, grid_index: int, face_index: int, path: str,
+        standard_thumb: bytes | None = None, paired_thumb: bytes | None = None,
+        dpi: float | None = None,
+    ):
+        try:
+            item = self._item_for(kind, grid_index)
+        except StopIteration:
+            return
+        current = item.get("selected")
+        if not current:
+            return
+        expected = PREVIEW_DIR / f"{hashlib.sha256((preview_uri(current, face_index) or '').encode('utf-8')).hexdigest()}.img"
+        if expected.resolve() != Path(path).resolve():
+            return
+        item.setdefault("preview_faces_ready", set()).add(face_index)
+        item.setdefault("preview_face_paths", {})[face_index] = path
+        thumbnails = item.setdefault("preview_thumbnail_bytes", {})
+        if standard_thumb is not None:
+            thumbnails[face_index] = (standard_thumb, paired_thumb)
+        face_dpi = dpi if dpi is not None else item.get("preview_face_dpi", {}).get(face_index)
+        if face_dpi is not None:
+            if uri := preview_uri(current, face_index):
+                self._record_image_dpi(uri, face_dpi)
+            item.setdefault("preview_face_dpi", {})[face_index] = face_dpi
+        item.setdefault("preview_requested", set()).discard(face_index)
+        selected_index = next(
+            (index for index, card in enumerate(item.get("candidates", []))
+             if card.get("id") == current.get("id")),
+            -1,
+        )
+        if selected_index >= 0 and face_dpi is not None:
+            parts = item.setdefault("candidate_dpi_parts", {}).setdefault(selected_index, {})
+            parts[face_index] = face_dpi
+            if len(parts) >= len(list(generator.image_candidates(current))):
+                score = min(parts.values())
+                item.setdefault("candidate_dpis", {})[selected_index] = score
+                item.setdefault("candidate_dpi_errors", set()).discard(selected_index)
+                self._refresh_candidate_labels(item)
+        face_count = len(list(generator.image_candidates(current)))
+        key = (kind, grid_index)
+        widgets = self.preview_widgets.get(key, (None, None))[0]
+        if widgets is not None and face_index < len(widgets):
+            widget = widgets[face_index]
+            if widget.winfo_manager():
+                try:
+                    standard, paired = thumbnails.get(face_index, (None, None))
+                    both_faces_visible = face_count == 2 and item.get("face_mode", "both") == "both"
+                    thumbnail = paired if both_faces_visible and paired is not None else standard
+                    if thumbnail is None:
+                        raise ValueError("Miniature non préparée par le worker d’aperçu.")
+                    photo = ImageTk.PhotoImage(data=thumbnail, master=self.root)
+                    self.photo_refs[(kind, grid_index, face_index)] = photo
+                    widget.configure(image=photo, text="")
+                except Exception as exc:
+                    item.setdefault("preview_errors", {})[face_index] = str(exc)
+                    widget.configure(text=f"Aperçu illisible : {exc}")
+        if len(item.get("preview_faces_ready", set())) >= face_count:
+            face_dpis = item.get("preview_face_dpi", {}).values()
+            item["effective_dpi"] = min(face_dpis) if face_dpis else None
+            if item["effective_dpi"] is not None and item["effective_dpi"] < generator.LOW_RESOLUTION_DPI:
+                dpi = item["effective_dpi"]
+                provider = "Scryfall" if current.get("scryfall_uri") else "Gatherer"
+                item["resolution_message"] = (
+                    f"Résolution {provider} : {dpi:.0f} dpi · recherche de toutes les impressions FR/EN"
+                )
+                item["scryfall_button_visible"] = True
+                if item.get("resolution_label") is not None:
+                    item["resolution_label"].configure(text=item["resolution_message"])
+                    item["resolution_label"].pack(fill="x", pady=(5, 0))
+                if item.get("scryfall_button") is not None:
+                    item["scryfall_button"].pack(pady=(4, 0))
+                item["virtual_height"] = max(
+                    int(item.get("virtual_height", 0)), self._estimated_tile_height(item)
+                )
+                if not item.get("low_res_followup_started"):
+                    item["low_res_followup_started"] = True
+                    self._append_log(f"[QUALITÉ] {item['name']} : {dpi:.1f} DPI depuis {provider}.")
+        self._schedule_virtual_tile_sync()
+
+    def _check_scryfall_preview(self, generation: object, kind: str, grid_index: int,
+                                card_id: str, oracle_id: str | None, search_name: str,
+                                allowed_languages: set[str]):
+        session = requests.Session()
+        session.headers.update(generator.HEADERS)
+        try:
+            printings = []
+            for language in sorted(allowed_languages):
+                printings.extend(generator.scryfall_printings_for_name(
+                    search_name, language, CACHE_DIR, session, self.api_logger,
+                    oracle_id=oracle_id, tokens_only=kind == "token"))
+            self.events.put(("scryfall_printings_ready", (
+                generation, kind, grid_index, card_id, printings, allowed_languages
+            )))
+        except Exception as exc:
+            self.events.put(("scryfall_preview_error", (
+                generation, kind, grid_index, card_id, str(exc)
+            )))
+
+    def _add_scryfall_printings(self, kind: str, grid_index: int, card_id: str,
+                                printings: list[dict], allowed_languages: set[str]):
+        try:
+            item = self._item_for(kind, grid_index)
+        except StopIteration:
+            return
+        if not item.get("selected") or item["selected"].get("id") != card_id:
+            return
+        known_ids = {card.get("id") for card in item["candidates"]}
+        added = []
+        for card in printings:
+            if (card.get("lang") in allowed_languages and card.get("id") not in known_ids
+                    and generator.has_printable_image(card)
+                    and (kind != "token" or generator.gatherer_token_matches(card, item))):
+                added.append(card)
+                known_ids.add(card.get("id"))
+        if added:
+            selected_id = item["selected"].get("id")
+            was_scanned = item.get("dpi_scan_started", False)
+            item["candidates"] = gui_candidates(item["candidates"] + added, allowed_languages)
+            self._refresh_item_search_cache(item)
+            item["candidate_dpis"] = {}
+            item["candidate_dpi_errors"] = set()
+            choice = item.get("choice_widget")
+            if choice is not None:
+                choice.configure(values=candidate_labels(item["candidates"], item["candidate_dpis"]))
+            selected_index = next((i for i, card in enumerate(item["candidates"])
+                                   if card.get("id") == selected_id), -1)
+            if selected_index >= 0 and choice is not None:
+                choice.current(selected_index)
+            self._refresh_copy_controls(item)
+            item["candidate_dpi_parts"] = {}
+            item["candidate_face_counts"] = {}
+            item["candidate_dpi_pending"] = []
+            item["dpi_scan_started"] = False
+            item["dpi_scan_token"] = None
+            self._apply_dpi_highlights(item)
+            counts = {lang.upper(): sum(card.get("lang") == lang for card in added)
+                      for lang in sorted(allowed_languages)}
+            summary = ", ".join(f"{lang} {count}" for lang, count in counts.items())
+            provider = "Scryfall"
+            item["resolution_message"] = (
+                f"{provider} : {len(added)} impression(s) ajoutée(s) ({summary}) · "
+                "Gatherer conservé dans la liste"
+            )
+            if item.get("resolution_label") is not None:
+                item["resolution_label"].configure(text=item["resolution_message"])
+                item["resolution_label"].pack(fill="x", pady=(5, 0))
+            self._append_log(f"[Scryfall] {len(added)} impression(s) FR/EN ajoutée(s) pour {item['name']} ({summary}).")
+            if was_scanned:
+                self.root.after_idle(self._scan_variant_dpis, kind, grid_index)
+            self._relayout_preview_if_ready()
+        else:
+            self._append_log(f"[Scryfall] Aucune impression supplémentaire avec image pour {item['name']} dans les langues sélectionnées.")
+
+    def _search_scryfall(self, kind: str, grid_index: int):
+        item = self._item_for(kind, grid_index)
+        card = item.get("selected") or {}
+        name = card.get("oracleName") or item.get("name", "")
+        query = urlencode({"q": f'!"{name}"', "unique": "prints"})
+        url = f"https://scryfall.com/search?{query}"
+        try:
+            opened = webbrowser.open(url, new=2)
+            if opened:
+                self._append_log(f"[Scryfall] Recherche ouverte pour {name}.")
+            else:
+                self._append_log(f"[Scryfall] Impossible d’ouvrir la recherche pour {name}.")
+        except Exception as exc:
+            self._append_log(f"[Scryfall] Erreur d’ouverture de la recherche pour {name} : {exc}")
+
+    def _clear_preview(self):
+        if isinstance(self.open_variant_choice, EditionPicker):
+            self.open_variant_choice.dismiss()
+        self.checking_preparation = False
+        self.waiting_export_checks = False
+        self.prepared_catalog = None
+        self.preview_generation = object()
+        self.preparation_loading = False
+        if self.preparation_layout_job is not None:
+            self.root.after_cancel(self.preparation_layout_job)
+            self.preparation_layout_job = None
+        self.preview_item_indexes.clear()
+        self.quality_enabled = False
+        self.image_dpis.clear()
+        self.quality_pending.clear()
+        self.format_searches.clear()
+        for job in self.candidate_label_jobs.values():
+            self.root.after_cancel(job)
+        self.candidate_label_jobs.clear()
+        if self.quality_job is not None:
+            self.root.after_cancel(self.quality_job)
+            self.quality_job = None
+        self._close_quality_details()
+        self.quality_status.set("Prépare un deck pour contrôler la résolution.")
+        self.edition_activity.set("")
+        self.quality_details.grid_remove()
+        self.hidden_preview_types.clear()
+        self.preview_review_filters = None
+        self.preview_review_items = None
+        self.preview_review_all = False
+        self._sync_preview_type_tags([])
+        self.preview_search_text.set("")
+        if self.preview_search_job is not None:
+            self.root.after_cancel(self.preview_search_job)
+            self.preview_search_job = None
+        if self.preview_sync_job is not None:
+            self.root.after_cancel(self.preview_sync_job)
+            self.preview_sync_job = None
+        self.preview_search_result.set("Aucun visuel chargé")
+        if self.copy_popup_state:
+            self._close_copy_popup(False)
+        tiles = set(self.preview_tile_pool) | {
+            item["tile"] for item in self.preview_active_tiles.values()
+            if item.get("tile") is not None
+        }
+        for tile in tiles:
+            window_id = self.preview_tile_windows.pop(tile, None)
+            if window_id is not None:
+                self.preview_canvas.delete(window_id)
+            self.preview_tile_states.pop(tile, None)
+            if tile.winfo_exists():
+                tile.destroy()
+        self.preview_canvas.delete("preview-section")
+        self.preview_tile_pool.clear()
+        self.preview_active_tiles.clear()
+        self.preview_section_headers.clear()
+        self.preview_layout_sections.clear()
+        self.preview_content_height = 1
+        self.preview_sticky_frame.place_forget()
+        self.preview_widgets.clear()
+        self.photo_refs.clear()
+        self.card_items.clear()
+        self.token_items.clear()
+
+    def generate(self):
+        if (not self.prepared or self.adding_cards or not self._has_printable_items()
+                or self.progress_phase == "PDF"
+                or (self.process and self.process.poll() is None)):
+            return
+        for item in (*self.card_items, *self.token_items):
+            self._commit_preview_quantity(item)
+        if not self._has_printable_items():
+            return
+        active_tokens = [item for item in self.token_items if item["quantity"] > 0]
+        out_text = self.output_dir.get().strip()
+        if not out_text:
+            messagebox.showerror("Dossier manquant", "Choisis un dossier de sortie.")
+            return
+        if self.quality_enabled:
+            self._refresh_print_quality()
+            findings, pending = self._quality_findings()
+            if pending:
+                if not self.checking_preparation and not self.waiting_export_checks:
+                    self.waiting_export_checks = True
+                    self._update_export_buttons()
+                    self._start_progress("Mesure des visuels avant export…")
+                    self._update_image_check_progress(pending)
+                return
+            if findings and not messagebox.askyesno(
+                "Qualité des visuels", self.quality_status.get() +
+                ". Consulte « Voir les visuels à vérifier » pour comparer les éditions.\n\n"
+                "Générer avec les éditions actuellement sélectionnées ?", parent=self.root,
+            ):
+                return
+        out = Path(out_text).expanduser().resolve()
+        prepared_path = CACHE_DIR / "gui_prepared_deck.json"
+        printable = printable_card_entries(self.rows, self.card_items)
+        active_rows = [row for row, _ in printable]
+        active_cards = [item for _, item in printable]
+        prepared_tokens = [
+            dict(
+                name=item.get("search_name") or item["name"], quantity=item["quantity"],
+                oracle_id=item.get("oracle_id"), scryfall_id=item.get("scryfall_id"),
+                id=item.get("id"), source=item.get("source"), printing=item.get("printing"),
+            )
+            for item in active_tokens
+        ]
+
+        selections = {
+            "cards": {str(i): item["selected"]["id"] for i, item in enumerate(active_cards) if item.get("selected")},
+            "tokens": {(item.get("oracle_id") or item["selected"].get("oracle_id")): item["selected"]["id"]
+                       for item in active_tokens if item.get("selected") and (item.get("oracle_id") or item["selected"].get("oracle_id"))},
+            "card_copies": {
+                str(i): copy_printing_ids(
+                    item.get("copy_printing_ids", []),
+                    (item.get("selected") or {}).get("id"),
+                    int(item.get("quantity", 1)),
+                )
+                for i, item in enumerate(active_cards)
+                if item.get("selected")
+            },
+            "token_copies": {
+                generator.token_selection_key(item): copy_printing_ids(
+                    item.get("copy_printing_ids", []),
+                    (item.get("selected") or {}).get("id"),
+                    int(item.get("quantity", 1)),
+                )
+                for item in active_tokens
+                if item.get("selected") and generator.token_selection_key(item)
+            },
+            "token_quantities": {
+                generator.token_selection_key(item): int(item.get("quantity", 1))
+                for item in active_tokens if generator.token_selection_key(item)
+            },
+            "faces": {
+                str(i): item.get("face_mode", "both")
+                for i, item in enumerate(active_cards)
+                if item.get("selected")
+                and len(list(generator.image_candidates(item["selected"]))) == 2
+            },
+            "token_faces": {(item.get("oracle_id") or item["selected"].get("oracle_id")): item.get("face_mode", "both")
+                            for item in active_tokens if item.get("selected")
+                            and len(list(generator.image_candidates(item["selected"]))) == 2
+                            and (item.get("oracle_id") or item["selected"].get("oracle_id"))},
+        }
+        # Preserve the actual Gatherer or Scryfall prints chosen in the GUI,
+        # including variants only found by the expanded language search.
+        selected_ids = {
+            card_id for key in ("card_copies", "token_copies")
+            for copies in selections[key].values() for card_id in copies
+        }
+        selections["printings"] = {
+            card["id"]: card
+            for item in (*active_cards, *active_tokens)
+            for card in item.get("candidates", [])
+            if card.get("id") in selected_ids
+        }
+        selection_path = CACHE_DIR / "gui_selections.json"
+        inputs = (
+            (prepared_path, json.dumps({"rows": active_rows, "tokens": prepared_tokens},
+                                       ensure_ascii=False, indent=2)),
+            (selection_path, json.dumps(selections, ensure_ascii=False, indent=2)),
+        )
+        executable = Path(sys.executable)
+        if sys.platform == "win32" and executable.name.casefold() == "pythonw.exe":
+            executable = executable.with_name("python.exe")
+        command = [str(executable), str(BASE_DIR / "prototype.py"),
+                   "--out", str(out), "--cache-dir", str(CACHE_DIR),
+                   "--prepared-deck", str(prepared_path), "--selections", str(selection_path),
+                   "--languages", ",".join(sorted(self.prepared_languages))]
+        if self.prepared_include_tokens:
+            command.append("--include-tokens")
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        self.last_pdf = None
+        self.open_pdf_button.configure(state="disabled")
+        self.open_folder_button.configure(state="disabled")
+        self.generate_button.configure(state="disabled")
+        self.prepare_button.configure(state="disabled")
+        self.add_cards_button.configure(state="disabled")
+        self._start_progress("Export · Enregistrement des sélections…", phase="PDF")
+        self.notebook.select(self.pdf_tab)
+        self._append_log("Les impressions choisies pendant la préparation seront utilisées pour le PDF.")
+        self._append_log("Le PDF sera créé uniquement si toutes les images demandées sont disponibles.")
+        # The selected originals already passed preflight. Give the PDF worker
+        # the disk and CPU while its input is packaged and compressed.
+        self.preview_jobs.pause()
+        self.worker = threading.Thread(target=self._run_process, args=(command, env, inputs), daemon=True)
+        self.worker.start()
+
+    def _run_process(self, command: list[str], env: dict[str, str],
+                     inputs: tuple[tuple[Path, str], ...] = ()):
+        try:
+            for path, contents in inputs:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents, encoding="utf-8")
+            self.events.put(("log", "[EXPORT] Démarrage du générateur…"))
+            self.process = subprocess.Popen(
+                command, cwd=BASE_DIR, env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            assert self.process.stdout is not None
+            reported_pdf = None
+            for line in self.process.stdout:
+                message = line.rstrip()
+                pdf_path = pdf_path_from_log(message)
+                if pdf_path is not None:
+                    reported_pdf = pdf_path
+                else:
+                    self.events.put(("log", message))
+            self.events.put(("done", (self.process.wait(), reported_pdf)))
+        except Exception as exc:
+            self.events.put(("error", str(exc)))
+
+    def _update_export_progress(self, line: str) -> None:
+        if line.startswith(("[EXPORT] ", "[PDF] ")):
+            self.status.set("Export · " + line.split("] ", 1)[1])
+            return
+        match = re.fullmatch(r"\[(RECHERCHE|CARTE|TOKEN|POST) (\d+)/(\d+)\]\s*(.*)", line)
+        if not match:
+            return
+        phase, step, length, detail = match.groups()
+        current, total = int(step), int(length)
+        start, end, label = {
+            "RECHERCHE": (3, 15, "Recherche Gatherer"),
+            "CARTE": (15, 65, "Images des cartes"),
+            "TOKEN": (65, 82, "Images des jetons"),
+            "POST": (82, 99, ""),
+        }[phase]
+        # Cards and tokens are announced before the image operation. Reports
+        # and pages are announced after that work is complete.
+        done = max(0, current - (phase in {"CARTE", "TOKEN"}))
+        percent = start + (end - start) * done / max(total, 1)
+        message = f"{label} {current}/{total} · {detail}" if label else detail
+        self._set_progress(percent, f"Export · {message}")
+
+    def _poll_events(self):
+        processed = 0
+        deadline = time.perf_counter() + UI_EVENT_BUDGET_MS / 1000
+        try:
+            while processed == 0 or time.perf_counter() < deadline:
+                kind, value = self.events.get_nowait()
+                processed += 1
+                if kind == "prepared":
+                    self._install_preparation(value)
+                elif kind == "cards_added":
+                    self._install_added_cards(value)
+                elif kind == "add_cards_error":
+                    self.adding_cards = False
+                    self.prepare_button.configure(state="normal")
+                    self._update_export_buttons()
+                    self._end_progress("L’ajout de cartes a échoué.", success=False)
+                    messagebox.showerror("Erreur d’ajout de cartes", value, parent=self.root)
+                elif kind == "prepared_item":
+                    self._append_prepared_item(value)
+                elif kind == "prepare_progress":
+                    self._set_progress(*value)
+                elif kind == "prepare_error":
+                    self._clear_preview()
+                    self._end_progress("La préparation a échoué.", success=False)
+                    self.prepare_button.configure(state="normal")
+                    self._set_settings_expanded(True)
+                    self.preview_summary.configure(text="Aucun deck préparé.")
+                    messagebox.showerror("Erreur de préparation", value)
+                elif kind == "preview_ready":
+                    generation, *preview = value
+                    if generation is self.preview_generation:
+                        self._show_preview(*preview)
+                elif kind == "copy_popup_preview_ready":
+                    self._show_copy_popup_preview(*value)
+                elif kind == "scryfall_printings_ready":
+                    generation, *printings = value
+                    if generation is self.preview_generation:
+                        self._add_scryfall_printings(*printings)
+                elif kind == "placeholder_editions_ready":
+                    self._add_placeholder_editions(*value)
+                elif kind == "scryfall_preview_error":
+                    generation, kind_name, grid_index, card_id, error = value
+                    if generation is not self.preview_generation:
+                        continue
+                    try:
+                        item = self._item_for(kind_name, grid_index)
+                        if item.get("selected", {}).get("id") == card_id:
+                            self._append_log(f"[Scryfall] Vérification ignorée pour {item['name']} : {error}")
+                    except (StopIteration, AttributeError):
+                        pass
+                elif kind == "quality_dpi":
+                    generation, uri, dpi = value
+                    if generation is self.preview_generation:
+                        self._record_image_dpi(uri, dpi)
+                elif kind == "format_ready":
+                    generation, *entry = value
+                    if generation is self.preview_generation:
+                        self._offer_format_fallback(*entry)
+                elif kind == "candidate_dpi":
+                    kind_name, grid_index, scan_token, candidate_index, face_index, dpi = value
+                    try:
+                        item = self._item_for(kind_name, grid_index)
+                    except StopIteration:
+                        continue
+                    if item.get("dpi_scan_token") is not scan_token:
+                        continue
+                    uri = preview_uri(item["candidates"][candidate_index], face_index)
+                    if uri:
+                        self._record_image_dpi(uri, dpi)
+                    parts = item.setdefault("candidate_dpi_parts", {}).setdefault(candidate_index, {})
+                    parts[face_index] = dpi
+                    if len(parts) >= item.get("candidate_face_counts", {}).get(candidate_index, 1):
+                        item.setdefault("candidate_dpis", {})[candidate_index] = min(parts.values())
+                    self._schedule_candidate_labels(item)
+                    self._queue_next_candidate_dpi(item, scan_token)
+                elif kind == "candidate_dpi_error":
+                    kind_name, grid_index, scan_token, candidate_index, face_index, error = value
+                    try:
+                        item = self._item_for(kind_name, grid_index)
+                    except StopIteration:
+                        continue
+                    if item.get("dpi_scan_token") is scan_token:
+                        uri = preview_uri(item["candidates"][candidate_index], face_index)
+                        if uri and uri not in self.image_dpis:
+                            self._record_image_dpi(uri, None)
+                        item.setdefault("candidate_dpi_errors", set()).add(candidate_index)
+                        self._schedule_candidate_labels(item)
+                        self._append_log(f"[DPI] Mesure d’une variante impossible pour {item['name']} : {error}")
+                        self._queue_next_candidate_dpi(item, scan_token)
+                elif kind == "preview_error":
+                    generation, kind_name, grid_index, face_index, uri, error = value
+                    if generation is not self.preview_generation:
+                        continue
+                    try:
+                        item = self._item_for(kind_name, grid_index)
+                    except StopIteration:
+                        continue
+                    if preview_uri(item.get("selected") or {}, face_index) != uri:
+                        continue
+                    if uri and uri not in self.image_dpis:
+                        self._schedule_quality_refresh()
+                    item.setdefault("preview_requested", set()).discard(face_index)
+                    item.setdefault("preview_errors", {})[face_index] = error
+                    labels = self.preview_widgets.get((kind_name, grid_index), (None, None))[0]
+                    if labels and face_index < len(labels):
+                        labels[face_index].configure(text="Aperçu indisponible")
+                elif kind == "log":
+                    self._append_log(value)
+                    self._update_export_progress(value)
+                elif kind == "done":
+                    self.preview_jobs.resume()
+                    code, reported_pdf = value
+                    self.process = None
+                    self.prepare_button.configure(state="normal")
+                    self.last_pdf = (
+                        reported_pdf if code == 0 and reported_pdf and reported_pdf.is_file() else None
+                    )
+                    if self.last_pdf:
+                        self._append_log(f"[PDF] Fichier prêt : {self.last_pdf}")
+                        self._end_progress("PDF prêt. Vérifie les avertissements avant impression.", success=True)
+                        self.open_pdf_button.configure(state="normal")
+                        self.open_folder_button.configure(state="normal")
+                        self._notify_completion_async()
+                    else:
+                        self._end_progress(
+                            "Aucun PDF produit. Consulte le journal." if code == 0 else
+                            f"Échec de génération (code {code}). Consulte le journal.", success=False
+                        )
+                    self._update_export_buttons()
+                elif kind == "error":
+                    self.preview_jobs.resume()
+                    self.process = None
+                    self.last_pdf = None
+                    self.prepare_button.configure(state="normal")
+                    self._end_progress("Impossible de lancer le générateur. Consulte le journal.", success=False)
+                    self._update_export_buttons()
+                    self._append_log("ERREUR : " + value)
+        except queue.Empty:
+            pass
+        finally:
+            self._refresh_progress_clock()
+            delay = 10 if not self.events.empty() else 100
+            self.root.after(delay, self._poll_events)
+
+    def _append_log(self, text: str):
+        self.log.configure(state="normal")
+        self.log.insert("end", text + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _open_pdf(self):
+        if self.last_pdf and self.last_pdf.is_file():
+            os.startfile(str(self.last_pdf))
+
+    def _open_folder(self):
+        path = Path(self.output_dir.get().strip()).expanduser().resolve()
+        if path.is_dir():
+            os.startfile(str(path))
+
+    def close(self):
+        if self.process and self.process.poll() is None:
+            if not messagebox.askyesno("Génération en cours", "Arrêter la génération et fermer l’application ?"):
+                return
+            self.process.terminate()
+        self._hide_action_hint()
+        self.preview_jobs.close()
+        for _ in range(2):
+            self.edition_jobs.put(None)
+        self.root.destroy()
+
+
+def main():
+    if sys.platform == "win32":
+        from ctypes import windll
+
+        windll.shell32.SetCurrentProcessExplicitAppUserModelID("PhyrexianDuplicator.Desktop")
+    root = tk.Tk()
+    DeckPrintApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

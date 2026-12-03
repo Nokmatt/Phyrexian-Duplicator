@@ -1,0 +1,22 @@
+# Project instructions
+
+## Stack and layout
+- Target Python 3.13+, `uv`, PySide6, Pydantic v2, `platformdirs`, Pyright, Ruff, pytest and pytest-qt.
+- New application code belongs in `src/app/`: `core/` holds domain rules and models; `viewmodels/` coordinates UI state and domain use cases; `views/` contains PySide6 UI; `infra/` contains external I/O and adapters. Tests belong in `tests/`.
+- The existing root-level Tkinter scripts are the legacy application. Preserve their current entry points; place new MVVM work under `src/app/` and migrate legacy behavior only as a deliberate feature task.
+- Ruff and Pyright validate src/app/ and 	ests/; the legacy root scripts remain outside that scope until deliberately migrated.
+
+## Boundaries
+- Keep `core/` and `viewmodels/` free of PySide6 imports. Views depend on viewmodels; viewmodels depend on core abstractions; infrastructure implements ports used by core or viewmodels.
+- Keep UI code out of domain logic. Do not perform network, disk, or other blocking work on the UI thread.
+- Use Python type annotations. Do not use `Any`. Do not use `# type: ignore` unless the same line explains the specific external limitation and why it is safe.
+- Store user data under `platformdirs` locations and build paths with `pathlib.Path`; never rely on the current working directory or hard-coded user paths.
+
+## Changes and validation
+- Run `uv run ruff check --fix .` to apply safe lint fixes, then `uv run ruff check .`, `uv run pyright`, and `uv run pytest` before submitting changes.
+- Keep changes focused. Use imperative Conventional Commit subjects (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`); do not commit secrets, caches, generated PDFs, or user data.
+- Update this file whenever the dependency stack, directory architecture, validation commands, or cross-layer rules change. Put view-only and test-only rules in their scoped `AGENTS.md`; do not copy them into agent personas.
+
+## Python code review
+- For a code review request (including “relecture de code”, “revue de code”, “relis ça” about code, or “review mon diff”), explicitly launch the `python_reviewer` subagent with the requested scope. If the client cannot launch that role, follow `.agents/skills/python-code-review/SKILL.md` directly.
+- Keep the review read-only and report in French. Make code changes only on a separate, explicit implementation request. When already acting as the reviewer, follow the skill directly without delegating again.
