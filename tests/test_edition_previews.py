@@ -632,6 +632,35 @@ def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> 
             assert [row.printing_id for row in picker.filtered_rows()] == expected
 
 
+@pytest.mark.parametrize("quantity", [1, 2])
+def test_language_choices_filter_both_lists(tmp_path: Path, quantity: int) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    with deck.visible(tmp_path) as app:
+        grid_picker = cast(EditionPicker, deck.item["choice_widget"])
+        state = deck.open_dialog(app)
+        popup_picker = cast(EditionPicker, popup_rows(state)[0]["choice"])
+        outer = cast(tk.Toplevel, state["window"]).winfo_children()[0]
+        controls = {
+            button.cget("text"): button
+            for frame in outer.winfo_children()
+            for button in frame.winfo_children()
+            if isinstance(button, ttk.Checkbutton)
+        }
+        for label, expected in (
+            ("EN", ["front"]),
+            ("FR", ["front", "two", "broken"]),
+            ("EN", ["two", "broken"]),
+            ("FR", ["front", "two", "broken"]),
+        ):
+            controls[label].invoke()
+            for picker in (grid_picker, popup_picker):
+                visible = [entry.printing_id for entry in picker.filtered_rows()]
+                assert visible == expected
+                assert picker.current() == 0
+        assert deck.item["selected"] is deck.cards[0]
+        assert app.language_fr.get() and app.language_en.get()
+
+
 def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path) as app:

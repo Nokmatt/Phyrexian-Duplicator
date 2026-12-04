@@ -1651,6 +1651,9 @@ class DeckPrintApp:
         format_bar = ttk.Frame(search_bar, style="Surface.TFrame")
         format_bar.grid(row=2, column=0, columnspan=5, sticky="w")
         self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
+        self.edition_languages = {
+            lang: tk.BooleanVar(master=self.root, value=True) for lang in ("fr", "en")
+        }
         self._add_edition_filters(format_bar)
         self.extension_picker = self._extension_picker(format_bar, self._apply_deck_extension)
         self.preview_filters = ttk.Frame(search_bar, style="Preview.TFrame", padding=(7, 4))
@@ -3127,6 +3130,11 @@ class DeckPrintApp:
             ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
         ):
             ttk.Checkbutton(bar, text=label, variable=variable, command=changed).pack(side="left")
+        ttk.Label(bar, text="Langues des éditions").pack(side="left", padx=(12, 4))
+        for language, variable in self.edition_languages.items():
+            ttk.Checkbutton(
+                bar, text=language.upper(), variable=variable, command=changed,
+            ).pack(side="left")
 
     def _extension_picker(self, parent, on_select):
         ttk.Label(parent, text="Extension").pack(side="left", padx=(12, 4))
@@ -3213,7 +3221,13 @@ class DeckPrintApp:
 
     def _edition_indices(self, item: dict) -> list[int]:
         full_art, foil, dpi = self.edition_filters
-        return edition_indices(item, full_art.get(), foil.get(), dpi.get())
+        languages = {lang for lang, enabled in self.edition_languages.items() if enabled.get()}
+        if not languages:
+            languages.update(self.edition_languages)
+        return [
+            index for index in edition_indices(item, full_art.get(), foil.get(), dpi.get())
+            if item["candidates"][index].get("lang") in languages
+        ]
 
     def _step_tile_edition(self, tile: ttk.Frame, delta: int) -> None:
         item = tile.preview_item
