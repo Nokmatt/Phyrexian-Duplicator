@@ -203,7 +203,7 @@ def test_removals_flow_from_tk_controls_to_pdf(
         discovery.assert_not_called()
         catalog.prefetch_printings.assert_not_called()
 
-    report = cast(list[Item], json.loads((out / "report.json").read_text("utf-8")))
+    report = cast(list[Item], json.loads((tmp_path / "report.json").read_text("utf-8")))
     assert [(row["input_name"], row["quantity"]) for row in report] == [
         (kept["name"], 3),
         (trailing["name"], 1),

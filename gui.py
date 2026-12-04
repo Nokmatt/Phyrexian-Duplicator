@@ -13,6 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import os
 import queue
+import random
 import re
 import subprocess
 import sys
@@ -49,6 +50,16 @@ PREVIEW_ROW_ESTIMATE = 520
 PREVIEW_HOVER_ZOOM = 3
 EDITION_HOVER_CACHE_SIZE = 48
 PREVIEW_CARD_MIN_WIDTH = 248
+def safe_pdf_name(value: str, default: str) -> str:
+    stem = re.sub(r"(?i)\.pdf$", "", value.strip())
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", stem).strip(" .")[:180].rstrip(" .")
+    if not stem:
+        return default
+    if re.fullmatch(r"(?i)CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", stem.split(".")[0]):
+        stem = "_" + stem
+    return stem + ".pdf"
+
+
 def pdf_path_from_log(line: str) -> Path | None:
     prefix = "[PDF_PATH] "
     if not line.startswith(prefix):
@@ -736,6 +747,10 @@ class DeckPrintApp:
 
         self.mode = tk.StringVar(value="decklist")
         self.moxfield_url = tk.StringVar()
+        self.pdf_name = tk.StringVar(value="deck-a4.pdf")
+        self.auto_pdf_name = "deck-a4.pdf"
+        self.preparation_cancel = None
+        self.copy_popup_sizes = {}
         self.output_dir = tk.StringVar(value=str(BASE_DIR / "output"))
         self.include_tokens = tk.BooleanVar(value=True)
         self.language_fr = tk.BooleanVar(value=True)
@@ -803,7 +818,7 @@ class DeckPrintApp:
         self.preview_columns = tk.IntVar(value=4)
         self.preview_type_buttons: dict[str, ttk.Button] = {}
         self.preview_type_images: dict[str, tuple[ImageTk.PhotoImage, ...]] = {}
-        self.hidden_preview_types: set[str] = set()
+        self.active_preview_types: set[str] = set()
         self.preview_review_items: set[int] | None = None
         self.preview_review_all = False
         self.preview_review_filters: tuple[str, set[str]] | None = None
@@ -1592,6 +1607,9 @@ class DeckPrintApp:
             ),
         )
         self.preview_search_toggle.grid(row=0, column=0, sticky="w")
+        self.stop_preparation_button = ttk.Button(preview_toolbar, text="Arrêter le chargement", command=self._stop_preparation)
+        self.stop_preparation_button.grid(row=0, column=3, sticky="e")
+        self.stop_preparation_button.grid_remove()
         preview_toolbar.columnconfigure(2, weight=1)
         self.add_cards_button = self._icon_button(
             preview_toolbar, "plus", text="Ajouter des cartes", style="Quiet.TButton",
@@ -1634,6 +1652,7 @@ class DeckPrintApp:
         format_bar.grid(row=2, column=0, columnspan=5, sticky="w")
         self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
         self._add_edition_filters(format_bar)
+        self.extension_picker = self._extension_picker(format_bar, self._apply_deck_extension)
         self.preview_filters = ttk.Frame(search_bar, style="Preview.TFrame", padding=(7, 4))
         self.preview_filters.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(5, 0))
         self.preview_filters.columnconfigure(1, weight=1)
@@ -1644,7 +1663,7 @@ class DeckPrintApp:
         self.preview_tag_bar.grid(row=0, column=1, sticky="ew")
         self.preview_tag_bar.bind("<Configure>", self._layout_preview_type_tags)
         self.preview_all_types = ttk.Button(
-            self.preview_filters, text="Tout masquer", style="Quiet.TButton",
+            self.preview_filters, text="Tout afficher", style="Quiet.TButton",
             command=self._toggle_all_preview_types,
         )
         self.preview_all_types.grid(row=0, column=2, sticky="ne", padx=(8, 0))
@@ -1814,11 +1833,10 @@ class DeckPrintApp:
             self._layout_preview_type_tags()
 
         for label, button in self.preview_type_buttons.items():
-            button.state(("!selected",) if label in self.hidden_preview_types else ("selected",))
+            button.state(("selected",) if label in self.active_preview_types else ("!selected",))
         if labels:
             self.preview_all_types.configure(
-                text="Tout afficher" if self.hidden_preview_types.intersection(labels)
-                else "Tout masquer"
+                state="normal" if self.active_preview_types else "disabled"
             )
             self.preview_all_types.grid()
         else:
@@ -1853,24 +1871,21 @@ class DeckPrintApp:
             self.preview_tag_bar.configure(height=y + height)
 
     def _toggle_all_preview_types(self) -> None:
-        if self.hidden_preview_types.intersection(self.preview_type_buttons):
-            self.hidden_preview_types.clear()
-        else:
-            self.hidden_preview_types.update(self.preview_type_buttons)
+        self.active_preview_types.clear()
         self._apply_preview_search()
 
     def _toggle_preview_type(self, label: str) -> None:
-        self.hidden_preview_types.symmetric_difference_update({label})
+        self.active_preview_types = set() if label in self.active_preview_types else {label}
         self._apply_preview_search()
 
     def _show_preview_review(self, items: list[dict], *, update_findings: bool) -> None:
         if not items:
             return
         if self.preview_review_filters is None:
-            self.preview_review_filters = self.preview_search_text.get(), self.hidden_preview_types.copy()
+            self.preview_review_filters = self.preview_search_text.get(), self.active_preview_types.copy()
         self.preview_review_all = update_findings
         self.preview_review_items = {id(item) for item in items}
-        self.hidden_preview_types.clear()
+        self.active_preview_types.clear()
         self.preview_search_text.set("")
         self._close_quality_details()
         self.notebook.select(self.prep_tab)
@@ -1880,7 +1895,7 @@ class DeckPrintApp:
         previous = self.preview_review_filters
         if previous is None:
             return
-        query, self.hidden_preview_types = previous
+        query, self.active_preview_types = previous
         self.preview_review_filters = None
         self.preview_review_items = None
         self.preview_review_all = False
@@ -1955,7 +1970,7 @@ class DeckPrintApp:
                 self.preview_canvas.itemconfigure(heading, text=title)
                 self.preview_section_headers[index] = (heading, title)
             matching = []
-            if label not in self.hidden_preview_types:
+            if not self.active_preview_types or label in self.active_preview_types:
                 matching = [
                     (kind, item) for kind, item in entries
                     if (review_items is None or id(item) in review_items)
@@ -2030,7 +2045,7 @@ class DeckPrintApp:
             self.preview_horizontal_scrollbar.grid_remove()
             self.preview_canvas.xview_moveto(0)
         self._sync_preview_type_tags(present_types)
-        filtered = bool(query or self.hidden_preview_types or review_items is not None)
+        filtered = bool(query or self.active_preview_types or review_items is not None)
         if self.preview_review_all and not review_items:
             summary = "Aucun visuel à vérifier"
         elif filtered:
@@ -2321,6 +2336,11 @@ class DeckPrintApp:
             style="SurfaceMuted.TLabel",
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
+        filename = ttk.Frame(output)
+        filename.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Label(filename, text="Nom du PDF").pack(side="left", padx=(0, 8))
+        ttk.Entry(filename, textvariable=self.pdf_name).pack(side="left", fill="x", expand=True)
+
         ttk.Label(output, textvariable=self.quality_status, style="SurfaceMuted.TLabel").grid(
             row=3, column=0, sticky="w", pady=(8, 0)
         )
@@ -2451,13 +2471,15 @@ class DeckPrintApp:
 
     def _start_add_cards(self, source: str) -> None:
         self.adding_cards = True
+        self.preparation_cancel = threading.Event()
+        self.stop_preparation_button.grid()
         self.prepare_button.configure(state="disabled")
         self._update_export_buttons()
         self._start_progress("Lecture des cartes à ajouter…", phase="Ajout")
         self.worker = threading.Thread(
             target=self._prepare_worker,
             args=(source, False, self.prepared_include_tokens, set(self.prepared_languages)),
-            kwargs={"append": True}, daemon=True,
+            kwargs={"append": True, "cancel": self.preparation_cancel}, daemon=True,
         )
         self.worker.start()
 
@@ -2487,14 +2509,46 @@ class DeckPrintApp:
             phase="Préparation",
         )
         self.preparation_loading = True
+        self.preparation_cancel = threading.Event()
+        self.stop_preparation_button.grid()
         self.quality_enabled = True
         allowed_languages = {lang for lang, enabled in (("fr", self.language_fr.get()), ("en", self.language_en.get())) if enabled}
         self.worker = threading.Thread(target=self._prepare_worker,
-                                       args=(source, is_url, self.include_tokens.get(), allowed_languages), daemon=True)
+                                       args=(source, is_url, self.include_tokens.get(), allowed_languages),
+                                       kwargs={"cancel": self.preparation_cancel}, daemon=True)
         self.worker.start()
 
+    def _stop_preparation(self):
+        cancel = self.preparation_cancel
+        if cancel is None:
+            return
+        cancel.set()
+        self.preparation_cancel = None
+        self.worker = None
+        self.stop_preparation_button.grid_remove()
+        self.prepare_button.configure(state="normal")
+        if self.adding_cards:
+            self.adding_cards = False
+            self._end_progress("Ajout arrêté.", success=False)
+            self._update_export_buttons()
+            return
+        self.prepared = False
+        self._clear_preview()
+        self._set_settings_expanded(True)
+        self.preview_summary.configure(text="Aucun deck préparé.")
+        self._end_progress("Chargement arrêté.", success=False)
+        self._update_export_buttons()
+
     def _prepare_worker(self, source: str, is_url: bool, include_tokens: bool,
-                        allowed_languages: set[str], *, append: bool = False):
+                        allowed_languages: set[str], *, append: bool = False,
+                        cancel: threading.Event | None = None):
+        def stopped():
+            return cancel is not None and cancel.is_set()
+
+        def emit(event):
+            if not stopped():
+                self.events.put(event if cancel is None else ("preparation_event", (cancel, event)))
+
         try:
             if is_url:
                 with requests.Session() as session:
@@ -2505,6 +2559,8 @@ class DeckPrintApp:
                           if row["quantity"] > 0]
             else:
                 parsed = generator.parse_list_text(source)
+            if stopped():
+                return
             rows, related = generator.split_token_rows(parsed)
             if not rows and not (append and include_tokens and related):
                 raise ValueError("Aucune carte n'a été reconnue dans la decklist.")
@@ -2542,10 +2598,12 @@ class DeckPrintApp:
                     message += f" · Scryfall {groups_done}/{len(groups)} lots"
                 else:
                     message += " · Vérification Scryfall"
-                self.events.put(("prepare_progress", (percent, message)))
+                emit(("prepare_progress", (percent, message)))
 
             def prefetch_editions(group):
                 nonlocal groups_done
+                if stopped():
+                    return
                 try:
                     generator.prefetch_scryfall_printings(
                         group, CACHE_DIR, generator.metadata_session(catalog), self.api_logger,
@@ -2558,6 +2616,8 @@ class DeckPrintApp:
 
             def prepare_entry(index, row, printings, gatherer_error):
                 nonlocal cards_done
+                if stopped():
+                    return None, {}
                 name = next((card.get("oracleName") for card in printings
                              if card.get("oracleName")), row["input_name"])
                 prefetch = (
@@ -2572,7 +2632,7 @@ class DeckPrintApp:
                 item = self._prepare_card(catalog, row, index, printings, gatherer_error,
                                           allowed_languages)
                 if not append:
-                    self.events.put(("prepared_item", dict(item)))
+                    emit(("prepared_item", dict(item)))
                 refs = generator.related_token_refs(
                     catalog, item["selected"] or {"name": name}, item["candidates"]
                 ) if include_tokens else {}
@@ -2596,8 +2656,10 @@ class DeckPrintApp:
                 card_jobs = {}
                 # Keep the source order for token precedence and export.
                 for name, printings, gatherer_error in catalog.iter_printings(
-                    [row["input_name"] for row in rows]
+                    [row["input_name"] for row in rows], cancel=cancel
                 ):
+                    if stopped():
+                        return
                     with progress_lock:
                         gathered += 1
                         report_cards()
@@ -2605,6 +2667,8 @@ class DeckPrintApp:
                         card_jobs[index] = pool.submit(prepare_entry, index, row, printings, gatherer_error)
                 for index in sorted(card_jobs):
                     item, refs = card_jobs[index].result()
+                    if stopped():
+                        return
                     cards.append(item)
                     related.extend(refs.values())
                 with progress_lock:
@@ -2613,7 +2677,7 @@ class DeckPrintApp:
                 if include_tokens:
                     exact_ids = dict.fromkeys(ref["scryfall_id"] for ref in related if ref.get("scryfall_id"))
                     exact_total = len(exact_ids)
-                    self.events.put(("prepare_progress", (
+                    emit(("prepare_progress", (
                         73, f"Identification des tokens · Scryfall 0/{exact_total}" if exact_total else
                         "Identification des tokens à partir du deck…"
                     )))
@@ -2621,11 +2685,13 @@ class DeckPrintApp:
 
                     def lookup_printing(card_id):
                         nonlocal refs_done
+                        if stopped():
+                            return None
                         printing = generator.scryfall_card_by_id(
                             card_id, CACHE_DIR, generator.metadata_session(catalog), self.api_logger)
                         with progress_lock:
                             refs_done += 1
-                            self.events.put(("prepare_progress", (73 + 8 * refs_done / exact_total,
+                            emit(("prepare_progress", (73 + 8 * refs_done / exact_total,
                                 f"Identification des tokens · Scryfall {refs_done}/{exact_total}")))
                         return printing
 
@@ -2633,31 +2699,35 @@ class DeckPrintApp:
                     token_refs = generator.resolve_token_refs(related, identified.get)
                     token_total = len(token_refs)
                     if token_total:
-                        self.events.put(("prepare_progress", (
+                        emit(("prepare_progress", (
                             81, f"Préparation des tokens 0/{token_total} · Gatherer et Scryfall"
                         )))
                     tokens_done = 0
 
                     def prepare_token(ref):
                         nonlocal tokens_done
+                        if stopped():
+                            return None
                         token = self._prepare_token(catalog, ref, allowed_languages)
                         with progress_lock:
                             tokens_done += 1
-                            self.events.put(("prepare_progress", (81 + 11 * tokens_done / token_total,
+                            emit(("prepare_progress", (81 + 11 * tokens_done / token_total,
                                 f"Préparation des tokens {tokens_done}/{token_total} · {ref['name']}")))
                         return token
 
                     for token in pool.map(prepare_token, token_refs):
+                        if stopped():
+                            return
                         tokens.append(token)
                         if not append:
-                            self.events.put(("prepared_item", dict(token)))
-            self.events.put(("prepare_progress", (92, "Mise en place des aperçus…")))
+                            emit(("prepared_item", dict(token)))
+            emit(("prepare_progress", (92, "Mise en place des aperçus…")))
             result = {"rows": rows, "cards": cards, "tokens": tokens,
                       "include_tokens": include_tokens, "languages": sorted(allowed_languages),
                       "source": source, "is_url": is_url, "catalog": catalog}
-            self.events.put(("cards_added" if append else "prepared", result))
+            emit(("cards_added" if append else "prepared", result))
         except Exception as exc:
-            self.events.put(("add_cards_error" if append else "prepare_error", str(exc)))
+            emit(("add_cards_error" if append else "prepare_error", str(exc)))
 
     def _prepare_card(self, catalog, row: dict, index: int, printings: list[dict],
                       gatherer_error: requests.RequestException | None,
@@ -2837,6 +2907,7 @@ class DeckPrintApp:
             self.token_items = result["tokens"]
         self.prepared_catalog = result.get("catalog")
         self.rows = result["rows"]
+        self._update_pdf_name()
         self.prepared_include_tokens = result["include_tokens"]
         self.prepared_languages = frozenset(result["languages"])
         self._refresh_prepared_sections()
@@ -2891,9 +2962,12 @@ class DeckPrintApp:
             added_tokens += item["quantity"]
 
         self.prepared_catalog = result["catalog"]
+        self._update_pdf_name()
         self._refresh_prepared_sections()
         self._schedule_quality_refresh()
         self.adding_cards = False
+        self.preparation_cancel = None
+        self.stop_preparation_button.grid_remove()
         self.prepare_button.configure(state="normal")
         self._update_export_buttons()
         message = f"Ajout terminé · {added_copies} carte(s) et {added_tokens} nouveau(x) token(s)."
@@ -2901,6 +2975,8 @@ class DeckPrintApp:
         self._append_log(message)
 
     def _finish_preparation(self) -> None:
+        self.preparation_cancel = None
+        self.stop_preparation_button.grid_remove()
         self.checking_preparation = False
         self._update_export_buttons()
         self._end_progress("Préparation terminée. Vérifie les avertissements de résolution.", success=True)
@@ -2947,6 +3023,7 @@ class DeckPrintApp:
         return None, 0
 
     def _refresh_prepared_sections(self) -> None:
+        self._populate_extensions(self.extension_picker, (*self.card_items, *self.token_items))
         anchor, offset = self._preview_scroll_anchor()
         self.preparation_layout_job = None
         self.preview_canvas.delete("preview-section")
@@ -3051,6 +3128,74 @@ class DeckPrintApp:
         ):
             ttk.Checkbutton(bar, text=label, variable=variable, command=changed).pack(side="left")
 
+    def _extension_picker(self, parent, on_select):
+        ttk.Label(parent, text="Extension").pack(side="left", padx=(12, 4))
+        picker = ttk.Combobox(parent, state="readonly", width=25,
+                              values=("Toutes les extensions",))
+        picker.current(0)
+        picker.pack(side="left")
+        picker.bind("<<ComboboxSelected>>", lambda _event: on_select(picker))
+        return picker
+
+    @staticmethod
+    def _extension_label(card):
+        code = str(card.get("set") or "").upper()
+        language = str(card.get("lang") or "").upper()
+        if code and language:
+            return f"{card.get('set_name') or code} ({code}) · {language}"
+        return ""
+
+    def _populate_extensions(self, picker, items):
+        # Deduplicate by set code and language across Gatherer and Scryfall.
+        labels = {}
+        for item in items:
+            for card in item.get("candidates", []):
+                label = self._extension_label(card)
+                if label:
+                    labels.setdefault((card["set"].casefold(), card["lang"].casefold()), label)
+        values = ("Toutes les extensions", *sorted(labels.values(), key=str.casefold))
+        previous = picker.get()
+        picker.configure(values=values)
+        picker.set(previous if previous in values else values[0])
+
+    def _extension_matches(self, item, picker):
+        key = picker.get().rsplit(" (", 1)[-1].casefold()
+        return [i for i, card in enumerate(item.get("candidates", []))
+                if key == self._extension_label(card).rsplit(" (", 1)[-1].casefold()]
+
+    def _extension_indices(self, item, picker):
+        indices = self._edition_indices(item)
+        matches = self._extension_matches(item, picker)
+        return [i for i in indices if i in matches] if matches else indices
+
+    def _apply_deck_extension(self, picker):
+        for item in (*self.card_items, *self.token_items):
+            indices = self._extension_matches(item, picker)
+            if indices and item["quantity"] > 0:
+                current = next((i for i in indices if item["candidates"][i] is item.get("selected")), indices[0])
+                self._variant_changed(item["kind"], item["grid_index"], selected_index=current, relayout=False)
+        self._relayout_preview_grid()
+
+    def _apply_popup_extension(self, picker):
+        state = self.copy_popup_state
+        matches = self._extension_matches(state["item"], picker)
+        for index, row in enumerate(state["rows"]):
+            choice = row["choice"]
+            if matches and choice.current() not in matches:
+                choice.current(matches[0])
+                self._queue_copy_popup_preview(index)
+            self._update_copy_edition_arrows(row)
+
+    def _randomize_copy_editions(self):
+        state = self.copy_popup_state
+        indices = self._extension_indices(state["item"], state["extension"])
+        if not indices:
+            self.root.bell()
+            return
+        for index, row in enumerate(state["rows"]):
+            row["choice"].current(random.choice(indices))
+            self._queue_copy_popup_preview(index)
+
     def _edition_indices(self, item: dict) -> list[int]:
         full_art, foil, dpi = self.edition_filters
         return edition_indices(item, full_art.get(), foil.get(), dpi.get())
@@ -3097,7 +3242,7 @@ class DeckPrintApp:
         choice = EditionPicker(
             tile, width=96, style="Edition.TCombobox", palette=self.ui_colors,
             rows=lambda: edition_rows(tile.preview_item),
-            indices=lambda: self._edition_indices(tile.preview_item or {}),
+            indices=lambda: self._extension_indices(tile.preview_item or {}, self.extension_picker),
             on_open=lambda picker: self._edition_menu_opened(picker, *self._tile_key(tile)),
             on_empty=lambda: self._schedule_variant_scan(*self._tile_key(tile))
             if self.edition_filters[2].get() else None,
@@ -3360,6 +3505,7 @@ class DeckPrintApp:
     def _refresh_copy_controls(self, item: dict):
         """Refresh the per-copy edition button and any open edition popup."""
         self._update_copy_choice_button(item)
+        self._populate_extensions(self.extension_picker, (*self.card_items, *self.token_items))
         self._refresh_copy_popup_candidates(item)
 
     def _resize_preview_faces(self, item: dict, face_count: int):
@@ -3383,10 +3529,15 @@ class DeckPrintApp:
             self.photo_refs.pop(key, None)
 
     def _variant_changed(
-        self, kind: str, grid_index: int, reset_copy_choices: bool = True
+        self, kind: str, grid_index: int, reset_copy_choices: bool = True,
+        *, selected_index: int | None = None, relayout: bool = True,
     ):
         item = self._item_for(kind, grid_index)
-        selected_index = item["choice_widget"].current()
+        choice = item.get("choice_widget")
+        if selected_index is None:
+            selected_index = choice.current() if choice is not None else -1
+        elif choice is not None:
+            choice.current(selected_index)
         if selected_index < 0:
             return
         item["selected"] = item["candidates"][selected_index]
@@ -3412,10 +3563,11 @@ class DeckPrintApp:
         if item.get("scryfall_button") is not None:
             item["scryfall_button"].pack_forget()
         face_count = len(list(generator.image_candidates(item["selected"])))
-        if len(item["image_widgets"]) != max(1, face_count):
+        if choice is not None and len(item["image_widgets"]) != max(1, face_count):
             self._resize_preview_faces(item, face_count)
-        self._relayout_preview_grid()
-        for face_index in range(face_count):
+        if relayout:
+            self._relayout_preview_grid()
+        for face_index in range(face_count if choice is not None else 0):
             self._queue_preview(kind, grid_index, item["selected"], face_index)
         self._maybe_search_placeholder_editions(kind, grid_index, item["selected"])
         self._queue_item_quality(item)
@@ -3699,13 +3851,23 @@ class DeckPrintApp:
         )
         popup.title(popup_title)
         popup.transient(self.root)
-        popup.geometry("860x700")
+        width, height = self.copy_popup_sizes.get(quantity == 1, (860, 700))
+        popup.geometry(f"{width}x{height}")
         popup.minsize(640, 420)
         outer = ttk.Frame(popup, padding=10)
         outer.pack(fill="both", expand=True)
         filters = ttk.Frame(outer)
         filters.pack(anchor="w", pady=(0, 6))
         self._add_edition_filters(filters)
+        extension_bar = ttk.Frame(outer)
+        extension_bar.pack(anchor="w", pady=(0, 6))
+        extension = self._extension_picker(extension_bar, self._apply_popup_extension)
+        extension.set(self.extension_picker.get())
+        self._populate_extensions(extension, (item,))
+        ttk.Button(
+            extension_bar, text="Visuel aléatoire" if quantity == 1 else "Visuels aléatoires",
+            command=self._randomize_copy_editions,
+        ).pack(side="left", padx=(8, 0))
         body = ttk.Frame(outer)
         body.pack(fill="both", expand=True)
         content = ttk.Frame(body)
@@ -3741,6 +3903,7 @@ class DeckPrintApp:
         state = {
             "window": popup, "body": body, "generation": object(), "item": item,
             "kind": kind, "grid_index": grid_index, "rows": [], "single": quantity == 1,
+            "extension": extension,
         }
         self.copy_popup_state = state
         labels = candidate_labels(
@@ -3752,7 +3915,7 @@ class DeckPrintApp:
             choice = EditionPicker(
                 row_frame, values=labels, width=24, style="Edition.TCombobox", palette=self.ui_colors,
                 rows=lambda: edition_rows(item),
-                indices=lambda: self._edition_indices(item),
+                indices=lambda: self._extension_indices(item, extension),
                 on_open=lambda picker: self._edition_menu_opened(picker, kind, grid_index),
                 on_close=self._close_variant_popup,
                 on_hover=lambda picker, row: self._edition_menu_hovered(picker, item, row),
@@ -3861,6 +4024,9 @@ class DeckPrintApp:
                 row["detail_ticket"].set()
             row["choice"].dismiss()
         self.copy_popup_state = None
+        popup = state["window"]
+        if popup.winfo_width() >= 640 and popup.winfo_height() >= 420:
+            self.copy_popup_sizes[state["single"]] = (popup.winfo_width(), popup.winfo_height())
         item = state["item"]
         if apply:
             selected_ids = [str(row["selected_id"]) for row in state["rows"]]
@@ -3888,6 +4054,7 @@ class DeckPrintApp:
         state = self.copy_popup_state
         if state is None or state["item"] is not item:
             return
+        self._populate_extensions(state["extension"], (item,))
         labels = candidate_labels(
             item["candidates"], item.get("candidate_dpis", {}), item.get("candidate_dpi_errors", set())
         )
@@ -4835,11 +5002,12 @@ class DeckPrintApp:
         self.quality_status.set("Prépare un deck pour contrôler la résolution.")
         self.edition_activity.set("")
         self.quality_details.grid_remove()
-        self.hidden_preview_types.clear()
+        self.active_preview_types.clear()
         self.preview_review_filters = None
         self.preview_review_items = None
         self.preview_review_all = False
         self._sync_preview_type_tags([])
+        self._populate_extensions(self.extension_picker, ())
         self.preview_search_text.set("")
         if self.preview_search_job is not None:
             self.root.after_cancel(self.preview_search_job)
@@ -4873,6 +5041,18 @@ class DeckPrintApp:
         self.card_items.clear()
         self.token_items.clear()
 
+    def _update_pdf_name(self):
+        names = [row["input_name"] for row in self.rows
+                 if row.get("board", "").lower() in {"commander", "commanders"}]
+        slug = "-".join(
+            re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", name.casefold()))
+            for name in names
+        ).strip("-")
+        default = f"Deck-{slug[:160]}.pdf" if slug else "deck-a4.pdf"
+        if self.pdf_name.get() == self.auto_pdf_name or not self.pdf_name.get().strip():
+            self.pdf_name.set(default)
+        self.auto_pdf_name = default
+
     def generate(self):
         if (not self.prepared or self.adding_cards or not self._has_printable_items()
                 or self.progress_phase == "PDF"
@@ -4904,6 +5084,7 @@ class DeckPrintApp:
             ):
                 return
         out = Path(out_text).expanduser().resolve()
+        pdf_path = out / safe_pdf_name(self.pdf_name.get(), self.auto_pdf_name)
         prepared_path = CACHE_DIR / "gui_prepared_deck.json"
         printable = printable_card_entries(self.rows, self.card_items)
         active_rows = [row for row, _ in printable]
@@ -4976,7 +5157,8 @@ class DeckPrintApp:
         if sys.platform == "win32" and executable.name.casefold() == "pythonw.exe":
             executable = executable.with_name("python.exe")
         command = [str(executable), str(BASE_DIR / "prototype.py"),
-                   "--out", str(out), "--cache-dir", str(CACHE_DIR),
+                   "--out", str(CACHE_DIR.parent), "--cache-dir", str(CACHE_DIR),
+                   "--pdf-path", str(pdf_path),
                    "--prepared-deck", str(prepared_path), "--selections", str(selection_path),
                    "--languages", ",".join(sorted(self.prepared_languages))]
         if self.prepared_include_tokens:
@@ -5052,12 +5234,18 @@ class DeckPrintApp:
             while processed == 0 or time.perf_counter() < deadline:
                 kind, value = self.events.get_nowait()
                 processed += 1
+                if kind == "preparation_event":
+                    cancel, (kind, value) = value
+                    if cancel is not self.preparation_cancel:
+                        continue
                 if kind == "prepared":
                     self._install_preparation(value)
                 elif kind == "cards_added":
                     self._install_added_cards(value)
                 elif kind == "add_cards_error":
                     self.adding_cards = False
+                    self.preparation_cancel = None
+                    self.stop_preparation_button.grid_remove()
                     self.prepare_button.configure(state="normal")
                     self._update_export_buttons()
                     self._end_progress("L’ajout de cartes a échoué.", success=False)
@@ -5067,6 +5255,8 @@ class DeckPrintApp:
                 elif kind == "prepare_progress":
                     self._set_progress(*value)
                 elif kind == "prepare_error":
+                    self.preparation_cancel = None
+                    self.stop_preparation_button.grid_remove()
                     self._clear_preview()
                     self._end_progress("La préparation a échoué.", success=False)
                     self.prepare_button.configure(state="normal")
@@ -5170,6 +5360,7 @@ class DeckPrintApp:
                         self.open_pdf_button.configure(state="normal")
                         self.open_folder_button.configure(state="normal")
                         self._notify_completion_async()
+                        self._open_pdf()
                     else:
                         self._end_progress(
                             "Aucun PDF produit. Consulte le journal." if code == 0 else
@@ -5199,10 +5390,16 @@ class DeckPrintApp:
 
     def _open_pdf(self):
         if self.last_pdf and self.last_pdf.is_file():
-            os.startfile(str(self.last_pdf))
+            try:
+                if sys.platform == "win32":
+                    os.startfile(str(self.last_pdf))
+                else:
+                    webbrowser.open(self.last_pdf.as_uri())
+            except OSError as exc:
+                self._append_log(f"[PDF] Ouverture impossible : {exc}")
 
     def _open_folder(self):
-        path = Path(self.output_dir.get().strip()).expanduser().resolve()
+        path = self.last_pdf.parent if self.last_pdf else Path(self.output_dir.get()).expanduser().resolve()
         if path.is_dir():
             os.startfile(str(path))
 
@@ -5211,6 +5408,8 @@ class DeckPrintApp:
             if not messagebox.askyesno("Génération en cours", "Arrêter la génération et fermer l’application ?"):
                 return
             self.process.terminate()
+        if self.preparation_cancel is not None:
+            self.preparation_cancel.set()
         self._hide_action_hint()
         self.preview_jobs.close()
         for _ in range(2):

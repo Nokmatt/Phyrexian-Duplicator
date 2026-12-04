@@ -664,3 +664,41 @@ def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> Non
         assert state["detail_index"] == 0
         width = photo_size(first["photo"])[0]
         assert abs(photo_size(state["detail_photo"])[0] - width * 5) <= 1
+
+
+@pytest.mark.parametrize("quantity", [1, 2])
+def test_extension_and_random_selection_survive_dialog_resize(
+    tmp_path: Path, quantity: int
+) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    deck.cards[0].update(set="tarkir", set_name="Tarkir", lang="fr")
+    deck.cards[1].update(set="tarkir", set_name="Tarkir", lang="en")
+    deck.cards[2].update(set="tarkir", set_name="Tarkir", lang="fr")
+    with deck.visible(tmp_path) as app:
+        expected = (
+            "Toutes les extensions", "Tarkir (TARKIR) · EN", "Tarkir (TARKIR) · FR",
+        )
+        deck_picker = app.extension_picker
+        assert tuple(deck_picker.cget("values")) == expected
+        deck_picker.current(1)
+        deck_picker.event_generate("<<ComboboxSelected>>")
+        assert deck.item["selected"] is deck.cards[1]
+
+        state = deck.open_dialog(app)
+        popup = cast(tk.Toplevel, state["window"])
+        extension = cast(ttk.Combobox, state["extension"])
+        assert extension.current() == 1
+        randomize = cast(
+            Callable[[], None], dynamic_attribute(app, "_randomize_copy_editions")
+        )
+        randomize()
+        assert [row["selected_id"] for row in popup_rows(state)] == ["two"] * quantity
+        popup.geometry("790x540")
+        popup.update()
+        finish_dialog(state, "Annuler")
+
+        reopened = deck.open_dialog(app)
+        popup = cast(tk.Toplevel, reopened["window"])
+        popup.update()
+        assert (popup.winfo_width(), popup.winfo_height()) == (790, 540)
+        finish_dialog(reopened, "Annuler")

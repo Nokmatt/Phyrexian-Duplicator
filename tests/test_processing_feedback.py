@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from queue import Queue
 from typing import cast
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,25 @@ import gui
 from tests.support import dynamic_attribute
 from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
 from tests.test_progressive_quality import make_printing
+
+
+def test_stopping_preparation_ignores_late_results() -> None:
+    with _hidden_app() as app:
+        app.deck_text.insert("1.0", "1 Sol Ring")
+        with patch.object(gui.threading, "Thread") as thread:
+            app.prepare()
+        ticket = thread.call_args.kwargs["kwargs"]["cancel"]
+        assert app.stop_preparation_button.winfo_manager() == "grid"
+        app.stop_preparation_button.invoke()
+        assert ticket.is_set()
+        events = cast(Queue[object], dynamic_attribute(app, "events"))
+        events.put(("preparation_event", (ticket, ("prepare_error", "late failure"))))
+        poll = cast(Callable[[], None], dynamic_attribute(app, "_poll_events"))
+        with patch.object(gui.messagebox, "showerror") as error:
+            poll()
+        error.assert_not_called()
+        assert not app.stop_preparation_button.winfo_manager()
+        assert not app.prepare_button.instate(["disabled"])
 
 
 def test_export_bar_keeps_progress_between_phases() -> None:
