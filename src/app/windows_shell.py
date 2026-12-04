@@ -11,7 +11,9 @@ from ctypes import wintypes as wt
 from pathlib import Path
 from uuid import UUID
 
-APP_ID = "PhyrexianDuplicator.Desktop"
+# A distinct shell identity prevents the old blue logo's taskbar group and
+# pinned relaunch metadata from overriding the current window icon.
+APP_ID = "PhyrexianDuplicator.Desktop.Phyrexian"
 APP_NAME = "Phyrexian Duplicator"
 _APP_KEYS = UUID("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3")
 _PROPERTY_STORE = UUID("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99")

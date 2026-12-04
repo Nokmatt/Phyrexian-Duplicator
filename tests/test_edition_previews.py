@@ -576,8 +576,8 @@ def test_filtered_menu_and_preparation_arrows_use_original_indices(
     deck = LocalDeck(tmp_path, 2)
     deck.cards[1].update(full_art=True, finishes=["foil"])
     with deck.visible(tmp_path) as app:
-        for variable in app.edition_filters:
-            variable.set(True)
+        app.edition_filters[0].set(True)
+        app.edition_filters[1].set(True)
         deck.item["candidate_dpis"] = {0: 300, 1: 200}
         picker = open_picker(app, deck, "grille")
         assert [entry.printing_id for entry in picker.entries] == ["two"]
@@ -598,8 +598,38 @@ def test_filtered_menu_and_preparation_arrows_use_original_indices(
         assert deck.item["selected"] is deck.cards[1]
         app.edition_filters[0].set(False)
         app.edition_filters[1].set(False)
+        app.edition_filters[2].set(True)
         assert picker.neighbor(-1) == 0
         assert picker.neighbor(1) is None
+
+
+@pytest.mark.parametrize("quantity", [1, 2])
+def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    deck.cards[0]["full_art"] = True
+    deck.cards[2]["finishes"] = ["foil"]
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        window = cast(tk.Toplevel, state["window"])
+        outer = window.winfo_children()[0]
+        controls = {
+            button.cget("text"): button
+            for frame in outer.winfo_children()
+            for button in frame.winfo_children()
+            if isinstance(button, ttk.Checkbutton)
+        }
+        picker = cast(EditionPicker, popup_rows(state)[0]["choice"])
+        deck.item["candidate_dpis"] = {0: 199, 1: 200}
+        for label, expected in (
+            ("Foil", ["broken"]),
+            ("Full art", ["front", "broken"]),
+            ("200 DPI ou plus", ["front", "two", "broken"]),
+            ("Foil", ["front", "two"]),
+            ("Full art", ["two"]),
+            ("200 DPI ou plus", ["front", "two", "broken"]),
+        ):
+            controls[label].invoke()
+            assert [row.printing_id for row in picker.filtered_rows()] == expected
 
 
 def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> None:

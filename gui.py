@@ -97,21 +97,19 @@ def edition_indices(
         )
 
     metadata = {key(c): c for c in cards if c.get("finishes") and all(key(c))}
+    if not (full_art or foil or high_dpi):
+        return list(range(len(cards)))
     indices = []
+    dpis = item.get("candidate_dpis", {})
     for index, card in enumerate(cards):
         info = metadata.get(key(card), card)
-        if full_art and not (info.get("full_art") or card.get("isFullArt")):
-            continue
-        if foil and not (
-            info.get("foil")
-            or "foil" in (info.get("finishes") or ())
-            or card.get("isFoil")
+        if (
+            (full_art and (info.get("full_art") or card.get("isFullArt")))
+            or (foil and (info.get("foil") or card.get("isFoil")
+                          or {"foil", "etched"}.intersection(info.get("finishes") or ())))
+            or (high_dpi and (dpis.get(index) or 0) >= 200)
         ):
-            continue
-        indices.append(index)
-    if high_dpi:
-        dpis = item.get("candidate_dpis", {})
-        return [i for i in indices if (dpis.get(i) or 0) > 200] or indices
+            indices.append(index)
     return indices
 
 
@@ -718,7 +716,7 @@ class DeckPrintApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Phyrexian Duplicator")
-        icon = BASE_DIR / "assets" / "proxymancer"
+        icon = BASE_DIR / "assets" / "phyrexian-duplicator-red"
         if sys.platform == "win32":
             self.root.iconbitmap(default=str(icon.with_suffix(".ico")))
             windows_shell.configure_window(self.root, icon.with_suffix(".ico"), (str(BASE_DIR / "gui.py"),))
@@ -1635,10 +1633,7 @@ class DeckPrintApp:
         format_bar = ttk.Frame(search_bar, style="Surface.TFrame")
         format_bar.grid(row=2, column=0, columnspan=5, sticky="w")
         self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
-        for label, variable in zip(
-            ("Full art", "Foil", "Plus de 200 DPI"), self.edition_filters, strict=True
-        ):
-            ttk.Checkbutton(format_bar, text=label, variable=variable).pack(side="left")
+        self._add_edition_filters(format_bar)
         self.preview_filters = ttk.Frame(search_bar, style="Preview.TFrame", padding=(7, 4))
         self.preview_filters.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(5, 0))
         self.preview_filters.columnconfigure(1, weight=1)
@@ -3045,6 +3040,17 @@ class DeckPrintApp:
             self.preview_tile_states[tile] = state
         self._bind_preview_tile(tile, state, kind, item, grid_index, window_id)
 
+    def _add_edition_filters(self, bar):
+        def changed():
+            if self.copy_popup_state:
+                for row in self.copy_popup_state["rows"]:
+                    self._update_copy_edition_arrows(row)
+
+        for label, variable in zip(
+            ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
+        ):
+            ttk.Checkbutton(bar, text=label, variable=variable, command=changed).pack(side="left")
+
     def _edition_indices(self, item: dict) -> list[int]:
         full_art, foil, dpi = self.edition_filters
         return edition_indices(item, full_art.get(), foil.get(), dpi.get())
@@ -3093,6 +3099,8 @@ class DeckPrintApp:
             rows=lambda: edition_rows(tile.preview_item),
             indices=lambda: self._edition_indices(tile.preview_item or {}),
             on_open=lambda picker: self._edition_menu_opened(picker, *self._tile_key(tile)),
+            on_empty=lambda: self._schedule_variant_scan(*self._tile_key(tile))
+            if self.edition_filters[2].get() else None,
             on_close=self._close_variant_popup,
             on_hover=lambda picker, row: self._edition_menu_hovered(
                 picker, tile.preview_item, row
@@ -3695,6 +3703,9 @@ class DeckPrintApp:
         popup.minsize(640, 420)
         outer = ttk.Frame(popup, padding=10)
         outer.pack(fill="both", expand=True)
+        filters = ttk.Frame(outer)
+        filters.pack(anchor="w", pady=(0, 6))
+        self._add_edition_filters(filters)
         body = ttk.Frame(outer)
         body.pack(fill="both", expand=True)
         content = ttk.Frame(body)

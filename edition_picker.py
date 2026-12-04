@@ -114,12 +114,14 @@ class EditionPicker(ttk.Combobox):
         palette: dict[str, str],
         on_hover: Callable[[EditionPicker, int | None], None] | None = None,
         indices: Callable[[], list[int]] | None = None,
+        on_empty: Callable[[], None] | None = None,
         opacity: float = MENU_OPACITY,
         **kwargs,
     ):
         super().__init__(master, state="readonly", **kwargs)
         self.rows = rows
         self.indices = indices
+        self.on_empty = on_empty
         self.menu_indices: list[int] = []
         self.on_open = on_open
         self.on_close = on_close
@@ -158,6 +160,8 @@ class EditionPicker(ttk.Combobox):
             return "break"
         self.entries = self.filtered_rows()
         if not self.entries:
+            if self.on_empty:
+                self.on_empty()
             return "break"
         self._previous_grab = self.grab_current()
         owner = self.winfo_toplevel()
