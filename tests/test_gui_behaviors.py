@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import io
 import queue
+import threading
 import tkinter as tk
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -66,6 +67,7 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
     # tournent, les cycles attendent donc d’être ramassés ici, sur le thread principal.
     collecting = gc.isenabled()
     gc.disable()
+    existing_threads = set(threading.enumerate())
     try:
         try:
             app = gui.DeckPrintApp(root)
@@ -76,6 +78,10 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
             yield app
         finally:
             app.close()
+            # Un worker encore actif déborderait sur le test suivant : il verrait
+            # ses propres patches (time.sleep…) et toucherait Tcl en parallèle.
+            for thread in set(threading.enumerate()) - existing_threads:
+                thread.join(timeout=10)
     finally:
         gc.collect()
         if collecting:
@@ -1159,6 +1165,49 @@ def test_virtual_recycling_preserves_selected_printing_dpi_and_face_mode() -> No
         labels = cast(list[ttk.Label], item["image_widgets"])
         assert not labels[0].winfo_manager()
         assert labels[1].winfo_manager()
+
+
+def test_double_faced_tile_row_fits_every_control() -> None:
+    """Une carte à deux faces garde ses boutons entiers sous les deux visuels."""
+    with _hidden_app() as app:
+        cards = _virtual_items(4)
+        item = cards[0]
+        printing = {
+            "id": "double",
+            "name": "Two Faced Test",
+            "lang": "fr",
+            "type_line": "Creature — Test",
+            "card_faces": [
+                {"name": "Front", "image_uris": {"png": "https://images.example/f.png"}},
+                {"name": "Back", "image_uris": {"png": "https://images.example/b.png"}},
+            ],
+        }
+        item["name"] = "Two Faced Test"
+        item["selected"] = printing
+        item["candidates"] = [printing]
+        item["warning"] = "Édition française introuvable."
+        _install_virtual_items(app, cards)
+        with (
+            patch.object(app.preview_canvas, "winfo_height", return_value=620),
+            patch.object(app.preview_canvas, "canvasy", return_value=0),
+        ):
+            fit = cast(Callable[[], None], dynamic_attribute(app, "_fit_rows_to_tiles"))
+            for _ in range(3):
+                _sync_virtual_tiles_now(app)
+                fit()
+            app.root.update_idletasks()
+
+            tile = cast(ttk.Frame, item["tile"])
+            window = item["canvas_window"]
+            itemcget = cast(
+                Callable[[object, str], str],
+                dynamic_attribute(app.preview_canvas, "itemcget"),
+            )
+            shown = int(itemcget(window, "height"))
+            assert shown >= tile.winfo_reqheight()
+            neighbour = cards[1]
+            rect = cast(tuple[int, int, int, int], neighbour["virtual_rect"])
+            assert rect[3] == shown
 
 
 def test_token_quantity_survives_virtual_tile_recycling() -> None:

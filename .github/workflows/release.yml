@@ -1,0 +1,61 @@
+name: Release
+
+# Pushing a version tag (for example v1.1.0) validates the code, builds the
+# standalone Windows executable and attaches it to the GitHub release of that
+# tag. GitHub adds the source code archives to every release automatically.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          # Same interpreter as the validated local build (Tk 9).
+          python-version: "3.15"
+
+      - name: Install dependencies
+        run: uv sync --group build
+
+      - name: Validate
+        run: |
+          uv run ruff check .
+          uv run pyright
+          uv run pytest -q
+
+      - name: Build the executable
+        run: uv run --group build pyinstaller --noconfirm --clean packaging/phyrexian-duplicator.spec
+
+      - name: Smoke test the generator entry point
+        shell: pwsh
+        run: |
+          $output = & dist/Phyrexian-Duplicator.exe --generate-pdf --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch "--pdf-path") { throw "Generator mode failed: $output" }
+
+      - name: Name the executable after the version
+        id: name
+        shell: pwsh
+        run: |
+          $version = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          $file = "Phyrexian-Duplicator-$version-windows.exe"
+          Move-Item dist/Phyrexian-Duplicator.exe "dist/$file"
+          "file=dist/$file" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-executable
+          path: ${{ steps.name.outputs.file }}
+
+      - name: Attach to the release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.name.outputs.file }}
