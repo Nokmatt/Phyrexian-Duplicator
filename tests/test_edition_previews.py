@@ -125,6 +125,25 @@ def photo_size(value: object) -> tuple[int, int]:
     return photo.width(), photo.height()
 
 
+def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        window = cast(tk.Toplevel, state["window"])
+        row = popup_rows(state)[0]
+        wait_for(app.root, lambda: row.get("photo") is not None)
+        window.geometry("640x420")
+        window.update()
+        footer = window.winfo_children()[0].winfo_children()[-1]
+        buttons = footer.winfo_children()
+        assert {button.cget("text") for button in buttons} == {"Annuler", "Appliquer"}
+        for button in buttons:
+            assert button.winfo_viewable()
+            y = button.winfo_rooty() - window.winfo_rooty()
+            assert 0 <= y < y + button.winfo_height() <= window.winfo_height()
+        finish_dialog(state, "Appliquer")
+
+
 @pytest.mark.parametrize("token", [False, True], ids=["carte", "jeton"])
 @pytest.mark.parametrize("dark", [False, True], ids=["clair", "sombre"])
 def test_popup_measures_both_faces_before_opening_grid_and_resizes(
@@ -418,6 +437,9 @@ def open_picker(app: gui.DeckPrintApp, deck: LocalDeck, where: str) -> EditionPi
     picker.event_generate("<ButtonPress-1>")
     app.root.update()
     assert picker.menu is not None and picker.menu.winfo_viewable()
+    # Avec la capture du menu, Tk sous Windows attend l'entrée du pointeur
+    # dans le canvas avant de lui transmettre le premier mouvement simulé.
+    picker.canvas.event_generate("<Enter>", x=10, y=8)
     return picker
 
 
@@ -519,6 +541,7 @@ def test_hovering_an_edition_previews_that_printing(
         app.root.update()
         assert picker.hovered is None and not preview.winfo_ismapped()
 
+        canvas.event_generate("<Enter>", x=10, y=10)
         canvas.event_generate("<Motion>", x=10, y=10)
         canvas.event_generate("<Escape>")
         assert picker.menu is None and picker.preview is None
@@ -545,3 +568,99 @@ def test_scrolling_under_a_still_pointer_previews_the_new_row(tmp_path: Path) ->
         assert picker.entries[1].printing_id == "two"
         canvas.event_generate("<Escape>")
         assert picker.menu is None
+
+
+def test_filtered_menu_and_preparation_arrows_use_original_indices(
+    tmp_path: Path,
+) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    deck.cards[1].update(full_art=True, finishes=["foil"])
+    with deck.visible(tmp_path) as app:
+        app.edition_filters[0].set(True)
+        app.edition_filters[1].set(True)
+        deck.item["candidate_dpis"] = {0: 300, 1: 200}
+        picker = open_picker(app, deck, "grille")
+        assert [entry.printing_id for entry in picker.entries] == ["two"]
+        # La première ligne visible correspond ici à la deuxième impression du deck.
+        picker.canvas.event_generate("<Motion>", x=10, y=8)
+        wait_for(
+            app.root,
+            lambda: ("https://images.invalid/large.png", picker.preview_bounds)
+            in app.edition_hover_thumbnails,
+        )
+        picker.dismiss()
+        tile = cast(ttk.Frame, deck.item["tile"])
+        step = cast(
+            Callable[[ttk.Frame, int], None],
+            dynamic_attribute(app, "_step_tile_edition"),
+        )
+        step(tile, 1)
+        assert deck.item["selected"] is deck.cards[1]
+        app.edition_filters[0].set(False)
+        app.edition_filters[1].set(False)
+        app.edition_filters[2].set(True)
+        assert picker.neighbor(-1) == 0
+        assert picker.neighbor(1) is None
+
+
+@pytest.mark.parametrize("quantity", [1, 2])
+def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    deck.cards[0]["full_art"] = True
+    deck.cards[2]["finishes"] = ["foil"]
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        window = cast(tk.Toplevel, state["window"])
+        outer = window.winfo_children()[0]
+        controls = {
+            button.cget("text"): button
+            for frame in outer.winfo_children()
+            for button in frame.winfo_children()
+            if isinstance(button, ttk.Checkbutton)
+        }
+        picker = cast(EditionPicker, popup_rows(state)[0]["choice"])
+        deck.item["candidate_dpis"] = {0: 199, 1: 200}
+        for label, expected in (
+            ("Foil", ["broken"]),
+            ("Full art", ["front", "broken"]),
+            ("200 DPI ou plus", ["front", "two", "broken"]),
+            ("Foil", ["front", "two"]),
+            ("Full art", ["two"]),
+            ("200 DPI ou plus", ["front", "two", "broken"]),
+        ):
+            controls[label].invoke()
+            assert [row.printing_id for row in picker.filtered_rows()] == expected
+
+
+def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        first, second = popup_rows(state)
+        wait_for(app.root, lambda: all(row.get("photo") for row in (first, second)))
+        window = cast(tk.Toplevel, state["window"])
+        window.geometry("1100x850")
+        wait_for(app.root, lambda: photo_size(second["photo"])[0] > 115)
+        label = cast(ttk.Label, second["preview"])
+        height = label.winfo_height()
+        previous = cast(ttk.Button, second["next_edition"])
+        previous.invoke()
+        assert second["photo"] is not None
+        assert label.winfo_height() == height
+        label.event_generate("<Button-1>")
+        wait_for(app.root, lambda: state.get("detail_photo") is not None)
+        assert state["detail_index"] == 1
+        panel = state["detail_canvas"]
+        old_photo = state["detail_photo"]
+        cast(ttk.Label, first["preview"]).event_generate("<Button-1>")
+        wait_for(
+            app.root,
+            lambda: (
+                state.get("detail_photo") is not None
+                and state["detail_photo"] is not old_photo
+            ),
+        )
+        assert state["detail_canvas"] is panel
+        assert state["detail_index"] == 0
+        width = photo_size(first["photo"])[0]
+        assert abs(photo_size(state["detail_photo"])[0] - width * 5) <= 1

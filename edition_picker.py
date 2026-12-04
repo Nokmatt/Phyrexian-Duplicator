@@ -113,11 +113,16 @@ class EditionPicker(ttk.Combobox):
         on_close: Callable[[EditionPicker], None],
         palette: dict[str, str],
         on_hover: Callable[[EditionPicker, int | None], None] | None = None,
+        indices: Callable[[], list[int]] | None = None,
+        on_empty: Callable[[], None] | None = None,
         opacity: float = MENU_OPACITY,
         **kwargs,
     ):
         super().__init__(master, state="readonly", **kwargs)
         self.rows = rows
+        self.indices = indices
+        self.on_empty = on_empty
+        self.menu_indices: list[int] = []
         self.on_open = on_open
         self.on_close = on_close
         self.on_hover = on_hover
@@ -153,8 +158,10 @@ class EditionPicker(ttk.Combobox):
     def post(self, _event: tk.Event | None = None) -> str:
         if self.menu is not None or self.instate(["disabled"]):
             return "break"
-        self.entries = self.rows()
+        self.entries = self.filtered_rows()
         if not self.entries:
+            if self.on_empty:
+                self.on_empty()
             return "break"
         self._previous_grab = self.grab_current()
         owner = self.winfo_toplevel()
@@ -169,7 +176,11 @@ class EditionPicker(ttk.Combobox):
                 lambda event: self.dismiss() if event.widget is menu else None,
             )
             menu.configure(background=self.palette["border"], padx=1, pady=1)
-            self.active = min(max(0, self.current()), len(self.entries) - 1)
+            self.active = (
+                self.menu_indices.index(self.current())
+                if self.current() in self.menu_indices
+                else 0
+            )
             self._build_list(menu)
             if self.tk.call("tk", "windowingsystem") == "win32":
                 # Match the lifetime and stacking of Tk's native combobox popdown.
@@ -306,10 +317,24 @@ class EditionPicker(ttk.Combobox):
         ):
             menu.bind(seq, self._key)
 
+    def filtered_rows(self) -> list[EditionRow]:
+        rows = self.rows()
+        self.menu_indices = self.indices() if self.indices else list(range(len(rows)))
+        return [rows[i] for i in self.menu_indices]
+
+    def neighbor(self, delta: int) -> int | None:
+        indices = (
+            self.indices() if self.indices else list(range(len(self.cget("values"))))
+        )
+        current = self.current()
+        if delta < 0:
+            return next((i for i in reversed(indices) if i < current), None)
+        return next((i for i in indices if i > current), None)
+
     def refresh_menu(self) -> None:
         if self.menu is None:
             return
-        rows = self.rows()
+        rows = self.filtered_rows()
         if not rows:
             self.dismiss()
             return
@@ -565,7 +590,7 @@ class EditionPicker(ttk.Combobox):
         return "break"
 
     def _select(self, index: int):
-        self.current(index)
+        self.current(self.menu_indices[index])
         self.dismiss()
         self.event_generate("<<ComboboxSelected>>")
 
