@@ -125,6 +125,25 @@ def photo_size(value: object) -> tuple[int, int]:
     return photo.width(), photo.height()
 
 
+def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        window = cast(tk.Toplevel, state["window"])
+        row = popup_rows(state)[0]
+        wait_for(app.root, lambda: row.get("photo") is not None)
+        window.geometry("640x420")
+        window.update()
+        footer = window.winfo_children()[0].winfo_children()[-1]
+        buttons = footer.winfo_children()
+        assert {button.cget("text") for button in buttons} == {"Annuler", "Appliquer"}
+        for button in buttons:
+            assert button.winfo_viewable()
+            y = button.winfo_rooty() - window.winfo_rooty()
+            assert 0 <= y < y + button.winfo_height() <= window.winfo_height()
+        finish_dialog(state, "Appliquer")
+
+
 @pytest.mark.parametrize("token", [False, True], ids=["carte", "jeton"])
 @pytest.mark.parametrize("dark", [False, True], ids=["clair", "sombre"])
 def test_popup_measures_both_faces_before_opening_grid_and_resizes(

@@ -3823,7 +3823,8 @@ class DeckPrintApp:
             popup.bind("<Configure>", lambda event: self._schedule_copy_resize(event, state))
 
         buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(8, 0))
+        # Reserve the actions' height before the expanding card preview.
+        buttons.pack(side="bottom", before=body, fill="x", pady=(8, 0))
         self._icon_button(
             buttons, "close", text="Annuler", command=lambda: self._close_copy_popup(False)
         ).pack(side="right", padx=(6, 0))
