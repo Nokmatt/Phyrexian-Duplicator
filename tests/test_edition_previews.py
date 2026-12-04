@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import queue
 import time
 import tkinter as tk
@@ -37,6 +38,12 @@ def wait_for(root: tk.Tk, condition: Callable[[], bool]) -> None:
             return
         time.sleep(0.012)
     raise AssertionError("La fenêtre Tk n’a pas reçu le résultat attendu.")
+
+
+TWO_FACE_URIS = (
+    "https://images.invalid/large.png",
+    "https://images.invalid/small.png",
+)
 
 
 class LocalDeck:
@@ -147,7 +154,9 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
 @pytest.mark.parametrize("token", [False, True], ids=["carte", "jeton"])
 @pytest.mark.parametrize("dark", [False, True], ids=["clair", "sombre"])
 def test_popup_measures_both_faces_before_opening_grid_and_resizes(
-    tmp_path: Path, token: bool, dark: bool,
+    tmp_path: Path,
+    token: bool,
+    dark: bool,
 ) -> None:
     """Ouvrir directement la fenêtre doit suffire à mesurer les éditions en cache."""
     deck = LocalDeck(tmp_path, 1)
@@ -216,7 +225,14 @@ def test_zoom_tracks_hover_toggle_and_applied_copy(tmp_path: Path, token: bool) 
         wait_for(app.root, lambda: all(r.get("photo") for r in (a, b)))
         label = cast(ttk.Label, b["preview"])
         label.event_generate("<Enter>")
-        wait_for(app.root, lambda: "zoom_photo" in state)
+
+        def zoom_matches_thumbnail() -> bool:
+            # Un redimensionnement peut remplacer la miniature : le zoom suit alors.
+            return "zoom_photo" in state and photo_size(state["zoom_photo"])[0] == (
+                photo_size(b["photo"])[0] * 3
+            )
+
+        wait_for(app.root, zoom_matches_thumbnail)
         width, height = photo_size(b["photo"])
         zoom_width, zoom_height = photo_size(state["zoom_photo"])
         # Le respect des proportions de la source peut arrondir la hauteur d’un pixel.
@@ -251,7 +267,8 @@ def test_zoom_tracks_hover_toggle_and_applied_copy(tmp_path: Path, token: bool) 
 
 @pytest.mark.parametrize("quantity", [1, 2])
 def test_arrows_browse_only_the_current_copy_and_follow_the_picker(
-    tmp_path: Path, quantity: int,
+    tmp_path: Path,
+    quantity: int,
 ) -> None:
     deck = LocalDeck(tmp_path, quantity)
     deck.cards.pop()  # Deux éditions munies d’un aperçu local.
@@ -461,9 +478,10 @@ def test_hover_preview_sits_beside_the_list_inside_the_screen() -> None:
         1240,
         688,
     )
-    assert hover_preview_position(
-        (10, 0, 300, 300), (252, 352), (0, 0, 560, 1040)
-    ) == (308, 0)
+    assert hover_preview_position((10, 0, 300, 300), (252, 352), (0, 0, 560, 1040)) == (
+        308,
+        0,
+    )
     # Un écran secondaire à gauche a des coordonnées négatives.
     assert hover_preview_position(
         (-1500, 100, 400, 300), (252, 352), (-1920, 0, 0, 1040)
@@ -488,9 +506,7 @@ def test_open_edition_list_lets_the_cards_show_through(
 
 
 @pytest.mark.parametrize("where", ["grille", "dialogue"])
-def test_hovering_an_edition_previews_that_printing(
-    tmp_path: Path, where: str
-) -> None:
+def test_hovering_an_edition_previews_that_printing(tmp_path: Path, where: str) -> None:
     """Le survol d’une édition affiche sa carte à côté de la liste, sans la masquer."""
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path) as app:
@@ -512,7 +528,7 @@ def test_hovering_an_edition_previews_that_printing(
         wait_for(app.root, lambda: previewed() is not None)
         assert photo_size(previewed()) == (250, 350)
         assert (
-            "https://images.invalid/front.png",
+            ("https://images.invalid/front.png",),
             picker.preview_bounds,
         ) in app.edition_hover_thumbnails
         preview = cast(tk.Toplevel, picker.preview)
@@ -585,8 +601,9 @@ def test_filtered_menu_and_preparation_arrows_use_original_indices(
         picker.canvas.event_generate("<Motion>", x=10, y=8)
         wait_for(
             app.root,
-            lambda: ("https://images.invalid/large.png", picker.preview_bounds)
-            in app.edition_hover_thumbnails,
+            lambda: any(
+                uris == TWO_FACE_URIS for uris, _bounds in app.edition_hover_thumbnails
+            ),
         )
         picker.dismiss()
         tile = cast(ttk.Frame, deck.item["tile"])
@@ -719,7 +736,9 @@ def test_extension_and_random_selection_survive_dialog_resize(
     deck.cards[2].update(set="tarkir", set_name="Tarkir", lang="fr")
     with deck.visible(tmp_path) as app:
         expected = (
-            "Toutes les extensions", "Tarkir (TARKIR) · EN", "Tarkir (TARKIR) · FR",
+            "Toutes les extensions",
+            "Tarkir (TARKIR) · EN",
+            "Tarkir (TARKIR) · FR",
         )
         deck_picker = app.extension_picker
         assert tuple(deck_picker.cget("values")) == expected
@@ -758,3 +777,72 @@ def test_deck_extension_preserves_matching_copy_choices(tmp_path: Path) -> None:
         picker.set("TARKIR (TARKIR) · FR")
         picker.event_generate("<<ComboboxSelected>>")
         assert deck.item["copy_printing_ids"] == ["front", "broken", "front"]
+
+
+def test_two_faces_render_side_by_side_with_a_transparent_gap(tmp_path: Path) -> None:
+    """Les deux faces sont mises à la même hauteur, côte à côte, dans la boîte."""
+    front, back = tmp_path / "front.png", tmp_path / "back.png"
+    Image.new("RGB", (500, 700), "red").save(front)
+    Image.new("RGB", (1000, 1400), "blue").save(back)
+    bounds = gui.faces_bounds((100, 140), 2)
+
+    with Image.open(
+        io.BytesIO(gui.render_copy_popup_thumbnail((front, back), bounds))
+    ) as sheet:
+        width, height = sheet.size
+        assert bounds == (204, 140) and height == 140 and 200 <= width <= 204
+        rgba = sheet.convert("RGBA")
+
+        def pixel(x: int) -> tuple[int, int, int, int]:
+            return cast(tuple[int, int, int, int], rgba.getpixel((x, 70)))
+
+        assert pixel(10)[:3] == (255, 0, 0)
+        assert pixel(width - 10)[:3] == (0, 0, 255)
+        assert pixel(width // 2)[3] == 0
+
+
+def test_choose_edition_window_shows_both_faces(tmp_path: Path) -> None:
+    """La fenêtre de choix d’édition montre les deux faces d’une carte recto verso."""
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        (row,) = popup_rows(state)
+        wait_for(app.root, lambda: row.get("photo") is not None)
+        width, height = photo_size(row["photo"])
+        assert width < height  # Une seule face pour l’édition « front ».
+
+        picker = cast(EditionPicker, row["choice"])
+        picker.current(1)
+        picker.event_generate("<<ComboboxSelected>>")
+        wait_for(
+            app.root,
+            lambda: (
+                row.get("selected_id") == "two"
+                and row.get("photo") is not None
+                and photo_size(row["photo"])[0] > photo_size(row["photo"])[1]
+            ),
+        )
+        width, height = photo_size(row["photo"])
+        assert abs(width / height - 2 * 5 / 7 - gui.FACE_GAP_RATIO) < 0.02
+        finish_dialog(state, "Annuler")
+
+
+def test_hovering_a_double_faced_edition_previews_both_faces(tmp_path: Path) -> None:
+    """Au survol de la liste, une édition recto verso s’affiche en entier."""
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        picker = open_picker(app, deck, "grille")
+        assert picker.entries[1].printing_id == "two"
+        picker.canvas.event_generate("<Motion>", x=10, y=picker.row_height + 10)
+
+        def previewed() -> object:
+            return dynamic_attribute(picker, "_preview_image")
+
+        wait_for(app.root, lambda: previewed() is not None)
+        bounds = gui.faces_bounds(picker.preview_bounds, 2)
+        assert (TWO_FACE_URIS, bounds) in app.edition_hover_thumbnails
+        width, height = photo_size(previewed())
+        assert height == bounds[1] and width > 2 * picker.preview_bounds[0] - 10
+        frame = cast(tk.Toplevel, picker.preview).nametowidget("frame")
+        assert int(frame.cget("width")) == bounds[0]
+        picker.canvas.event_generate("<Escape>")

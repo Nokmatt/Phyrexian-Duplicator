@@ -628,16 +628,53 @@ def render_preview_thumbnails(
         rgb.close()
 
 
-def render_copy_popup_thumbnail(path: Path, bounds: tuple[int, int]) -> bytes:
-    """Fit the original image into the requested on-screen bounds."""
-    with Image.open(path) as source:
-        image = preview_rgb(source)
-        scale = min(bounds[0] / image.width, bounds[1] / image.height)
-        size = tuple(max(1, round(dimension * scale)) for dimension in image.size)
-        image = image.resize(size, Image.Resampling.LANCZOS)
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG", optimize=False, compress_level=1)
-        return buffer.getvalue()
+# Space between the faces of a double-faced card, as a share of the card height.
+FACE_GAP_RATIO = 0.03
+
+
+def card_face_uris(card: dict) -> tuple[str, ...]:
+    """Preview URI of every printed face, so a double-faced card is shown whole."""
+    face_count = max(1, len(list(generator.image_candidates(card))))
+    return tuple(uri for face in range(face_count) if (uri := preview_uri(card, face)))
+
+
+def faces_bounds(bounds: tuple[int, int], face_count: int) -> tuple[int, int]:
+    """Widen a one-card box so ``face_count`` faces fit side by side at the same height."""
+    width, height = bounds
+    gap = round(height * FACE_GAP_RATIO)
+    return width * face_count + gap * (face_count - 1), height
+
+
+def render_copy_popup_thumbnail(
+    paths: Path | tuple[Path, ...], bounds: tuple[int, int]
+) -> bytes:
+    """Fit the face images, side by side, into the requested on-screen bounds."""
+    faces: list[Image.Image] = []
+    for path in (paths,) if isinstance(paths, Path) else paths:
+        with Image.open(path) as source:
+            faces.append(preview_rgb(source).convert("RGBA"))
+    height = min(face.height for face in faces)
+    faces = [
+        face if face.height == height else face.resize(
+            (max(1, round(face.width * height / face.height)), height), Image.Resampling.LANCZOS
+        )
+        for face in faces
+    ]
+    gap = round(height * FACE_GAP_RATIO) if len(faces) > 1 else 0
+    # A transparent gap blends with the light or dark theme behind the preview.
+    image = Image.new("RGBA", (sum(face.width for face in faces) + gap * (len(faces) - 1), height))
+    left = 0
+    for face in faces:
+        image.paste(face, (left, 0))
+        left += face.width + gap
+    scale = min(bounds[0] / image.width, bounds[1] / image.height)
+    size = tuple(max(1, round(dimension * scale)) for dimension in image.size)
+    image = image.resize(size, Image.Resampling.LANCZOS)
+    if len(faces) == 1:
+        image = image.convert("RGB")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=False, compress_level=1)
+    return buffer.getvalue()
 
 
 class PreviewJob(NamedTuple):
@@ -839,7 +876,9 @@ class DeckPrintApp:
         self.hover_zoom_enabled = tk.BooleanVar(root, value=True)
         # Pending hover preview of an edition list row, and recent thumbnails.
         self.edition_hover_request: tuple[threading.Event, EditionPicker, int] | None = None
-        self.edition_hover_thumbnails: OrderedDict[tuple[str, tuple[int, int]], bytes] = OrderedDict()
+        self.edition_hover_thumbnails: OrderedDict[
+            tuple[tuple[str, ...], tuple[int, int]], bytes
+        ] = OrderedDict()
         self.api_logger = generator.ApiLogger(
             CACHE_DIR / "api.log", callback=lambda message: self.events.put(("log", message)))
         self.process: subprocess.Popen | None = None
@@ -2341,28 +2380,28 @@ class DeckPrintApp:
         if row is None or not 0 <= row < len(picker.menu_indices):
             return
         card = cards[picker.menu_indices[row]]
-        face = 1 if (item.get("face_mode") == "face2"
-                     and len(list(generator.image_candidates(card))) == 2) else 0
-        uri = preview_uri(card, face)
-        if not uri:
+        uris = card_face_uris(card)
+        if not uris:
             picker.show_preview(row, None, "Aucun visuel disponible")
             return
-        bounds = picker.preview_bounds
-        thumbnail = self.edition_hover_thumbnails.get((uri, bounds))
+        bounds = faces_bounds(picker.preview_bounds, len(uris))
+        thumbnail = self.edition_hover_thumbnails.get((uris, bounds))
         if thumbnail is not None:
-            self.edition_hover_thumbnails.move_to_end((uri, bounds))
-            picker.show_preview(row, ImageTk.PhotoImage(data=thumbnail, master=picker))
+            self.edition_hover_thumbnails.move_to_end((uris, bounds))
+            picker.show_preview(row, ImageTk.PhotoImage(data=thumbnail, master=picker), size=bounds)
             return
-        picker.show_preview(row, None, "Chargement de l’aperçu…")
+        picker.show_preview(row, None, "Chargement de l’aperçu…", size=bounds)
         ticket = threading.Event()
         self.edition_hover_request = ticket, picker, row
-        self.preview_jobs.put(("edition_hover_image", self.preview_generation, ticket, uri,
-                               generator.preview_image_path(PREVIEW_DIR, uri), bounds))
+        paths = tuple(generator.preview_image_path(PREVIEW_DIR, uri) for uri in uris)
+        self.preview_jobs.put(("edition_hover_image", self.preview_generation, ticket, uris,
+                               paths, bounds))
 
-    def _edition_hover_ready(self, ticket: threading.Event, uri: str, bounds: tuple[int, int],
-                             thumbnail: bytes | None, error: str = "") -> None:
+    def _edition_hover_ready(self, ticket: threading.Event, uris: tuple[str, ...],
+                             bounds: tuple[int, int], thumbnail: bytes | None,
+                             error: str = "") -> None:
         if thumbnail is not None:
-            self.edition_hover_thumbnails[(uri, bounds)] = thumbnail
+            self.edition_hover_thumbnails[(uris, bounds)] = thumbnail
             while len(self.edition_hover_thumbnails) > EDITION_HOVER_CACHE_SIZE:
                 self.edition_hover_thumbnails.popitem(last=False)
         request = self.edition_hover_request
@@ -2371,9 +2410,9 @@ class DeckPrintApp:
         self.edition_hover_request = None
         _ticket, picker, row = request
         if thumbnail is None:
-            picker.show_preview(row, None, "Aperçu indisponible")
+            picker.show_preview(row, None, "Aperçu indisponible", size=bounds)
         else:
-            picker.show_preview(row, ImageTk.PhotoImage(data=thumbnail, master=picker))
+            picker.show_preview(row, ImageTk.PhotoImage(data=thumbnail, master=picker), size=bounds)
 
     def _on_preview_mousewheel(self, event):
         canvas = self.preview_canvas
@@ -4120,9 +4159,7 @@ class DeckPrintApp:
             row.pop("render_key", None)
             if row.get("detail_ticket"):
                 row["detail_ticket"].set()
-        face = 1 if (state["item"].get("face_mode") == "face2"
-                     and len(list(generator.image_candidates(card))) == 2) else 0
-        uri = preview_uri(card, face)
+        uris = card_face_uris(card)
         if purpose == "detail":
             canvas = state["detail_canvas"]
             bounds = (canvas.winfo_width() - 16, canvas.winfo_height() - 16)
@@ -4134,14 +4171,16 @@ class DeckPrintApp:
         elif state["single"]:
             bounds = (preview.winfo_width() - 4, preview.winfo_height() - 4)
         else:
-            bounds = row["bounds"]
-        key = (printing_id, uri, bounds)
+            # Rows size one card; a double-faced printing gets room for both faces.
+            bounds = faces_bounds(row["bounds"], max(1, len(uris)))
+            row["panel"].configure(width=bounds[0] + 4)
+        key = (printing_id, uris, bounds)
         if purpose == "preview" and row.get("render_key") == key:
             return
         slot = purpose + "_ticket"
         if row.get(slot):
             row[slot].set()
-        if not uri:
+        if not uris:
             preview.configure(image="", text="Aucun visuel disponible")
             return
         if min(bounds) < 1:
@@ -4149,9 +4188,11 @@ class DeckPrintApp:
         if purpose == "preview":
             row["render_key"] = key
         ticket = row[slot] = threading.Event()
-        digest = hashlib.sha256(uri.encode("utf-8")).hexdigest()
+        paths = tuple(
+            PREVIEW_DIR / f"{hashlib.sha256(uri.encode('utf-8')).hexdigest()}.img" for uri in uris
+        )
         self.preview_jobs.put(("copy_popup_image", state["generation"], row_index, purpose,
-                               ticket, uri, PREVIEW_DIR / f"{digest}.img", bounds))
+                               ticket, uris, paths, bounds))
 
     def _show_copy_detail(self, index: int) -> None:
         state = self.copy_popup_state
@@ -4212,10 +4253,7 @@ class DeckPrintApp:
             if row["bounds"] != (width, height):
                 row["bounds"] = width, height
                 panel = row["panel"]
-                panel.configure(
-                    width=width + 4,
-                    height=height + row["navigation"].winfo_reqheight() + 8,
-                )
+                panel.configure(height=height + row["navigation"].winfo_reqheight() + 8)
                 self._queue_copy_popup_preview(i)
 
     def _start_copy_zoom(self, index: int):
@@ -5099,22 +5137,24 @@ class DeckPrintApp:
                     )))
 
                 elif job[0] == "copy_popup_image":
-                    _, generation, row_index, purpose, ticket, uri, path, bounds = job
+                    _, generation, row_index, purpose, ticket, uris, paths, bounds = job
                     if ticket.is_set():
                         continue
-                    self._download_preview_file(uri, path, session)
+                    for uri, path in zip(uris, paths, strict=True):
+                        self._download_preview_file(uri, path, session)
                     if not ticket.is_set():
-                        thumbnail = render_copy_popup_thumbnail(path, bounds)
+                        thumbnail = render_copy_popup_thumbnail(paths, bounds)
                         self.events.put(("copy_popup_preview_ready", (
                             generation, row_index, purpose, ticket, thumbnail, "")))
                 elif job[0] == "edition_hover_image":
-                    _, _generation, ticket, uri, path, bounds = job
+                    _, _generation, ticket, uris, paths, bounds = job
                     if ticket.is_set():
                         continue
-                    self._download_preview_file(uri, path, session)
+                    for uri, path in zip(uris, paths, strict=True):
+                        self._download_preview_file(uri, path, session)
                     if not ticket.is_set():
-                        thumbnail = render_copy_popup_thumbnail(path, bounds)
-                        self.events.put(("edition_hover_ready", (ticket, uri, bounds, thumbnail)))
+                        thumbnail = render_copy_popup_thumbnail(paths, bounds)
+                        self.events.put(("edition_hover_ready", (ticket, uris, bounds, thumbnail)))
                 elif job[0] == "quality_dpi":
                     _, generation, uri = job
                     dpi = self._measure_preview_image(uri, session, measured)
