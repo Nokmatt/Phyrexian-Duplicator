@@ -23,7 +23,11 @@ Pour utiliser la ligne de commande avec la decklist d’exemple incluse dans les
 uv run python prototype.py deck.txt --out output
 ```
 
-Les images, le cache et le journal créés localement se trouvent dans `output/`. La préparation d’un nouveau deck nécessite un accès à Moxfield, Gatherer et Scryfall selon les données demandées.
+Les images, le cache et le journal créés localement se trouvent dans `output/`. Dans l’interface, le PDF est enregistré par défaut dans le dossier Téléchargements ; tu peux choisir un autre dossier de destination.
+
+Le bouton **Enregistrer le deck** sauvegarde le deck préparé dans un fichier JSON, et **Ouvrir un deck** le recharge avec les quantités, les tokens, les éditions, les faces et les choix propres à chaque exemplaire. À la fermeture, l’application sauvegarde aussi le travail en cours et le reprend au prochain lancement, y compris une préparation interrompue. Le bouton **Arrêter**, à côté de la barre de progression, interrompt le traitement en cours.
+
+La préparation d’un nouveau deck nécessite un accès à Moxfield, Gatherer et Scryfall selon les données demandées.
 
 ## Développement
 

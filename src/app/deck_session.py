@@ -1,73 +1,139 @@
 """Versioned JSON files for prepared decks and interrupted preparations."""
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import cast
 
+VERSION = 1
+_LANGUAGES: tuple[list[str], ...] = (["en"], ["fr"], ["en", "fr"])
 _FIELDS = (
-    "kind", "index", "name", "quantity", "board", "search_name", "oracle_id",
-    "scryfall_id", "id", "source", "printing", "candidates", "selected", "warning",
-    "localized_placeholder_seen", "face_mode", "copy_printing_ids",
+    "kind",
+    "index",
+    "name",
+    "quantity",
+    "board",
+    "search_name",
+    "oracle_id",
+    "scryfall_id",
+    "id",
+    "source",
+    "printing",
+    "candidates",
+    "selected",
+    "warning",
+    "localized_placeholder_seen",
+    "face_mode",
+    "copy_printing_ids",
 )
+_TEXT_SETTINGS = ("source", "url", "output", "pdf_name", "auto_pdf_name")
 
 
-def snapshot_item(item: dict[str, object]) -> dict[str, object]:
+def snapshot_item(item: Mapping[str, object]) -> dict[str, object]:
     """Collect deck data without transferring Tk widgets or pending jobs."""
     return {key: item[key] for key in _FIELDS if key in item}
 
 
-def save_session(path: Path, data: dict[str, object]) -> None:
+def save_session(path: Path, data: Mapping[str, object]) -> None:
+    """Write the session atomically so a crash never leaves a truncated file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
+    temporary: Path | None = None
     try:
         with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False,
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            suffix=".tmp",
+            delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            json.dump({"version": 1, **data}, stream, ensure_ascii=False)
+            json.dump({"version": VERSION, **data}, stream, ensure_ascii=False)
         temporary.replace(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
+def _mapping(value: object) -> dict[str, object] | None:
+    # JSON objects always have string keys.
+    return cast(dict[str, object], value) if isinstance(value, dict) else None
+
+
+def _sequence(value: object) -> list[object] | None:
+    return cast(list[object], value) if isinstance(value, list) else None
+
+
+def _valid_row(value: object) -> bool:
+    row = _mapping(value)
+    return row is not None and isinstance(row.get("input_name"), str)
+
+
+def _valid_item(value: object) -> bool:
+    item = _mapping(value)
+    if item is None or not isinstance(item.get("name"), str):
+        return False
+    if type(item.get("quantity")) is not int:
+        return False
+    candidates = _sequence(item.get("candidates"))
+    if candidates is None:
+        return False
+    for candidate in candidates:
+        card = _mapping(candidate)
+        if card is None or not isinstance(card.get("id"), str):
+            return False
+    selected = item.get("selected")
+    return selected is None or isinstance(selected, dict)
+
+
+def _valid_deck(value: object) -> bool:
+    deck = _mapping(value)
+    if deck is None:
+        return False
+    rows = _sequence(deck.get("rows"))
+    cards = _sequence(deck.get("cards"))
+    tokens = _sequence(deck.get("tokens"))
+    if rows is None or cards is None or tokens is None or len(rows) != len(cards):
+        return False
+    return (
+        all(_valid_row(row) for row in rows)
+        and all(_valid_item(item) for item in (*cards, *tokens))
+        and deck.get("languages") in _LANGUAGES
+        and isinstance(deck.get("include_tokens"), bool)
+    )
+
+
+def _valid_pending(value: object) -> bool:
+    pending = _mapping(value)
+    return (
+        pending is not None
+        and isinstance(pending.get("source"), str)
+        and isinstance(pending.get("is_url"), bool)
+        and isinstance(pending.get("include_tokens"), bool)
+        and pending.get("languages") in _LANGUAGES
+        and isinstance(pending.get("append"), bool)
+    )
+
+
+def _valid_partial(value: object) -> bool:
+    items = _sequence(value)
+    return items is not None and all(_valid_item(item) for item in items)
+
+
 def load_session(path: Path) -> dict[str, object]:
-    payload: object = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("version") != 1:
+    """Read a session and validate every field the application consumes."""
+    payload = _mapping(json.loads(path.read_text(encoding="utf-8")))
+    if payload is None or payload.get("version") != VERSION:
         raise ValueError("Format de sauvegarde non reconnu.")
-    # Validate the fields consumed by the application before replacing a deck.
-    result = payload.get("deck")
-    if result is not None:
-        if not isinstance(result, dict):
-            raise ValueError("Deck enregistré invalide.")
-        rows, cards, tokens = (result.get(key) for key in ("rows", "cards", "tokens"))
-        if (
-            not isinstance(rows, list) or not isinstance(cards, list)
-            or not isinstance(tokens, list) or len(rows) != len(cards)
-            or any(not isinstance(row, dict) or not isinstance(row.get("input_name"), str)
-                   for row in rows)
-            or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
-                   or type(item.get("quantity")) is not int
-                   or not isinstance(item.get("candidates"), list)
-                   or any(not isinstance(card, dict) or not isinstance(card.get("id"), str)
-                          for card in item["candidates"])
-                   or (item.get("selected") is not None
-                       and not isinstance(item["selected"], dict))
-                   for item in (*cards, *tokens))
-            or result.get("languages") not in (["en"], ["fr"], ["en", "fr"])
-            or not isinstance(result.get("include_tokens"), bool)
-        ):
-            raise ValueError("Le contenu du deck enregistré est invalide.")
-    for key in ("source", "url", "output", "pdf_name", "auto_pdf_name"):
-        if not isinstance(payload.get(key), str):
-            raise ValueError("Les paramètres du deck enregistré sont invalides.")
+    deck = payload.get("deck")
+    if deck is not None and not _valid_deck(deck):
+        raise ValueError("Le contenu du deck enregistré est invalide.")
+    if any(not isinstance(payload.get(key), str) for key in _TEXT_SETTINGS):
+        raise ValueError("Les paramètres du deck enregistré sont invalides.")
     pending = payload.get("pending")
-    if pending is not None and (
-        not isinstance(pending, dict) or not isinstance(pending.get("source"), str)
-        or not isinstance(pending.get("is_url"), bool)
-        or not isinstance(pending.get("include_tokens"), bool)
-        or pending.get("languages") not in (["en"], ["fr"], ["en", "fr"])
-        or not isinstance(pending.get("append"), bool)
-    ):
+    if pending is not None and not _valid_pending(pending):
         raise ValueError("La préparation enregistrée est invalide.")
-    return dict(payload)
+    for key in ("partial_cards", "partial_tokens"):
+        if key in payload and not _valid_partial(payload[key]):
+            raise ValueError("La préparation enregistrée est invalide.")
+    return payload

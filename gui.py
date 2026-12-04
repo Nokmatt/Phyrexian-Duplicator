@@ -10,6 +10,7 @@ import json
 import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
+from functools import cache
 from concurrent.futures import ThreadPoolExecutor
 import os
 import queue
@@ -383,6 +384,8 @@ PHYREXIAN_DARK_COLORS = {
     "scroll_thumb": "#7B6F80",
     "best_dpi": "#4A3826",
 }
+# Text width, in characters, shared by the palette and light/dark switches.
+THEME_SWITCH_WIDTH = 15
 THEME_PALETTES = {
     ("classic", False): CLASSIC_LIGHT_COLORS,
     ("classic", True): CLASSIC_DARK_COLORS,
@@ -394,6 +397,17 @@ THEME_PALETTES = {
 def _circle_stroke(cx: float, cy: float, radius: float, steps: int = 20) -> tuple[tuple[float, float], ...]:
     return tuple(
         (cx + radius * math.cos(2 * math.pi * i / steps), cy + radius * math.sin(2 * math.pi * i / steps))
+        for i in range(steps + 1)
+    )
+
+
+def _arc_stroke(
+    cx: float, cy: float, radius: float, start: float, end: float, steps: int = 14,
+) -> tuple[tuple[float, float], ...]:
+    """Points of a circular arc between two angles expressed in degrees."""
+    return tuple(
+        (cx + radius * math.cos(math.radians(start + (end - start) * i / steps)),
+         cy + radius * math.sin(math.radians(start + (end - start) * i / steps)))
         for i in range(steps + 1)
     )
 
@@ -431,9 +445,21 @@ ACTION_ICON_STROKES = {
     "card": (((4, 1), (12, 1), (12, 15), (4, 15), (4, 1)), ((6, 6), (10, 6)), ((6, 10), (10, 10))),
     # Phyrexian mana symbol: a circle crossed by a vertical bar.
     "phyrexian": (_circle_stroke(8, 8, 5), ((8, 1), (8, 15))),
+    # Light/dark switch: the sun offers the light mode, the crescent the dark one.
+    "sun": (_circle_stroke(8, 8, 3, steps=12), ((8, 1), (8, 3)), ((8, 13), (8, 15)),
+            ((1, 8), (3, 8)), ((13, 8), (15, 8)), ((3, 3), (4, 4)), ((12, 12), (13, 13)),
+            ((3, 13), (4, 12)), ((12, 4), (13, 3))),
+    "moon": (_arc_stroke(8, 8, 6, 60, 300) + _arc_stroke(11, 8, 5, 235, 125, steps=10),),
     "grid": (((1, 2), (7, 2), (7, 7), (1, 7), (1, 2)), ((9, 2), (15, 2), (15, 7), (9, 7), (9, 2)),
              ((1, 9), (7, 9), (7, 14), (1, 14), (1, 9)), ((9, 9), (15, 9), (15, 14), (9, 14), (9, 9))),
 }
+
+
+@cache
+def missing_card_image() -> Image.Image:
+    """Decode the placeholder once with Pillow; Tk 9's PNG reader fails intermittently."""
+    with Image.open(BASE_DIR / "assets" / "card-not-found.png") as image:
+        return image.convert("RGB")
 
 
 def preview_card_type(card: dict[str, object] | None) -> str:
@@ -747,9 +773,7 @@ class DeckPrintApp:
         self.ui_colors: dict[str, str] = {}
         self.theme_images: dict[str, list[ImageTk.PhotoImage]] = {}
         self._setup_styles()
-        self.missing_card_preview = tk.PhotoImage(
-            master=root, file=BASE_DIR / "assets" / "card-not-found.png"
-        )
+        self.missing_card_preview = ImageTk.PhotoImage(missing_card_image(), master=root)
 
         self.mode = tk.StringVar(value="decklist")
         self.moxfield_url = tk.StringVar()
@@ -1300,8 +1324,15 @@ class DeckPrintApp:
         self.preview_type_images.clear()
         for label, button in self.preview_type_buttons.items():
             button.configure(image=self._preview_type_image_spec(label))
-        self.theme_button.configure(text="Mode clair" if self.dark_mode else "Mode sombre")
+        self.theme_button.configure(text=self._theme_button_text())
+        self._set_action_icon(self.theme_button, self._theme_button_icon())
         self.palette_button.configure(text=self._palette_button_text())
+
+    def _theme_button_text(self) -> str:
+        return "Mode clair" if self.dark_mode else "Mode sombre"
+
+    def _theme_button_icon(self) -> str:
+        return "sun" if self.dark_mode else "moon"
 
     def _palette_button_text(self) -> str:
         return "Mode classique" if self.palette == "phyrexian" else "Mode Phyrexian"
@@ -1525,14 +1556,18 @@ class DeckPrintApp:
         )
         self.stop_preparation_button.grid(row=1, column=3, sticky="ew", padx=(8, 0))
         self.stop_preparation_button.grid_remove()
-        self.theme_button = ttk.Button(
-            status, text="Mode clair", command=self._toggle_theme, style="Quiet.TButton", width=18,
+        # Both switches share an icon and a text width so they render at the same size.
+        self.theme_button = self._icon_button(
+            status, self._theme_button_icon(), text=self._theme_button_text(),
+            command=self._toggle_theme, style="Quiet.TButton", compound="left",
         )
+        self.theme_button.configure(width=THEME_SWITCH_WIDTH)
         self.theme_button.grid(row=0, column=3, sticky="e", padx=(8, 0), pady=(0, 4))
-        self.palette_button = ttk.Button(
-            status, text=self._palette_button_text(), command=self._toggle_palette,
-            style="Quiet.TButton", width=18,
+        self.palette_button = self._icon_button(
+            status, "phyrexian", text=self._palette_button_text(), command=self._toggle_palette,
+            style="Quiet.TButton", compound="left",
         )
+        self.palette_button.configure(width=THEME_SWITCH_WIDTH)
         self.palette_button.grid(row=0, column=2, sticky="e", padx=(12, 0), pady=(0, 4))
         ttk.Label(status, textvariable=self.status, style="Status.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 4)
@@ -5645,8 +5680,16 @@ class DeckPrintApp:
             if not messagebox.askyesno("Génération en cours", "Arrêter la génération et fermer l’application ?"):
                 return
             self.process.terminate()
-        if self.session_path is not None and not self._save_session_file(self.session_path):
-            return
+        if self.session_path is not None:
+            try:
+                deck_session.save_session(self.session_path, self._session_data())
+            except (OSError, ValueError, TypeError) as exc:
+                if not messagebox.askyesno(
+                    "Sauvegarde impossible",
+                    f"Le deck en cours n’a pas pu être sauvegardé : {exc}\n\nFermer quand même ?",
+                    parent=self.root,
+                ):
+                    return
         if self.export_cancel is not None:
             self.export_cancel.set()
         if self.preparation_cancel is not None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import io
 import queue
+import threading
 import tkinter as tk
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -66,6 +67,7 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
     # tournent, les cycles attendent donc d’être ramassés ici, sur le thread principal.
     collecting = gc.isenabled()
     gc.disable()
+    existing_threads = set(threading.enumerate())
     try:
         try:
             app = gui.DeckPrintApp(root)
@@ -76,6 +78,10 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
             yield app
         finally:
             app.close()
+            # Un worker encore actif déborderait sur le test suivant : il verrait
+            # ses propres patches (time.sleep…) et toucherait Tcl en parallèle.
+            for thread in set(threading.enumerate()) - existing_threads:
+                thread.join(timeout=10)
     finally:
         gc.collect()
         if collecting:
