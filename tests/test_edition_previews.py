@@ -545,3 +545,70 @@ def test_scrolling_under_a_still_pointer_previews_the_new_row(tmp_path: Path) ->
         assert picker.entries[1].printing_id == "two"
         canvas.event_generate("<Escape>")
         assert picker.menu is None
+
+
+def test_filtered_menu_and_preparation_arrows_use_original_indices(
+    tmp_path: Path,
+) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    deck.cards[1].update(full_art=True, finishes=["foil"])
+    with deck.visible(tmp_path) as app:
+        for variable in app.edition_filters:
+            variable.set(True)
+        deck.item["candidate_dpis"] = {0: 300, 1: 200}
+        picker = cast(EditionPicker, deck.item["choice_widget"])
+        picker.post()
+        assert [entry.printing_id for entry in picker.entries] == ["two"]
+        # La première ligne visible correspond ici à la deuxième impression du deck.
+        picker.canvas.event_generate("<Motion>", x=10, y=8)
+        wait_for(
+            app.root,
+            lambda: ("https://images.invalid/large.png", picker.preview_bounds)
+            in app.edition_hover_thumbnails,
+        )
+        picker.dismiss()
+        tile = cast(ttk.Frame, deck.item["tile"])
+        step = cast(
+            Callable[[ttk.Frame, int], None],
+            dynamic_attribute(app, "_step_tile_edition"),
+        )
+        step(tile, 1)
+        assert deck.item["selected"] is deck.cards[1]
+        app.edition_filters[0].set(False)
+        app.edition_filters[1].set(False)
+        assert picker.neighbor(-1) == 0
+        assert picker.neighbor(1) is None
+
+
+def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        first, second = popup_rows(state)
+        wait_for(app.root, lambda: all(row.get("photo") for row in (first, second)))
+        window = cast(tk.Toplevel, state["window"])
+        window.geometry("1100x850")
+        wait_for(app.root, lambda: photo_size(second["photo"])[0] > 115)
+        label = cast(ttk.Label, second["preview"])
+        height = label.winfo_height()
+        previous = cast(ttk.Button, second["next_edition"])
+        previous.invoke()
+        assert second["photo"] is not None
+        assert label.winfo_height() == height
+        label.event_generate("<Button-1>")
+        wait_for(app.root, lambda: state.get("detail_photo") is not None)
+        assert state["detail_index"] == 1
+        panel = state["detail_canvas"]
+        old_photo = state["detail_photo"]
+        cast(ttk.Label, first["preview"]).event_generate("<Button-1>")
+        wait_for(
+            app.root,
+            lambda: (
+                state.get("detail_photo") is not None
+                and state["detail_photo"] is not old_photo
+            ),
+        )
+        assert state["detail_canvas"] is panel
+        assert state["detail_index"] == 0
+        width = photo_size(first["photo"])[0]
+        assert abs(photo_size(state["detail_photo"])[0] - width * 5) <= 1
