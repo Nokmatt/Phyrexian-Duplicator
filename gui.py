@@ -3171,9 +3171,24 @@ class DeckPrintApp:
     def _apply_deck_extension(self, picker):
         for item in (*self.card_items, *self.token_items):
             indices = self._extension_matches(item, picker)
-            if indices and item["quantity"] > 0:
-                current = next((i for i in indices if item["candidates"][i] is item.get("selected")), indices[0])
-                self._variant_changed(item["kind"], item["grid_index"], selected_index=current, relayout=False)
+            if not indices or item["quantity"] <= 0:
+                continue
+            candidates = item["candidates"]
+            matching_ids = {candidates[index]["id"]: index for index in indices}
+            selected = (item.get("selected") or {}).get("id")
+            current = matching_ids.get(selected, indices[0])
+            fallback = candidates[current]["id"]
+            copies = copy_printing_ids(item.get("copy_printing_ids", []), selected, item["quantity"])
+            item["copy_printing_ids"] = [
+                printing_id if printing_id in matching_ids else fallback for printing_id in copies
+            ]
+            if selected != fallback:
+                self._variant_changed(
+                    item["kind"], item["grid_index"], reset_copy_choices=False,
+                    selected_index=current, relayout=False,
+                )
+            elif copies != item["copy_printing_ids"]:
+                self._queue_item_quality(item)
         self._relayout_preview_grid()
 
     def _apply_popup_extension(self, picker):

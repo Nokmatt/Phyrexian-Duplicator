@@ -31,6 +31,20 @@ def test_stopping_preparation_ignores_late_results() -> None:
         assert not app.prepare_button.instate(["disabled"])
 
 
+def test_commander_pdf_name_and_windows_filename_rules() -> None:
+    with _hidden_app() as app:
+        rows = cast(list[dict[str, str]], dynamic_attribute(app, "rows"))
+        rows.append({"board": "commanders", "input_name": "Édgar / Markov"})
+        update = cast(Callable[[], None], dynamic_attribute(app, "_update_pdf_name"))
+        update()
+        assert app.pdf_name.get() == "Deck-edgarmarkov.pdf"
+        app.pdf_name.set("Mon deck")
+        rows[0]["input_name"] = "Autre commandant"
+        update()
+        assert app.pdf_name.get() == "Mon deck"
+        assert gui.safe_pdf_name("CON.pdf", "deck-a4.pdf") == "_CON.pdf"
+
+
 def test_export_bar_keeps_progress_between_phases() -> None:
     """Les compteurs de phase changent sans ramener la barre globale à zéro."""
     with _hidden_app() as app:

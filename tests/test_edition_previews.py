@@ -702,3 +702,16 @@ def test_extension_and_random_selection_survive_dialog_resize(
         popup.update()
         assert (popup.winfo_width(), popup.winfo_height()) == (790, 540)
         finish_dialog(reopened, "Annuler")
+
+
+def test_deck_extension_preserves_matching_copy_choices(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 3)
+    deck.cards[0].update(set="tarkir", lang="fr")
+    deck.cards[1].update(set="tarkir", lang="en")
+    deck.cards[2].update(set="tarkir", lang="fr")
+    deck.item["copy_printing_ids"] = ["front", "broken", "two"]
+    with deck.visible(tmp_path) as app:
+        picker = app.extension_picker
+        picker.set("TARKIR (TARKIR) · FR")
+        picker.event_generate("<<ComboboxSelected>>")
+        assert deck.item["copy_printing_ids"] == ["front", "broken", "front"]

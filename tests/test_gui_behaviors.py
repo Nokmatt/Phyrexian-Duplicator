@@ -67,7 +67,11 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
     collecting = gc.isenabled()
     gc.disable()
     try:
-        app = gui.DeckPrintApp(root)
+        try:
+            app = gui.DeckPrintApp(root)
+        except Exception:
+            root.destroy()
+            raise
         try:
             yield app
         finally:
