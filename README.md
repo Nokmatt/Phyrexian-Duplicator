@@ -11,7 +11,7 @@ uv sync --locked
 uv run python gui.py
 ```
 
-Colle une decklist ou un lien Moxfield, choisis les langues souhaitées, puis clique sur **Préparer les visuels**. Tu peux modifier les quantités, sélectionner les éditions et les faces, ajouter des cartes au deck préparé et vérifier les visuels signalés. L’application peut rechercher les jetons associés et démarre en thème sombre.
+Colle une decklist ou un lien Moxfield, choisis les langues souhaitées, puis clique sur **Préparer les visuels**. Tu peux modifier les quantités, sélectionner les éditions et les faces, ajouter des cartes au deck préparé et vérifier les visuels signalés. La liste des éditions est translucide pour laisser voir les cartes derrière, et survoler une édition affiche son aperçu à côté de la liste. L’application peut rechercher les jetons associés et démarre en thème sombre.
 
 ## Export PDF
 

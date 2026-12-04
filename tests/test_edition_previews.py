@@ -17,7 +17,12 @@ import pytest
 from PIL import Image, ImageTk
 
 import gui
-from edition_picker import EditionPicker, popup_geometry
+from edition_picker import (
+    MENU_OPACITY,
+    EditionPicker,
+    hover_preview_position,
+    popup_geometry,
+)
 from tests.support import dynamic_attribute
 from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
 
@@ -401,3 +406,142 @@ def test_edition_menu_releases_input_if_opening_fails(tmp_path: Path) -> None:
         assert picker.post() == "break"
         picker.dismiss()
         finish_dialog(state, "Annuler")
+
+
+def open_picker(app: gui.DeckPrintApp, deck: LocalDeck, where: str) -> EditionPicker:
+    """Ouvrir la liste d’éditions de la tuile ou de la fenêtre par exemplaire."""
+    if where == "grille":
+        picker = cast(EditionPicker, deck.item["choice_widget"])
+    else:
+        picker = cast(EditionPicker, popup_rows(deck.open_dialog(app))[0]["choice"])
+    app.root.update()
+    picker.event_generate("<ButtonPress-1>")
+    app.root.update()
+    assert picker.menu is not None and picker.menu.winfo_viewable()
+    return picker
+
+
+def close_dialog(app: gui.DeckPrintApp) -> None:
+    """Refermer la fenêtre par exemplaire éventuellement ouverte par le test."""
+    state = dynamic_attribute(app, "copy_popup_state")
+    if state is not None:
+        finish_dialog(cast(dict[str, object], state), "Annuler")
+
+
+def test_hover_preview_sits_beside_the_list_inside_the_screen() -> None:
+    """L’aperçu se place à droite, sinon à gauche, sinon reste dans l’écran."""
+    screen = (0, 0, 1920, 1040)
+    assert hover_preview_position((100, 200, 400, 300), (252, 352), screen) == (
+        508,
+        200,
+    )
+    assert hover_preview_position((1500, 900, 400, 300), (252, 352), screen) == (
+        1240,
+        688,
+    )
+    assert hover_preview_position(
+        (10, 0, 300, 300), (252, 352), (0, 0, 560, 1040)
+    ) == (308, 0)
+    # Un écran secondaire à gauche a des coordonnées négatives.
+    assert hover_preview_position(
+        (-1500, 100, 400, 300), (252, 352), (-1920, 0, 0, 1040)
+    ) == (-1092, 100)
+
+
+@pytest.mark.parametrize("where", ["grille", "dialogue"])
+def test_open_edition_list_lets_the_cards_show_through(
+    tmp_path: Path, where: str
+) -> None:
+    """La liste ouverte est translucide pour laisser voir les cartes derrière."""
+    deck = LocalDeck(tmp_path, 2)
+    with deck.visible(tmp_path) as app:
+        picker = open_picker(app, deck, where)
+        menu = cast(tk.Toplevel, picker.menu)
+        attribute = cast(Callable[[str], float], dynamic_attribute(menu, "attributes"))
+        assert 0 < MENU_OPACITY < 1
+        assert attribute("-alpha") == pytest.approx(MENU_OPACITY)
+        picker.canvas.event_generate("<Escape>")
+        assert picker.menu is None
+        close_dialog(app)
+
+
+@pytest.mark.parametrize("where", ["grille", "dialogue"])
+def test_hovering_an_edition_previews_that_printing(
+    tmp_path: Path, where: str
+) -> None:
+    """Le survol d’une édition affiche sa carte à côté de la liste, sans la masquer."""
+    deck = LocalDeck(tmp_path, 2)
+    with deck.visible(tmp_path) as app:
+        picker = open_picker(app, deck, where)
+        menu = cast(tk.Toplevel, picker.menu)
+        canvas = picker.canvas
+        row_height = picker.row_height
+
+        # Passer vite sur une ligne annule sa demande d’aperçu.
+        canvas.event_generate("<Motion>", x=10, y=row_height + 10)
+        skipped = app.edition_hover_request
+        assert skipped is not None and picker.hovered == 1
+        canvas.event_generate("<Motion>", x=10, y=10)
+        assert skipped[0].is_set() and picker.hovered == 0
+
+        def previewed() -> object:
+            return dynamic_attribute(picker, "_preview_image")
+
+        wait_for(app.root, lambda: previewed() is not None)
+        assert photo_size(previewed()) == (250, 350)
+        assert (
+            "https://images.invalid/front.png",
+            picker.preview_bounds,
+        ) in app.edition_hover_thumbnails
+        preview = cast(tk.Toplevel, picker.preview)
+        label = cast(tk.Label, preview.nametowidget("frame.image"))
+        app.root.update()
+        assert preview.winfo_viewable()
+        menu_left = menu.winfo_rootx()
+        menu_right = menu_left + menu.winfo_width()
+        left = preview.winfo_rootx()
+        assert left + preview.winfo_width() <= menu_left or left >= menu_right
+
+        # Une édition sans visuel exploitable le signale, et sa ligne est marquée.
+        canvas.event_generate("<Motion>", x=10, y=2 * row_height + 10)
+        assert label.cget("text") == "Aucun visuel disponible"
+        assert not label.cget("image") and previewed() is None
+        item_option = cast(
+            Callable[[str, str], str], dynamic_attribute(canvas, "itemcget")
+        )
+        assert item_option("bg2", "fill") == app.ui_colors["tab_hover"]
+
+        # Revenir sur une édition déjà vue réutilise immédiatement son aperçu.
+        canvas.event_generate("<Motion>", x=10, y=10)
+        assert label.cget("image") and app.edition_hover_request is None
+
+        canvas.event_generate("<Leave>", x=-5, y=-5)
+        app.root.update()
+        assert picker.hovered is None and not preview.winfo_ismapped()
+
+        canvas.event_generate("<Motion>", x=10, y=10)
+        canvas.event_generate("<Escape>")
+        assert picker.menu is None and picker.preview is None
+        assert not preview.winfo_exists() and app.edition_hover_request is None
+        close_dialog(app)
+
+
+def test_scrolling_under_a_still_pointer_previews_the_new_row(tmp_path: Path) -> None:
+    """La molette fait défiler les lignes sous le curseur et suit la ligne survolée."""
+    deck = LocalDeck(tmp_path, 1)
+    deck.cards.extend(dict(deck.cards[0], id=f"other-{i}") for i in range(15))
+    with deck.visible(tmp_path) as app:
+        picker = open_picker(app, deck, "grille")
+        canvas = picker.canvas
+        canvas.event_generate("<Motion>", x=10, y=10)
+        assert picker.hovered == 0
+        canvas.event_generate(
+            "<MouseWheel>",
+            delta=-120,
+            rootx=canvas.winfo_rootx() + 10,
+            rooty=canvas.winfo_rooty() + 10,
+        )
+        assert picker.hovered == 1
+        assert picker.entries[1].printing_id == "two"
+        canvas.event_generate("<Escape>")
+        assert picker.menu is None

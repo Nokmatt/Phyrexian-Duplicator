@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import gc
 import io
 import queue
 import tkinter as tk
-import tkinter.font as tkfont
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import partial
@@ -60,11 +60,22 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
         root.withdraw()
     except tk.TclError as error:
         raise SkipTest(f"Tk indisponible dans cet environnement : {error}") from error
-    app = gui.DeckPrintApp(root)
+    # Les tests pilotent Tk par update(), sans mainloop : un objet Tk libéré par le
+    # ramasse-miettes dans un thread d’aperçu ne peut alors pas joindre Tcl
+    # (« main thread is not in main loop »). Tant que l’application et ses threads
+    # tournent, les cycles attendent donc d’être ramassés ici, sur le thread principal.
+    collecting = gc.isenabled()
+    gc.disable()
     try:
-        yield app
+        app = gui.DeckPrintApp(root)
+        try:
+            yield app
+        finally:
+            app.close()
     finally:
-        app.close()
+        gc.collect()
+        if collecting:
+            gc.enable()
 
 
 
@@ -363,12 +374,17 @@ def test_install_preparation_reorders_tiles_without_breaking_item_indexes() -> N
             dynamic_attribute(app.preview_canvas, "itemcget"),
         )
         assert canvas_item_config(section_heading, "text") == "Commandant (1)"
-        heading_font = tkfont.Font(
-            root=app.root, font=canvas_item_config(section_heading, "font")
+        # Vérifier la police demandée : Tk en substitue une autre lorsqu’elle
+        # n’est pas installée, et Segoe UI n’est fournie que par Windows.
+        split_list = cast(
+            Callable[[str], tuple[str, ...]],
+            dynamic_attribute(app.root.tk, "splitlist"),
         )
-        assert heading_font.actual("family") == "Segoe UI"
-        assert heading_font.actual("size") == 10
-        assert heading_font.actual("weight") == "bold"
+        assert split_list(canvas_item_config(section_heading, "font")) == (
+            "Segoe UI",
+            "10",
+            "bold",
+        )
         foreground = canvas_item_config(section_heading, "fill")
         assert app.root.winfo_rgb(foreground) == app.root.winfo_rgb(
             app.ui_colors["text"]
