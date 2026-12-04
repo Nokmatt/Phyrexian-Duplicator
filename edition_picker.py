@@ -481,22 +481,30 @@ class EditionPicker(ttk.Combobox):
         index: int,
         image: tk.PhotoImage | ImageTk.PhotoImage | None,
         text: str = "",
+        *,
+        size: tuple[int, int] | None = None,
     ) -> None:
-        """Show a card beside the open list while ``index`` is still hovered."""
+        """Show a card beside the open list while ``index`` is still hovered.
+
+        ``size`` widens the frame, e.g. to show both faces of a double-faced card.
+        """
         menu = self.menu
         if menu is None or index != self.hovered:
             return
         preview = self.preview
         if preview is None:
             preview = self.preview = self._create_preview(menu)
+        width, height = size or self.preview_bounds
+        frame = preview.nametowidget("frame")
+        frame.configure(width=width, height=height)
         label = preview.nametowidget("frame.image")
+        label.configure(wraplength=width - 24)
         self._preview_image = image
         label.configure(
             image=image if image is not None else "",
             text="" if image is not None else text,
         )
         menu.update_idletasks()
-        width, height = self.preview_bounds
         x, y = hover_preview_position(
             (menu.winfo_rootx(), menu.winfo_rooty(), menu.winfo_width(), menu.winfo_height()),
             (width + 2, height + 2),
