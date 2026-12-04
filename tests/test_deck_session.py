@@ -219,7 +219,7 @@ def test_interrupted_preparation_restarts_when_session_is_restored(
             restore(path)
 
         start.assert_called_once_with("2 Forest", False, False, {"fr"})
-        assert app.resume_items == ([], [])
+        assert dynamic_attribute(app, "resume_items") == ([], [])
 
 
 def test_stop_button_sits_next_to_progress_and_cancels_loading() -> None:
@@ -270,3 +270,93 @@ def test_pdf_destination_defaults_to_downloads() -> None:
     with _hidden_app() as app:
         assert Path(app.output_dir.get()) == gui.user_downloads_path()
         assert gui.CACHE_DIR == gui.BASE_DIR / "output" / "cache"
+
+
+@pytest.mark.parametrize(
+    ("changes", "summary"),
+    [
+        (
+            {"deck": _prepared_result(), "pdf_name": "Llanowar.pdf"},
+            "« Llanowar »\nDeck préparé : 3 cartes et 2 tokens",
+        ),
+        (
+            {
+                "pending": {
+                    "source": "x",
+                    "is_url": False,
+                    "include_tokens": True,
+                    "languages": ["fr"],
+                    "append": False,
+                }
+            },
+            "« deck »\nPréparation interrompue, reprise là où elle s’est arrêtée",
+        ),
+        ({"pdf_name": ""}, "Decklist saisie, pas encore préparée"),
+        ({"source": "  ", "url": ""}, None),
+    ],
+)
+def test_describe_session_summarizes_resumable_work(
+    changes: dict[str, object], summary: str | None
+) -> None:
+    """Le résumé dit ce qui sera repris, et rien n’est proposé sans travail."""
+    assert deck_session.describe_session(_session_payload(**changes)) == summary
+
+
+def _offer(app: gui.DeckPrintApp, path: Path, button: str) -> None:
+    def press() -> None:
+        app.resume_dialog_buttons[button].invoke()
+
+    app.root.after(50, press)
+    offer = cast(
+        Callable[[Path], None], dynamic_attribute(app, "_offer_session_resume")
+    )
+    offer(path)
+
+
+@pytest.mark.parametrize("button", ["resume", "new"])
+def test_startup_prompt_resumes_or_starts_a_new_deck(
+    tmp_path: Path, button: str
+) -> None:
+    """Au démarrage, on choisit entre reprendre le dernier deck et un nouveau."""
+    path = tmp_path / "last-deck.json"
+    deck_session.save_session(
+        path, _session_payload(source="3 Llanowar Elves", deck=_prepared_result())
+    )
+    with (
+        patch.object(gui.DeckPrintApp, "_queue_preview"),
+        patch.object(gui.DeckPrintApp, "_maybe_search_placeholder_editions"),
+        patch.object(gui.DeckPrintApp, "_schedule_quality_refresh"),
+        _hidden_app() as app,
+    ):
+        _offer(app, path, button)
+
+        assert not app.resume_dialog_buttons
+        if button == "resume":
+            assert app.prepared
+            assert app.deck_text.get("1.0", "end-1c") == "3 Llanowar Elves"
+        else:
+            assert not app.prepared
+            assert app.deck_text.get("1.0", "end-1c") == ""
+            assert app.status.get() == "Nouveau deck."
+
+
+def test_startup_prompt_is_skipped_without_work_or_for_unreadable_files(
+    tmp_path: Path,
+) -> None:
+    """Aucune modale pour une sauvegarde vide ou illisible."""
+    empty, broken = tmp_path / "empty.json", tmp_path / "broken.json"
+    deck_session.save_session(empty, _session_payload(source=""))
+    broken.write_text("{", encoding="utf-8")
+    with _hidden_app() as app:
+        offer = cast(
+            Callable[[Path], None], dynamic_attribute(app, "_offer_session_resume")
+        )
+        with (
+            patch.object(gui.DeckPrintApp, "_ask_resume_session") as ask,
+            patch.object(gui.messagebox, "showerror") as error,
+        ):
+            offer(empty)
+            offer(broken)
+
+        ask.assert_not_called()
+        error.assert_not_called()

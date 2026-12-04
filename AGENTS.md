@@ -4,6 +4,7 @@
 - Target Python 3.13+, `uv`, PySide6, Pydantic v2, `platformdirs`, Pyright, Ruff, pytest and pytest-qt.
 - New application code belongs in `src/app/`: `core/` holds domain rules and models; `viewmodels/` coordinates UI state and domain use cases; `views/` contains PySide6 UI; `infra/` contains external I/O and adapters. Tests belong in `tests/`.
 - The existing root-level Tkinter scripts are the legacy application. Preserve their current entry points; place new MVVM work under `src/app/` and migrate legacy behavior only as a deliberate feature task.
+- `packaging/` holds the PyInstaller entry point and spec of the standalone Windows executable (dependency group `build`); `.github/workflows/release.yml` builds it and attaches it to the release of each pushed `v*` tag. The executable relaunches itself with `--generate-pdf` to run the generator, and keeps its work files under the `platformdirs` user data folder.
 - Ruff and Pyright validate src/app/ and 	ests/; the legacy root scripts remain outside that scope until deliberately migrated.
 
 ## Boundaries

@@ -137,3 +137,46 @@ def load_session(path: Path) -> dict[str, object]:
         if key in payload and not _valid_partial(payload[key]):
             raise ValueError("La préparation enregistrée est invalide.")
     return payload
+
+
+def _copies(value: object) -> int:
+    items = _sequence(value) or []
+    total = 0
+    for entry in items:
+        item = _mapping(entry)
+        quantity = item.get("quantity") if item is not None else None
+        if type(quantity) is int:
+            total += quantity
+    return total
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'s' if count > 1 else ''}"
+
+
+def describe_session(data: Mapping[str, object]) -> str | None:
+    """Summarize resumable work for the startup prompt, or None if there is none."""
+    deck = _mapping(data.get("deck"))
+    pending = _mapping(data.get("pending"))
+    parts: list[str] = []
+    if deck is not None:
+        tokens = _copies(deck.get("tokens"))
+        text = f"Deck préparé : {_plural(_copies(deck.get('cards')), 'carte')}"
+        parts.append(text + (f" et {_plural(tokens, 'token')}" if tokens else ""))
+    if pending is not None:
+        parts.append(
+            "Ajout de cartes interrompu"
+            if pending.get("append")
+            else "Préparation interrompue, reprise là où elle s’est arrêtée"
+        )
+    elif deck is None:
+        source, url = data.get("source"), data.get("url")
+        if not (isinstance(source, str) and source.strip()) and not (
+            isinstance(url, str) and url.strip()
+        ):
+            return None
+        parts.append("Decklist saisie, pas encore préparée")
+    name = data.get("pdf_name")
+    if isinstance(name, str) and name.strip():
+        parts.insert(0, f"« {Path(name).stem} »")
+    return "\n".join(parts)

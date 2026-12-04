@@ -2,7 +2,13 @@
 
 Prépare des cartes Magic: The Gathering à imprimer à partir d’une liste de deck ou d’un lien Moxfield public. L’application recherche les éditions françaises et anglaises dans Gatherer et Scryfall, avec prévisualisation et choix d’édition avant l’export.
 
-## Lancer l’application
+## Télécharger l’application (Windows)
+
+Sur la page [Releases](https://github.com/Nokmatt/Phyrexian-Duplicator/releases), télécharge `Phyrexian-Duplicator-<version>-windows.exe`, puis double-clique dessus. Aucune installation n’est nécessaire : ni Python, ni dépendances, ni code source. Au premier lancement, Windows SmartScreen peut afficher un avertissement, car l’exécutable n’est pas signé : clique sur **Informations complémentaires**, puis sur **Exécuter quand même**.
+
+La version autonome enregistre son cache et ses images dans `%LOCALAPPDATA%\Phyrexian Duplicator\output`.
+
+## Lancer depuis les sources
 
 Installe Python 3.13 ou une version ultérieure avec Tkinter, et `uv`. Depuis le dossier des sources, lance les commandes suivantes dans PowerShell.
 
@@ -25,7 +31,7 @@ uv run python prototype.py deck.txt --out output
 
 Les images, le cache et le journal créés localement se trouvent dans `output/`. Dans l’interface, le PDF est enregistré par défaut dans le dossier Téléchargements ; tu peux choisir un autre dossier de destination.
 
-Le bouton **Enregistrer le deck** sauvegarde le deck préparé dans un fichier JSON, et **Ouvrir un deck** le recharge avec les quantités, les tokens, les éditions, les faces et les choix propres à chaque exemplaire. À la fermeture, l’application sauvegarde aussi le travail en cours et le reprend au prochain lancement, y compris une préparation interrompue. Le bouton **Arrêter**, à côté de la barre de progression, interrompt le traitement en cours.
+Le bouton **Enregistrer le deck** sauvegarde le deck préparé dans un fichier JSON, et **Ouvrir un deck** le recharge avec les quantités, les tokens, les éditions, les faces et les choix propres à chaque exemplaire. À la fermeture, l’application sauvegarde aussi le travail en cours. Au lancement suivant, une fenêtre propose de **reprendre le dernier deck**, y compris une préparation interrompue, ou de commencer un **nouveau deck**. Le bouton **Arrêter**, à côté de la barre de progression, interrompt le traitement en cours. **Supprimer le cache** efface le cache des visuels de cartes et les images téléchargées pour libérer de la place ; les visuels sont retéléchargés quand ils redeviennent nécessaires.
 
 La préparation d’un nouveau deck nécessite un accès à Moxfield, Gatherer et Scryfall selon les données demandées.
 
@@ -40,3 +46,11 @@ uv run pytest
 
 Les instructions du projet figurent dans `AGENTS.md`.
 
+## Construire l’exécutable et publier une release
+
+```powershell
+uv sync --locked --group build
+uv run --group build pyinstaller --noconfirm --clean packaging/phyrexian-duplicator.spec
+```
+
+L’exécutable est créé dans `dist/Phyrexian-Duplicator.exe`. Pour publier une release, pousse un tag de version (par exemple `git tag v1.1.0`, puis `git push origin v1.1.0`). Le workflow `.github/workflows/release.yml` valide le code, construit l’exécutable sous Windows et le joint à la release du tag, à côté des archives du code source ajoutées par GitHub.

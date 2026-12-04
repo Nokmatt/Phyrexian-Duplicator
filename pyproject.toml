@@ -18,6 +18,9 @@ dependencies = [
 ]
 
 [dependency-groups]
+build = [
+    "pyinstaller>=6.11",
+]
 dev = [
     "ruff>=0.9",
     "pyright>=1.1.390",
