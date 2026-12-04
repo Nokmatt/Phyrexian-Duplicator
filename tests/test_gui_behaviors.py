@@ -83,8 +83,10 @@ def test_modern_theme_styles_keep_primary_actions_and_card_controls():
     """Le thème écran colore l'interface sans modifier les contrôles métier."""
     with _hidden_app() as app:
         style = ttk.Style(app.root)
-        assert style.theme_use() == "phyrexian-duplicator-dark"
+        assert style.theme_use() == "phyrexian-duplicator-phyrexian-dark"
         assert app.dark_mode and app.theme_button.cget("text") == "Mode clair"
+        assert app.palette == "phyrexian"
+        assert app.palette_button.cget("text") == "Mode classique"
         assert app.prepare_button.cget("style") == "Compact.Accent.TButton"
         assert app.generate_button.cget("style") == "Accent.TButton"
         assert style.lookup("Accent.TButton", "background") == app.ui_colors["accent"]
@@ -1758,7 +1760,7 @@ def test_dark_theme_switch_preserves_prepared_items_and_controls() -> None:
                 app.theme_button.invoke()
                 assert app.dark_mode and app.ui_colors == original
                 assert app.theme_button.cget("text") == "Mode clair"
-                assert style.theme_use() == "phyrexian-duplicator-dark"
+                assert style.theme_use() == "phyrexian-duplicator-phyrexian-dark"
 
             assert item["selected"] is selection and item["copy_printing_ids"] is copies
             assert picker.current() == 0
@@ -1766,3 +1768,31 @@ def test_dark_theme_switch_preserves_prepared_items_and_controls() -> None:
             assert app.preview_search_text.get() == item["name"]
             assert str(app.missing_card_preview) == placeholder
 
+
+def test_palette_switch_toggles_classic_and_phyrexian_in_both_modes() -> None:
+    """La palette alterne Phyrexian et Classique sans changer le mode clair/sombre."""
+    with _hidden_app() as app:
+        style = ttk.Style(app.root)
+        phyrexian_icon = str(app.palette_button.cget("image"))
+
+        app.palette_button.invoke()
+        assert app.palette == "classic" and app.dark_mode
+        assert app.ui_colors == gui.CLASSIC_DARK_COLORS
+        assert app.palette_button.cget("text") == "Mode Phyrexian"
+        assert style.theme_use() == "phyrexian-duplicator-classic-dark"
+        accent = style.lookup("Accent.TButton", "background")
+        assert accent == gui.CLASSIC_DARK_COLORS["accent"]
+        assert app.deck_text.cget("background") == gui.CLASSIC_DARK_COLORS["surface"]
+        assert str(app.palette_button.cget("image")) != phyrexian_icon
+
+        app.theme_button.invoke()
+        assert app.palette == "classic" and not app.dark_mode
+        assert app.ui_colors == gui.CLASSIC_LIGHT_COLORS
+        assert style.theme_use() == "phyrexian-duplicator-classic-light"
+
+        app.palette_button.invoke()
+        assert app.palette == "phyrexian" and not app.dark_mode
+        assert app.ui_colors == gui.PHYREXIAN_LIGHT_COLORS
+        assert app.palette_button.cget("text") == "Mode classique"
+        accent = style.lookup("Accent.TButton", "background")
+        assert accent == gui.PHYREXIAN_LIGHT_COLORS["accent"]

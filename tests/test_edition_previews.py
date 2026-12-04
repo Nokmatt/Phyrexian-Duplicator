@@ -165,7 +165,7 @@ def test_popup_measures_both_faces_before_opening_grid_and_resizes(
         fill = cast(
             Callable[[str, str], str], dynamic_attribute(picker.canvas, "itemcget")
         )
-        assert fill("bg0", "fill") == ("#483B27" if dark else "#fff2cc")
+        assert fill("bg0", "fill") == ("#4A3826" if dark else "#F6E9D2")
         assert picker.canvas.cget("background") == app.ui_colors["surface"]
         assert fill("title0", "fill") == app.ui_colors["text"]
         app.root.update()
