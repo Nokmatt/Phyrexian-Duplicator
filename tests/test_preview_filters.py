@@ -49,7 +49,7 @@ def test_type_filter_row_exists_before_the_first_window_layout() -> None:
         assert int(app.preview_tag_bar.cget("height")) >= creature.winfo_reqheight()
         assert str(creature.cget("compound")) == "top"
         assert bool(creature.cget("image"))
-        assert creature.instate(["selected"])
+        assert not creature.instate(["selected"])
 
 
 def test_type_tags_filter_the_grid_without_removing_cards() -> None:
@@ -64,18 +64,18 @@ def test_type_tags_filter_the_grid_without_removing_cards() -> None:
         buttons = app.preview_type_buttons
 
         assert list(buttons) == ["Créatures", "Artefacts", "Terrains", "Tokens"]
-        assert all(button.instate(["selected"]) for button in buttons.values())
+        assert all(not button.instate(["selected"]) for button in buttons.values())
         assert _visible_items(app) == {id(item) for item in [*cards, *tokens]}
 
         creature = buttons["Créatures"]
         creature.invoke()
-        assert not creature.instate(["selected"])
-        assert _visible_items(app) == {id(cards[1]), id(cards[2]), id(tokens[0])}
+        assert creature.instate(["selected"])
+        assert _visible_items(app) == {id(cards[0])}
         _search(app, "gobelin")
-        assert not _visible_items(app)
+        assert _visible_items(app) == {id(cards[0])}
         assert not app.generate_button.instate(["disabled"])
         creature.invoke()
-        assert creature.instate(["selected"])
+        assert not creature.instate(["selected"])
         assert _visible_items(app) == {id(cards[0])}
         rows = cast(list[Item], dynamic_attribute(app, "rows"))
         inventory = cast(list[Item], dynamic_attribute(app, "card_items"))
@@ -84,7 +84,7 @@ def test_type_tags_filter_the_grid_without_removing_cards() -> None:
         creature.invoke()
         _install_virtual_items(app, _virtual_items(1))
         assert list(app.preview_type_buttons) == ["Créatures"]
-        assert app.preview_type_buttons["Créatures"].instate(["selected"])
+        assert not app.preview_type_buttons["Créatures"].instate(["selected"])
 
 
 def test_quality_dialog_shows_one_or_all_items_and_restores_deck_filters() -> None:
@@ -105,7 +105,7 @@ def test_quality_dialog_shows_one_or_all_items_and_restores_deck_filters() -> No
             "https://images.example/2.png": None,
             "https://images.example/token.png": 160,
         }
-        app.preview_type_buttons["Créatures"].invoke()
+        app.preview_type_buttons["Artefacts"].invoke()
         _search(app, "Nom")
         assert _visible_items(app) == {id(cards[1])}
 
@@ -147,7 +147,7 @@ def test_quality_dialog_shows_one_or_all_items_and_restores_deck_filters() -> No
 
         app.preview_review_exit.invoke()
         assert app.preview_search_text.get() == "Nom"
-        assert not app.preview_type_buttons["Créatures"].instate(["selected"])
+        assert app.preview_type_buttons["Artefacts"].instate(["selected"])
         assert _visible_items(app) == {id(cards[1])}
 
 
@@ -175,7 +175,7 @@ def test_search_panel_can_fold_without_resetting_the_filters() -> None:
         cards = _virtual_items(2)
         _make_card(cards[1], "Artefact de test", "Artifact")
         _install_virtual_items(app, cards)
-        app.preview_type_buttons["Créatures"].invoke()
+        app.preview_type_buttons["Artefacts"].invoke()
         _search(app, "Artefact")
         assert _visible_items(app) == {id(cards[1])}
 
@@ -190,7 +190,7 @@ def test_search_panel_can_fold_without_resetting_the_filters() -> None:
         app.preview_search_toggle.invoke()
         assert app.preview_search_bar.winfo_manager() == "grid"
         assert app.preview_search_text.get() == "Artefact"
-        assert not app.preview_type_buttons["Créatures"].instate(["selected"])
+        assert app.preview_type_buttons["Artefacts"].instate(["selected"])
         assert _visible_items(app) == {id(cards[1])}
 
 
@@ -256,16 +256,16 @@ def test_bulk_filter_restores_types_without_clearing_search() -> None:
         _make_card(cards[1], "Anneau", "Artifact")
         _install_virtual_items(app, cards)
         action = app.preview_all_types
-        assert action.cget("text") == "Tout masquer"
-        action.invoke()
-        assert not _visible_items(app)
-        assert action.cget("text") == "Tout afficher"
+        assert action.instate(["disabled"])
+        app.preview_type_buttons["Créatures"].invoke()
         _search(app, "Anneau")
+        assert not _visible_items(app)
         action.invoke()
         assert app.preview_search_text.get() == "Anneau"
         assert _visible_items(app) == {id(cards[1])}
         assert all(
-            button.instate(["selected"]) for button in app.preview_type_buttons.values()
+            not button.instate(["selected"])
+            for button in app.preview_type_buttons.values()
         )
 
 

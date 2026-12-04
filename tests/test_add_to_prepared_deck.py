@@ -8,6 +8,7 @@ import tkinter as tk
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from queue import Queue
+from threading import Event
 from tkinter import ttk
 from typing import Protocol, cast
 from unittest.mock import Mock, patch
@@ -99,10 +100,12 @@ def test_add_cards_dialog_prepares_new_entries_and_preserves_export_choices(
         queue = cast(Queue[tuple[str, object]], dynamic_attribute(app, "events"))
 
         def work(
-            source: str, url: bool, tokens: bool, languages: set[str], *, append: bool,
+            source: str, url: bool, tokens: bool, languages: set[str], *,
+            append: bool, cancel: Event,
         ) -> None:
             rows = parse_list_text(source, allow_bare_names=True)
             assert not url and tokens and languages == {"fr"} and append
+            assert not cancel.is_set()
             queue.put(("cards_added", {
                 "rows": rows, "cards": [duplicate, new],
                 "tokens": [dict(original, quantity=1), discovered], "catalog": None,
@@ -138,6 +141,7 @@ def test_add_cards_dialog_prepares_new_entries_and_preserves_export_choices(
 
         out = tmp_path / "output"
         app.output_dir.set(str(out))
+        app.pdf_name.set("Mon deck : test")
         with (
             patch.object(gui, "CACHE_DIR", tmp_path / "cache"),
             patch.object(gui.threading, "Thread") as thread,
@@ -170,11 +174,12 @@ def test_add_cards_dialog_prepares_new_entries_and_preserves_export_choices(
     ):
         assert gatherer.main() == 0
 
-    report = cast(list[Item], json.loads((out / "report.json").read_text("utf-8")))
+    report = cast(list[Item], json.loads((tmp_path / "report.json").read_text("utf-8")))
     assert [(row["input_name"], row["quantity"]) for row in report] == [
         ("Test Creature 0", 5), ("Test Creature 1", 1), ("New token", 2),
     ]
-    assert (out / "deck-a4.pdf").read_bytes().startswith(b"%PDF-")
+    assert (out / "Mon deck - test.pdf").read_bytes().startswith(b"%PDF-")
+    assert {path.name for path in out.iterdir()} == {"Mon deck - test.pdf"}
 
 
 def test_append_worker_keeps_existing_cards_and_handles_empty_input() -> None:

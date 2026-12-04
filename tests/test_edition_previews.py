@@ -632,6 +632,35 @@ def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> 
             assert [row.printing_id for row in picker.filtered_rows()] == expected
 
 
+@pytest.mark.parametrize("quantity", [1, 2])
+def test_language_choices_filter_both_lists(tmp_path: Path, quantity: int) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    with deck.visible(tmp_path) as app:
+        grid_picker = cast(EditionPicker, deck.item["choice_widget"])
+        state = deck.open_dialog(app)
+        popup_picker = cast(EditionPicker, popup_rows(state)[0]["choice"])
+        outer = cast(tk.Toplevel, state["window"]).winfo_children()[0]
+        controls = {
+            button.cget("text"): button
+            for frame in outer.winfo_children()
+            for button in frame.winfo_children()
+            if isinstance(button, ttk.Checkbutton)
+        }
+        for label, expected in (
+            ("EN", ["front"]),
+            ("FR", ["front", "two", "broken"]),
+            ("EN", ["two", "broken"]),
+            ("FR", ["front", "two", "broken"]),
+        ):
+            controls[label].invoke()
+            for picker in (grid_picker, popup_picker):
+                visible = [entry.printing_id for entry in picker.filtered_rows()]
+                assert visible == expected
+                assert picker.current() == 0
+        assert deck.item["selected"] is deck.cards[0]
+        assert app.language_fr.get() and app.language_en.get()
+
+
 def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path) as app:
@@ -650,7 +679,7 @@ def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> Non
         label.event_generate("<Button-1>")
         wait_for(app.root, lambda: state.get("detail_photo") is not None)
         assert state["detail_index"] == 1
-        panel = state["detail_canvas"]
+        panel = cast(tk.Canvas, state["detail_canvas"])
         old_photo = state["detail_photo"]
         cast(ttk.Label, first["preview"]).event_generate("<Button-1>")
         wait_for(
@@ -662,5 +691,70 @@ def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> Non
         )
         assert state["detail_canvas"] is panel
         assert state["detail_index"] == 0
-        width = photo_size(first["photo"])[0]
-        assert abs(photo_size(state["detail_photo"])[0] - width * 5) <= 1
+        width, height = photo_size(state["detail_photo"])
+        assert photo_size(first["photo"])[0] < width <= panel.winfo_width()
+        assert height <= panel.winfo_height()
+        assert abs(width / height - 5 / 7) < 0.01
+        assert panel.master.winfo_children() == [panel]
+
+        window.geometry("760x480")
+        wait_for(
+            app.root,
+            lambda: (
+                state.get("detail_photo") is not None
+                and photo_size(state["detail_photo"])[1] < height
+                and photo_size(state["detail_photo"])[0] <= panel.winfo_width() - 16
+                and photo_size(state["detail_photo"])[1] <= panel.winfo_height() - 16
+            ),
+        )
+
+
+@pytest.mark.parametrize("quantity", [1, 2])
+def test_extension_and_random_selection_survive_dialog_resize(
+    tmp_path: Path, quantity: int
+) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    deck.cards[0].update(set="tarkir", set_name="Tarkir", lang="fr")
+    deck.cards[1].update(set="tarkir", set_name="Tarkir", lang="en")
+    deck.cards[2].update(set="tarkir", set_name="Tarkir", lang="fr")
+    with deck.visible(tmp_path) as app:
+        expected = (
+            "Toutes les extensions", "Tarkir (TARKIR) · EN", "Tarkir (TARKIR) · FR",
+        )
+        deck_picker = app.extension_picker
+        assert tuple(deck_picker.cget("values")) == expected
+        deck_picker.current(1)
+        deck_picker.event_generate("<<ComboboxSelected>>")
+        assert deck.item["selected"] is deck.cards[1]
+
+        state = deck.open_dialog(app)
+        popup = cast(tk.Toplevel, state["window"])
+        extension = cast(ttk.Combobox, state["extension"])
+        assert extension.current() == 1
+        randomize = cast(
+            Callable[[], None], dynamic_attribute(app, "_randomize_copy_editions")
+        )
+        randomize()
+        assert [row["selected_id"] for row in popup_rows(state)] == ["two"] * quantity
+        popup.geometry("790x540")
+        popup.update()
+        finish_dialog(state, "Annuler")
+
+        reopened = deck.open_dialog(app)
+        popup = cast(tk.Toplevel, reopened["window"])
+        popup.update()
+        assert (popup.winfo_width(), popup.winfo_height()) == (790, 540)
+        finish_dialog(reopened, "Annuler")
+
+
+def test_deck_extension_preserves_matching_copy_choices(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 3)
+    deck.cards[0].update(set="tarkir", lang="fr")
+    deck.cards[1].update(set="tarkir", lang="en")
+    deck.cards[2].update(set="tarkir", lang="fr")
+    deck.item["copy_printing_ids"] = ["front", "broken", "two"]
+    with deck.visible(tmp_path) as app:
+        picker = app.extension_picker
+        picker.set("TARKIR (TARKIR) · FR")
+        picker.event_generate("<<ComboboxSelected>>")
+        assert deck.item["copy_printing_ids"] == ["front", "broken", "front"]

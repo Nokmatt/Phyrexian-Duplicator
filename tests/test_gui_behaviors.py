@@ -67,7 +67,11 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
     collecting = gc.isenabled()
     gc.disable()
     try:
-        app = gui.DeckPrintApp(root)
+        try:
+            app = gui.DeckPrintApp(root)
+        except Exception:
+            root.destroy()
+            raise
         try:
             yield app
         finally:
@@ -1649,6 +1653,7 @@ def test_export_opens_only_the_pdf_reported_by_the_current_process(
         with (
             patch.object(gui.subprocess, "Popen", return_value=process),
             patch.object(app, "_notify_completion_async") as notify,
+            patch.object(app, "_open_pdf") as open_pdf,
             patch("gui.time.perf_counter", return_value=0.0),
         ):
             run(["prototype.py"], {})
@@ -1659,11 +1664,13 @@ def test_export_opens_only_the_pdf_reported_by_the_current_process(
             assert not app.open_pdf_button.instate(["disabled"])
             assert not app.open_folder_button.instate(["disabled"])
             notify.assert_called_once()
+            open_pdf.assert_called_once_with()
         else:
             assert app.last_pdf is None
             assert app.open_pdf_button.instate(["disabled"])
             assert app.open_folder_button.instate(["disabled"])
             notify.assert_not_called()
+            open_pdf.assert_not_called()
 
 
 def test_late_preview_events_are_ignored_after_installing_another_deck() -> None:

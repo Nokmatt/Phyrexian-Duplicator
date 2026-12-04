@@ -526,7 +526,7 @@ class GathererCatalog:
                 progress_callback(done, len(unique_names), name)
         return results, errors
 
-    def iter_printings(self, names: list[str]):
+    def iter_printings(self, names: list[str], *, cancel: threading.Event | None = None):
         """Yield completed lookups while other Gatherer requests are still running."""
         unique_names: dict[str, str] = {}
         for name in names:
@@ -534,9 +534,14 @@ class GathererCatalog:
         if not unique_names:
             return
         workers = min(GATHERER_LOOKUP_WORKERS, len(unique_names))
+        def lookup(name):
+            if cancel is not None and cancel.is_set():
+                return []
+            return self.printings_for_name(name)
+
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gatherer") as pool:
             futures = {
-                pool.submit(self.printings_for_name, name): name
+                pool.submit(lookup, name): name
                 for name in unique_names.values()
             }
             for future in as_completed(futures):
@@ -1781,6 +1786,7 @@ def main():
     parser.add_argument("source", nargs="?", default="deck.txt", help="fichier de deck ou URL Moxfield publique")
     parser.add_argument("--out", default="output")
     parser.add_argument("--cache-dir")
+    parser.add_argument("--pdf-path", type=Path, help="Destination du PDF indépendamment des fichiers de travail.")
     parser.add_argument("--prepared-deck")
     parser.add_argument("--no-pdf", action="store_true")
     parser.add_argument("--calibration", action="store_true", help="Ajoute un repère de calibration de 50 mm.")
@@ -2120,7 +2126,9 @@ def main():
             print(f"[POST {post_done + page_index}/{post_total}] PDF · page {page_index}/{page_total} composée.", flush=True)
             if page_index == page_total:
                 print("[PDF] Enregistrement du fichier sur le disque…", flush=True)
-        pdf, message = build_pdf(rows, images, out / "deck-a4.pdf",
+        destination = args.pdf_path or out / "deck-a4.pdf"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        pdf, message = build_pdf(rows, images, destination,
                                  progress_callback=on_pdf_page, calibration=args.calibration)
         print(message, flush=True)
         if pdf:
