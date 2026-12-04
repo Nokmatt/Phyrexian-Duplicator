@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import io
 import queue
 import tkinter as tk
@@ -60,11 +61,22 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
         root.withdraw()
     except tk.TclError as error:
         raise SkipTest(f"Tk indisponible dans cet environnement : {error}") from error
-    app = gui.DeckPrintApp(root)
+    # Les tests pilotent Tk par update(), sans mainloop : un objet Tk libéré par le
+    # ramasse-miettes dans un thread d’aperçu ne peut alors pas joindre Tcl
+    # (« main thread is not in main loop »). Tant que l’application et ses threads
+    # tournent, les cycles attendent donc d’être ramassés ici, sur le thread principal.
+    collecting = gc.isenabled()
+    gc.disable()
     try:
-        yield app
+        app = gui.DeckPrintApp(root)
+        try:
+            yield app
+        finally:
+            app.close()
     finally:
-        app.close()
+        gc.collect()
+        if collecting:
+            gc.enable()
 
 
 
