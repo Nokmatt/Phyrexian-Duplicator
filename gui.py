@@ -7,7 +7,7 @@ from heapq import heappop, heappush
 import io
 from itertools import batched, count, product
 import json
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -46,6 +46,7 @@ PREVIEW_IMAGE_LOCKS = 64
 PREVIEW_TILE_OVERSCAN_ROWS = 2
 PREVIEW_ROW_ESTIMATE = 520
 PREVIEW_HOVER_ZOOM = 3
+EDITION_HOVER_CACHE_SIZE = 48
 PREVIEW_CARD_MIN_WIDTH = 248
 def pdf_path_from_log(line: str) -> Path | None:
     prefix = "[PDF_PATH] "
@@ -601,6 +602,9 @@ class DeckPrintApp:
         self.wheel_pixel_remainder = 0.0
         self.copy_popup_state: dict | None = None
         self.hover_zoom_enabled = tk.BooleanVar(root, value=True)
+        # Pending hover preview of an edition list row, and recent thumbnails.
+        self.edition_hover_request: tuple[threading.Event, EditionPicker, int] | None = None
+        self.edition_hover_thumbnails: OrderedDict[tuple[str, tuple[int, int]], bytes] = OrderedDict()
         self.api_logger = generator.ApiLogger(
             CACHE_DIR / "api.log", callback=lambda message: self.events.put(("log", message)))
         self.process: subprocess.Popen | None = None
@@ -2077,6 +2081,49 @@ class DeckPrintApp:
         # Let Tk paint and handle the opening click before queuing the image work.
         self.root.after(1, start)
 
+    def _edition_menu_hovered(self, picker: EditionPicker, item: dict, row: int | None) -> None:
+        """Preview the hovered printing; the image is read and resized by a worker."""
+        if self.edition_hover_request is not None:
+            self.edition_hover_request[0].set()
+            self.edition_hover_request = None
+        cards = item.get("candidates", [])
+        if row is None or not 0 <= row < len(cards):
+            return
+        card = cards[row]
+        face = 1 if (item.get("face_mode") == "face2"
+                     and len(list(generator.image_candidates(card))) == 2) else 0
+        uri = preview_uri(card, face)
+        if not uri:
+            picker.show_preview(row, None, "Aucun visuel disponible")
+            return
+        bounds = picker.preview_bounds
+        thumbnail = self.edition_hover_thumbnails.get((uri, bounds))
+        if thumbnail is not None:
+            self.edition_hover_thumbnails.move_to_end((uri, bounds))
+            picker.show_preview(row, ImageTk.PhotoImage(data=thumbnail, master=picker))
+            return
+        picker.show_preview(row, None, "Chargement de l’aperçu…")
+        ticket = threading.Event()
+        self.edition_hover_request = ticket, picker, row
+        self.preview_jobs.put(("edition_hover_image", self.preview_generation, ticket, uri,
+                               generator.preview_image_path(PREVIEW_DIR, uri), bounds))
+
+    def _edition_hover_ready(self, ticket: threading.Event, uri: str, bounds: tuple[int, int],
+                             thumbnail: bytes | None, error: str = "") -> None:
+        if thumbnail is not None:
+            self.edition_hover_thumbnails[(uri, bounds)] = thumbnail
+            while len(self.edition_hover_thumbnails) > EDITION_HOVER_CACHE_SIZE:
+                self.edition_hover_thumbnails.popitem(last=False)
+        request = self.edition_hover_request
+        if request is None or request[0] is not ticket or ticket.is_set():
+            return
+        self.edition_hover_request = None
+        _ticket, picker, row = request
+        if thumbnail is None:
+            picker.show_preview(row, None, "Aperçu indisponible")
+        else:
+            picker.show_preview(row, ImageTk.PhotoImage(data=thumbnail, master=picker))
+
     def _on_preview_mousewheel(self, event):
         canvas = self.preview_canvas
         if not canvas.winfo_exists() or not canvas.winfo_viewable():
@@ -2876,6 +2923,9 @@ class DeckPrintApp:
             rows=lambda: edition_rows(tile.preview_item),
             on_open=lambda picker: self._edition_menu_opened(picker, *self._tile_key(tile)),
             on_close=self._close_variant_popup,
+            on_hover=lambda picker, row: self._edition_menu_hovered(
+                picker, tile.preview_item, row
+            ),
         )
         choice.pack(anchor="center")
         choice.bind("<<ComboboxSelected>>", lambda _event, t=tile: self._tile_variant_selected(t))
@@ -3457,6 +3507,7 @@ class DeckPrintApp:
                 rows=lambda: edition_rows(item),
                 on_open=lambda picker: self._edition_menu_opened(picker, kind, grid_index),
                 on_close=self._close_variant_popup,
+                on_hover=lambda picker, row: self._edition_menu_hovered(picker, item, row),
             )
             preview_panel = ttk.Frame(row_frame)
             preview_panel.columnconfigure(0, weight=1)
@@ -4180,6 +4231,14 @@ class DeckPrintApp:
                         thumbnail = render_copy_popup_thumbnail(path, bounds)
                         self.events.put(("copy_popup_preview_ready", (
                             generation, row_index, purpose, ticket, thumbnail, "")))
+                elif job[0] == "edition_hover_image":
+                    _, _generation, ticket, uri, path, bounds = job
+                    if ticket.is_set():
+                        continue
+                    self._download_preview_file(uri, path, session)
+                    if not ticket.is_set():
+                        thumbnail = render_copy_popup_thumbnail(path, bounds)
+                        self.events.put(("edition_hover_ready", (ticket, uri, bounds, thumbnail)))
                 elif job[0] == "quality_dpi":
                     _, generation, uri = job
                     dpi = self._measure_preview_image(uri, session, measured)
@@ -4209,6 +4268,8 @@ class DeckPrintApp:
             self.events.put(("preview_error", (*job[1:6], error)))
         elif job[0] == "copy_popup_image":
             self.events.put(("copy_popup_preview_ready", (*job[1:5], None, error)))
+        elif job[0] == "edition_hover_image":
+            self.events.put(("edition_hover_ready", (job[2], job[3], job[5], None, error)))
         elif job[0] == "quality_dpi":
             self.events.put(("quality_dpi", (job[1], job[2], None)))
         elif job[0] == "format_dpi":
@@ -4716,6 +4777,8 @@ class DeckPrintApp:
                         self._show_preview(*preview)
                 elif kind == "copy_popup_preview_ready":
                     self._show_copy_popup_preview(*value)
+                elif kind == "edition_hover_ready":
+                    self._edition_hover_ready(*value)
                 elif kind == "scryfall_printings_ready":
                     generation, *printings = value
                     if generation is self.preview_generation:

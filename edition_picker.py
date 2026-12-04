@@ -7,7 +7,16 @@ import tkinter as tk
 from collections.abc import Callable
 from contextlib import suppress
 from tkinter import font, ttk
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from PIL import ImageTk
+
+# The open list lets the card visuals underneath show through; text stays legible.
+MENU_OPACITY = 0.75
+# Card proportions (63.5 x 88.9 mm) for the opaque preview shown beside the list.
+HOVER_PREVIEW_BOUNDS = (250, 350)
+HOVER_PREVIEW_GAP = 8
 
 
 class EditionRow(NamedTuple):
@@ -70,6 +79,28 @@ def popup_geometry(
     return f"{width}x{height}+{x}+{y}"
 
 
+def hover_preview_position(
+    menu: tuple[int, int, int, int],
+    size: tuple[int, int],
+    work: tuple[int, int, int, int],
+    gap: int = HOVER_PREVIEW_GAP,
+) -> tuple[int, int]:
+    """Place the preview beside the list without covering it, top-aligned with it."""
+    left, top, right, bottom = work
+    x, y, width, _height = menu
+    preview_width, preview_height = size
+    after, before = x + width + gap, x - gap - preview_width
+    if after + preview_width <= right:
+        px = after
+    elif before >= left:
+        px = before
+    else:
+        # Neither side has room: keep the wider side, inside the work area.
+        px = after if right - (x + width) >= x - left else before
+        px = max(left, min(px, right - preview_width))
+    return px, max(top, min(y, bottom - preview_height))
+
+
 class EditionPicker(ttk.Combobox):
     """A compact read-only field with a scrollable, formatted edition list."""
 
@@ -81,16 +112,26 @@ class EditionPicker(ttk.Combobox):
         on_open: Callable[[EditionPicker], None],
         on_close: Callable[[EditionPicker], None],
         palette: dict[str, str],
+        on_hover: Callable[[EditionPicker, int | None], None] | None = None,
+        opacity: float = MENU_OPACITY,
         **kwargs,
     ):
         super().__init__(master, state="readonly", **kwargs)
         self.rows = rows
         self.on_open = on_open
         self.on_close = on_close
+        self.on_hover = on_hover
+        self.opacity = opacity
         self.palette = palette
         self.menu: tk.Toplevel | None = None
         self.entries: list[EditionRow] = []
         self.active = 0
+        # Row under the mouse pointer, and the printing it showed when hovered.
+        self.hovered: int | None = None
+        self._hovered_id: str | None = None
+        self.preview: tk.Toplevel | None = None
+        self.preview_bounds = HOVER_PREVIEW_BOUNDS
+        self._preview_image: tk.PhotoImage | ImageTk.PhotoImage | None = None
         self.visible_indices = range(0)
         self._previous_grab: tk.Misc | None = None
         self._drawn: dict[int, EditionRow] = {}
@@ -122,6 +163,7 @@ class EditionPicker(ttk.Combobox):
             menu.withdraw()
             menu.overrideredirect(True)
             menu.transient(owner)
+            self._apply_opacity(menu)
             menu.bind(
                 "<Unmap>",
                 lambda event: self.dismiss() if event.widget is menu else None,
@@ -154,6 +196,8 @@ class EditionPicker(ttk.Combobox):
             return
         try:
             menu.unbind("<Map>")
+            # X11 ignores an opacity requested before the list was mapped.
+            self._apply_opacity(menu)
             # A mapped override-redirect window can still be *behind* its Tk owner.
             # Raising it before capturing input is essential on Windows.
             menu.lift()
@@ -165,6 +209,12 @@ class EditionPicker(ttk.Combobox):
         except Exception:
             self.dismiss()
             raise
+
+    def _apply_opacity(self, menu: tk.Toplevel) -> None:
+        if self.opacity < 1:
+            # Platforms without window opacity simply keep an opaque list.
+            with suppress(tk.TclError):
+                menu.attributes("-alpha", self.opacity)
 
     def _check_focus_later(self, menu: tk.Toplevel) -> None:
         if self.menu is menu and self._focus_job is None:
@@ -235,6 +285,8 @@ class EditionPicker(ttk.Combobox):
         self._paint_visible()
         c.bind("<ButtonPress-1>", self._press_row)
         c.bind("<ButtonRelease-1>", self._click)
+        c.bind("<Motion>", lambda event: self._hover_at(event.x, event.y))
+        c.bind("<Leave>", self._leave_list)
         menu.bind("<ButtonPress-1>", self._outside)
         for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             menu.bind(seq, self.scroll_menu)
@@ -270,6 +322,12 @@ class EditionPicker(ttk.Combobox):
             )
         self.canvas.configure(scrollregion=(0, 0, 1, len(rows) * self.row_height))
         self._paint_visible()
+        hovered = self.hovered
+        if hovered is not None and (
+            hovered >= len(rows) or rows[hovered].printing_id != self._hovered_id
+        ):
+            # Another printing now sits under the pointer: refresh its preview.
+            self._set_hover(hovered if hovered < len(rows) else None, force=True)
 
     def _resize_list(self) -> None:
         if self.menu is None:
@@ -334,6 +392,8 @@ class EditionPicker(ttk.Combobox):
                 background = self.palette["best_dpi"]
             elif index == self.active:
                 background = self.palette["accent_soft"]
+            elif index == self.hovered:
+                background = self.palette["tab_hover"]
             else:
                 background = self.palette["surface_alt" if index % 2 else "surface"]
             self.canvas.itemconfigure(f"bg{index}", fill=background)
@@ -360,7 +420,99 @@ class EditionPicker(ttk.Combobox):
             else:
                 return "break"
             self.canvas.yview_scroll(steps, "units")
+            if self.hovered is not None:
+                # The rows moved under a still pointer.
+                c = self.canvas
+                self._hover_at(event.x_root - c.winfo_rootx(), event.y_root - c.winfo_rooty())
         return "break"
+
+    def _hover_at(self, x: int, y: int) -> None:
+        if self.menu is None:
+            return
+        c = self.canvas
+        inside = 0 <= x < c.winfo_width() and 0 <= y < c.winfo_height()
+        self._set_hover(int(c.canvasy(y) // self.row_height) if inside else None)
+
+    def _leave_list(self, event: tk.Event) -> None:
+        # Grab changes report a leave while the pointer is still over the rows.
+        self._hover_at(event.x, event.y)
+
+    def _set_hover(self, index: int | None, *, force: bool = False) -> None:
+        if index is not None and not 0 <= index < len(self.entries):
+            index = None
+        if index == self.hovered and not force:
+            return
+        self.hovered = index
+        self._hovered_id = None if index is None else self.entries[index].printing_id
+        if self.menu is not None:
+            self._mark_active()
+        if index is None:
+            self.hide_preview()
+        if self.on_hover is not None:
+            self.on_hover(self, index)
+
+    def show_preview(
+        self,
+        index: int,
+        image: tk.PhotoImage | ImageTk.PhotoImage | None,
+        text: str = "",
+    ) -> None:
+        """Show a card beside the open list while ``index`` is still hovered."""
+        menu = self.menu
+        if menu is None or index != self.hovered:
+            return
+        preview = self.preview
+        if preview is None:
+            preview = self.preview = self._create_preview(menu)
+        label = preview.nametowidget("frame.image")
+        self._preview_image = image
+        label.configure(
+            image=image if image is not None else "",
+            text="" if image is not None else text,
+        )
+        menu.update_idletasks()
+        width, height = self.preview_bounds
+        x, y = hover_preview_position(
+            (menu.winfo_rootx(), menu.winfo_rooty(), menu.winfo_width(), menu.winfo_height()),
+            (width + 2, height + 2),
+            monitor_work_area(self),
+        )
+        preview.geometry(f"+{x}+{y}")
+        if not preview.winfo_ismapped():
+            preview.deiconify()
+        preview.lift()
+
+    def _create_preview(self, menu: tk.Toplevel) -> tk.Toplevel:
+        # A child of the list: it closes with it and never counts as leaving it.
+        preview = tk.Toplevel(menu, name="preview")
+        preview.withdraw()
+        preview.overrideredirect(True)
+        preview.configure(background=self.palette["border"], padx=1, pady=1)
+        width, height = self.preview_bounds
+        frame = tk.Frame(
+            preview, name="frame", width=width, height=height,
+            background=self.palette["surface"],
+        )
+        frame.pack_propagate(False)
+        frame.pack()
+        tk.Label(
+            frame, name="image", bd=0, highlightthickness=0, font=self.dpi_font,
+            background=self.palette["surface"], foreground=self.palette["muted"],
+            wraplength=width - 24, justify="center",
+        ).pack(fill="both", expand=True)
+        if self.tk.call("tk", "windowingsystem") == "win32":
+            preview.attributes("-topmost", True)
+        # Keyboard navigation stays on the list if the system activates the preview.
+        preview.bind("<FocusIn>", lambda _event: self.canvas.focus_set())
+        return preview
+
+    def hide_preview(self) -> None:
+        preview = self.preview
+        self._preview_image = None
+        if preview is not None:
+            with suppress(tk.TclError):
+                preview.withdraw()
+                preview.nametowidget("frame.image").configure(image="", text="")
 
     def _click(self, event):
         if not self._row_pressed:
@@ -443,4 +595,12 @@ class EditionPicker(ttk.Combobox):
                     self.focus_set()
         finally:
             self._drawn.clear()
-            self.on_close(self)
+            self.preview = None
+            self._preview_image = None
+            try:
+                if self.hovered is not None:
+                    self.hovered = self._hovered_id = None
+                    if self.on_hover is not None:
+                        self.on_hover(self, None)
+            finally:
+                self.on_close(self)
