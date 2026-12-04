@@ -418,6 +418,9 @@ def open_picker(app: gui.DeckPrintApp, deck: LocalDeck, where: str) -> EditionPi
     picker.event_generate("<ButtonPress-1>")
     app.root.update()
     assert picker.menu is not None and picker.menu.winfo_viewable()
+    # Avec la capture du menu, Tk sous Windows attend l'entrée du pointeur
+    # dans le canvas avant de lui transmettre le premier mouvement simulé.
+    picker.canvas.event_generate("<Enter>", x=10, y=8)
     return picker
 
 
@@ -519,6 +522,7 @@ def test_hovering_an_edition_previews_that_printing(
         app.root.update()
         assert picker.hovered is None and not preview.winfo_ismapped()
 
+        canvas.event_generate("<Enter>", x=10, y=10)
         canvas.event_generate("<Motion>", x=10, y=10)
         canvas.event_generate("<Escape>")
         assert picker.menu is None and picker.preview is None
@@ -556,8 +560,7 @@ def test_filtered_menu_and_preparation_arrows_use_original_indices(
         for variable in app.edition_filters:
             variable.set(True)
         deck.item["candidate_dpis"] = {0: 300, 1: 200}
-        picker = cast(EditionPicker, deck.item["choice_widget"])
-        picker.post()
+        picker = open_picker(app, deck, "grille")
         assert [entry.printing_id for entry in picker.entries] == ["two"]
         # La première ligne visible correspond ici à la deuxième impression du deck.
         picker.canvas.event_generate("<Motion>", x=10, y=8)
