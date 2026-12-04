@@ -4,7 +4,6 @@ import gc
 import io
 import queue
 import tkinter as tk
-import tkinter.font as tkfont
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import partial
@@ -375,12 +374,17 @@ def test_install_preparation_reorders_tiles_without_breaking_item_indexes() -> N
             dynamic_attribute(app.preview_canvas, "itemcget"),
         )
         assert canvas_item_config(section_heading, "text") == "Commandant (1)"
-        heading_font = tkfont.Font(
-            root=app.root, font=canvas_item_config(section_heading, "font")
+        # Vérifier la police demandée : Tk en substitue une autre lorsqu’elle
+        # n’est pas installée, et Segoe UI n’est fournie que par Windows.
+        split_list = cast(
+            Callable[[str], tuple[str, ...]],
+            dynamic_attribute(app.root.tk, "splitlist"),
         )
-        assert heading_font.actual("family") == "Segoe UI"
-        assert heading_font.actual("size") == 10
-        assert heading_font.actual("weight") == "bold"
+        assert split_list(canvas_item_config(section_heading, "font")) == (
+            "Segoe UI",
+            "10",
+            "bold",
+        )
         foreground = canvas_item_config(section_heading, "fill")
         assert app.root.winfo_rgb(foreground) == app.root.winfo_rgb(
             app.ui_colors["text"]
