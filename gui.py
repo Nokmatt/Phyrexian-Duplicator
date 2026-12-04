@@ -7,6 +7,7 @@ from heapq import heappop, heappush
 import io
 from itertools import batched, count, product
 import json
+import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -246,6 +247,147 @@ PREVIEW_TYPE_ICONS = {
 }
 
 
+# Screen-only palettes, keyed by (palette, dark mode). PDF rendering never reads them.
+CLASSIC_LIGHT_COLORS = {
+    "background": "#F2F5F9",
+    "surface": "#FFFFFF",
+    "surface_alt": "#F8FAFC",
+    "text": "#243247",
+    "muted": "#63738A",
+    "border": "#D9E1EB",
+    "accent": "#2D8879",
+    "accent_hover": "#267568",
+    "accent_pressed": "#205F55",
+    "accent_soft": "#E4F3EF",
+    "disabled": "#E8EDF3",
+    "warning": "#96520B",
+    "warning_soft": "#FCE8C9",
+    "error": "#A63F48",
+    "error_soft": "#FBE7E9",
+    "on_accent": "#FFFFFF",
+    "control_hover": "#F4F7FA",
+    "tab_hover": "#E9EEF4",
+    "disabled_text": "#91A0B1",
+    "error_border": "#EAC6CB",
+    "error_pressed": "#F2C5CA",
+    "error_hover": "#F7D6DA",
+    "warning_border": "#E9CA96",
+    "warning_pressed": "#F2CE98",
+    "warning_hover": "#F8DDB4",
+    "warning_disabled": "#FBF1E2",
+    "progress_track": "#E2E9F0",
+    "scroll_thumb": "#A5B4C6",
+    "best_dpi": "#FFF2CC",
+}
+CLASSIC_DARK_COLORS = {
+    "background": "#151D25",
+    "surface": "#202B35",
+    "surface_alt": "#1A242E",
+    "text": "#E6EEF4",
+    "muted": "#ACBAC8",
+    "border": "#3A4A59",
+    "accent": "#70C7B5",
+    "accent_hover": "#8FD5C6",
+    "accent_pressed": "#9DE1D2",
+    "accent_soft": "#24473F",
+    "disabled": "#293541",
+    "warning": "#F3C48A",
+    "warning_soft": "#403127",
+    "error": "#F3A5AE",
+    "error_soft": "#42303B",
+    "on_accent": "#142C27",
+    "control_hover": "#2C3B48",
+    "tab_hover": "#273542",
+    "disabled_text": "#7D8D9D",
+    "error_border": "#714957",
+    "error_pressed": "#65404E",
+    "error_hover": "#553742",
+    "warning_border": "#74593B",
+    "warning_pressed": "#624A31",
+    "warning_hover": "#503C2C",
+    "warning_disabled": "#342C28",
+    "progress_track": "#2B3A48",
+    "scroll_thumb": "#687E91",
+    "best_dpi": "#483B27",
+}
+# Bone whites, blood reds and violet-black shadows drawn from Phyrexian artwork.
+PHYREXIAN_LIGHT_COLORS = {
+    "background": "#EEEBF0",
+    "surface": "#FBFAFC",
+    "surface_alt": "#F5F3F7",
+    "text": "#1D1519",
+    "muted": "#665D6B",
+    "border": "#DAD5DE",
+    "accent": "#8A2F3A",
+    "accent_hover": "#74272F",
+    "accent_pressed": "#5A1F27",
+    "accent_soft": "#F3E2E5",
+    "disabled": "#E6E2E9",
+    "warning": "#8F5414",
+    "warning_soft": "#F8E8CF",
+    "error": "#B8322A",
+    "error_soft": "#FBE6E3",
+    "on_accent": "#FFFFFF",
+    "control_hover": "#F3F0F5",
+    "tab_hover": "#E6E1EA",
+    "disabled_text": "#9A919F",
+    "error_border": "#EEC2BC",
+    "error_pressed": "#F4C9C2",
+    "error_hover": "#F8D8D3",
+    "warning_border": "#E6C79A",
+    "warning_pressed": "#F0D1A3",
+    "warning_hover": "#F5DEBB",
+    "warning_disabled": "#FAF2E6",
+    "progress_track": "#E2DFE6",
+    "scroll_thumb": "#A9A1AE",
+    "best_dpi": "#F6E9D2",
+}
+PHYREXIAN_DARK_COLORS = {
+    "background": "#1D1519",
+    "surface": "#2A2026",
+    "surface_alt": "#231A1F",
+    "text": "#E2DFE6",
+    "muted": "#ADA5B2",
+    "border": "#46383F",
+    "accent": "#DB7880",
+    "accent_hover": "#E48F96",
+    "accent_pressed": "#ECA9AE",
+    "accent_soft": "#4A2229",
+    "disabled": "#342930",
+    "warning": "#E9B57C",
+    "warning_soft": "#3E2D22",
+    "error": "#F2A08A",
+    "error_soft": "#46271F",
+    "on_accent": "#1D1519",
+    "control_hover": "#352930",
+    "tab_hover": "#30252B",
+    "disabled_text": "#857A86",
+    "error_border": "#7A4436",
+    "error_pressed": "#663A2F",
+    "error_hover": "#573127",
+    "warning_border": "#755638",
+    "warning_pressed": "#63482F",
+    "warning_hover": "#503A28",
+    "warning_disabled": "#352A25",
+    "progress_track": "#3A2D34",
+    "scroll_thumb": "#7B6F80",
+    "best_dpi": "#4A3826",
+}
+THEME_PALETTES = {
+    ("classic", False): CLASSIC_LIGHT_COLORS,
+    ("classic", True): CLASSIC_DARK_COLORS,
+    ("phyrexian", False): PHYREXIAN_LIGHT_COLORS,
+    ("phyrexian", True): PHYREXIAN_DARK_COLORS,
+}
+
+
+def _circle_stroke(cx: float, cy: float, radius: float, steps: int = 20) -> tuple[tuple[float, float], ...]:
+    return tuple(
+        (cx + radius * math.cos(2 * math.pi * i / steps), cy + radius * math.sin(2 * math.pi * i / steps))
+        for i in range(steps + 1)
+    )
+
+
 # Small action glyphs use the same 16 px stroke grid as the type filters.
 ACTION_ICON_STROKES = {
     "up": (((3, 10), (8, 5), (13, 10)),),
@@ -277,6 +419,8 @@ ACTION_ICON_STROKES = {
                ((10, 9), (14, 13))),
     "check": (((2, 8), (6, 12), (14, 4)),),
     "card": (((4, 1), (12, 1), (12, 15), (4, 15), (4, 1)), ((6, 6), (10, 6)), ((6, 10), (10, 10))),
+    # Phyrexian mana symbol: a circle crossed by a vertical bar.
+    "phyrexian": (_circle_stroke(8, 8, 5), ((8, 1), (8, 15))),
     "grid": (((1, 2), (7, 2), (7, 7), (1, 7), (1, 2)), ((9, 2), (15, 2), (15, 7), (9, 7), (9, 2)),
              ((1, 9), (7, 9), (7, 14), (1, 14), (1, 9)), ((9, 9), (15, 9), (15, 14), (9, 14), (9, 9))),
 }
@@ -584,6 +728,7 @@ class DeckPrintApp:
         self.root.minsize(800, 620)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.dark_mode = True
+        self.palette = "phyrexian"
         self.ui_colors: dict[str, str] = {}
         self.theme_images: dict[str, list[ImageTk.PhotoImage]] = {}
         self._setup_styles()
@@ -689,67 +834,7 @@ class DeckPrintApp:
 
     def _setup_styles(self):
         """Apply a restrained screen-only palette without touching PDF rendering."""
-        self.ui_colors.update({
-            "background": "#F2F5F9",
-            "surface": "#FFFFFF",
-            "surface_alt": "#F8FAFC",
-            "text": "#243247",
-            "muted": "#63738A",
-            "border": "#D9E1EB",
-            "accent": "#2D8879",
-            "accent_hover": "#267568",
-            "accent_pressed": "#205F55",
-            "accent_soft": "#E4F3EF",
-            "disabled": "#E8EDF3",
-            "warning": "#96520B",
-            "warning_soft": "#FCE8C9",
-            "error": "#A63F48",
-            "error_soft": "#FBE7E9",
-            "on_accent": "#FFFFFF",
-            "control_hover": "#F4F7FA",
-            "tab_hover": "#E9EEF4",
-            "disabled_text": "#91A0B1",
-            "error_border": "#EAC6CB",
-            "error_pressed": "#F2C5CA",
-            "error_hover": "#F7D6DA",
-            "warning_border": "#E9CA96",
-            "warning_pressed": "#F2CE98",
-            "warning_hover": "#F8DDB4",
-            "warning_disabled": "#FBF1E2",
-            "progress_track": "#E2E9F0",
-            "scroll_thumb": "#A5B4C6",
-            "best_dpi": "#fff2cc",
-        } if not self.dark_mode else {
-            "background": "#151D25",
-            "surface": "#202B35",
-            "surface_alt": "#1A242E",
-            "text": "#E6EEF4",
-            "muted": "#ACBAC8",
-            "border": "#3A4A59",
-            "accent": "#70C7B5",
-            "accent_hover": "#8FD5C6",
-            "accent_pressed": "#9DE1D2",
-            "accent_soft": "#24473F",
-            "disabled": "#293541",
-            "warning": "#F3C48A",
-            "warning_soft": "#403127",
-            "error": "#F3A5AE",
-            "error_soft": "#42303B",
-            "on_accent": "#142C27",
-            "control_hover": "#2C3B48",
-            "tab_hover": "#273542",
-            "disabled_text": "#7D8D9D",
-            "error_border": "#714957",
-            "error_pressed": "#65404E",
-            "error_hover": "#553742",
-            "warning_border": "#74593B",
-            "warning_pressed": "#624A31",
-            "warning_hover": "#503C2C",
-            "warning_disabled": "#342C28",
-            "progress_track": "#2B3A48",
-            "scroll_thumb": "#687E91",
-            "best_dpi": "#483B27",
-        })
+        self.ui_colors.update(THEME_PALETTES[self.palette, self.dark_mode])
         colors = self.ui_colors
         self.root.configure(background=colors["background"])
         for option, value in (
@@ -764,7 +849,7 @@ class DeckPrintApp:
             self.root.option_add(option, value)
 
         style = ttk.Style(self.root)
-        theme = "phyrexian-duplicator-dark" if self.dark_mode else "clam"
+        theme = f"phyrexian-duplicator-{self.palette}-{'dark' if self.dark_mode else 'light'}"
         if theme not in style.theme_names():
             style.theme_create(theme, parent="clam")
         if style.theme_use() != theme:
@@ -1155,10 +1240,17 @@ class DeckPrintApp:
         button.configure(image=self._action_icon(icon, foreground=self.ui_colors[foreground]))
 
     def _toggle_theme(self) -> None:
+        self.dark_mode = not self.dark_mode
+        self._apply_theme()
+
+    def _toggle_palette(self) -> None:
+        self.palette = "classic" if self.palette == "phyrexian" else "phyrexian"
+        self._apply_theme()
+
+    def _apply_theme(self) -> None:
         self._hide_action_hint()
         if isinstance(self.open_variant_choice, EditionPicker):
             self.open_variant_choice.dismiss()
-        self.dark_mode = not self.dark_mode
         self._setup_styles()
         colors = self.ui_colors
 
@@ -1184,6 +1276,10 @@ class DeckPrintApp:
         for label, button in self.preview_type_buttons.items():
             button.configure(image=self._preview_type_image_spec(label))
         self.theme_button.configure(text="Mode clair" if self.dark_mode else "Mode sombre")
+        self.palette_button.configure(text=self._palette_button_text())
+
+    def _palette_button_text(self) -> str:
+        return "Mode classique" if self.palette == "phyrexian" else "Mode Phyrexian"
 
     def _schedule_action_hint(self, event: tk.Event) -> None:
         self._hide_action_hint()
@@ -1396,11 +1492,16 @@ class DeckPrintApp:
             status, mode="determinate", maximum=100,
             style="Accent.Horizontal.TProgressbar",
         )
-        self.progress.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.progress.grid(row=1, column=0, columnspan=4, sticky="ew")
         self.theme_button = ttk.Button(
             status, text="Mode clair", command=self._toggle_theme, style="Quiet.TButton",
         )
-        self.theme_button.grid(row=0, column=2, sticky="e", padx=(12, 0), pady=(0, 4))
+        self.theme_button.grid(row=0, column=3, sticky="e", padx=(8, 0), pady=(0, 4))
+        self.palette_button = self._icon_button(
+            status, "phyrexian", text=self._palette_button_text(), command=self._toggle_palette,
+            style="Quiet.TButton", compound="left",
+        )
+        self.palette_button.grid(row=0, column=2, sticky="e", padx=(12, 0), pady=(0, 4))
         ttk.Label(status, textvariable=self.status, style="Status.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 4)
         )
