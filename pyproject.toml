@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "phyrexian-duplicator"
-version = "1.0.1"
+version = "1.0.2"
 description = "Desktop client for preparing printable Magic: The Gathering card decks"
 readme = "README.md"
 requires-python = ">=3.13"

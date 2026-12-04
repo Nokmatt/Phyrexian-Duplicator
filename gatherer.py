@@ -1203,6 +1203,63 @@ def prefetch_scryfall_printings(names: Iterable[str], cache_dir: Path, session: 
                     _write_metadata_json(path, {"cards": list(cards.values())})
 
 
+def scryfall_alternate_name(
+    name: str,
+    cache_dir: Path,
+    session: requests.Session,
+    logger: ApiLogger | None = None,
+) -> str | None:
+    """Resolve an exact printed alternate name using Scryfall's complete index."""
+    path = cache_dir / "scryfall" / "alternate-names-v1.json"
+    with _metadata_lock(path):
+        cards = _read_scryfall_listing(path)
+        if cards is None:
+            cards = []
+            url = f"{SCRYFALL_API}/cards/search?" + urlencode(
+                {"q": "is:flavorname", "unique": "prints", "include_extras": "true"}
+            )
+            visited = set()
+            while url:
+                if url in visited:
+                    raise requests.RequestException("Pagination Scryfall répétée")
+                visited.add(url)
+                started = time.monotonic()
+                response = _scryfall_api_get(session, url, logger)
+                if logger:
+                    logger.request(
+                        "Scryfall API",
+                        "GET",
+                        url,
+                        response.status_code,
+                        time.monotonic() - started,
+                        len(response.content),
+                        detail="index des noms alternatifs",
+                    )
+                response.raise_for_status()
+                payload = response.json()
+                data = payload.get("data")
+                if not isinstance(data, list):
+                    raise requests.RequestException("Index Scryfall invalide")
+                cards.extend(data)
+                if payload.get("has_more"):
+                    url = payload.get("next_page")
+                    if not url:
+                        raise requests.RequestException(
+                            "Pagination Scryfall incomplète"
+                        )
+                else:
+                    url = None
+            _write_metadata_json(path, {"cards": cards})
+        matches = {
+            card.get("name")
+            for card in cards
+            if card.get("flavor_name")
+            and norm(card["flavor_name"]) == norm(name)
+            and card.get("name")
+        }
+        return next(iter(matches)) if len(matches) == 1 else None
+
+
 def scryfall_printings_for_name(name: str, language: str, cache_dir: Path,
                                 session: requests.Session,
                                 logger: ApiLogger | None = None,

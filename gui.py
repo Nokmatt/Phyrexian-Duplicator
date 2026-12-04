@@ -2552,6 +2552,24 @@ class DeckPrintApp:
                 candidates = printable_in(fallback_languages)
                 fallback_used = bool(candidates)
 
+        if not candidates:
+            try:
+                canonical = generator.scryfall_alternate_name(
+                    input_name, CACHE_DIR, session, self.api_logger
+                )
+            except (requests.RequestException, ValueError) as exc:
+                self.api_logger.write(
+                    f"[AVERTISSEMENT] Recherche du nom alternatif échouée "
+                    f"pour « {input_name} » : {exc}"
+                )
+            else:
+                if canonical:
+                    self.api_logger.write(f"[NOM ALTERNATIF] {input_name} → {canonical}")
+                    load_editions(canonical, {"fr", "en"})
+                    candidates = printable_in(allowed_languages)
+                    if not candidates:
+                        candidates = printable_in({"fr", "en"})
+                        fallback_used = bool(candidates)
         localized_placeholder_seen = any(generator.is_localized_placeholder(card)
                                          for card in editions.values())
         selected, warning = generator.choose_from_printings(candidates) if candidates else (
