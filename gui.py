@@ -3741,12 +3741,14 @@ class DeckPrintApp:
         face = 1 if (state["item"].get("face_mode") == "face2"
                      and len(list(generator.image_candidates(card))) == 2) else 0
         uri = preview_uri(card, face)
-        if purpose in ("zoom", "detail"):
+        if purpose == "detail":
+            canvas = state["detail_canvas"]
+            bounds = (canvas.winfo_width() - 16, canvas.winfo_height() - 16)
+        elif purpose == "zoom":
             photo = row.get("photo")
             if not photo:
                 return
-            factor = 5 if purpose == "detail" else PREVIEW_HOVER_ZOOM
-            bounds = (photo.width() * factor, photo.height() * factor)
+            bounds = (photo.width() * PREVIEW_HOVER_ZOOM, photo.height() * PREVIEW_HOVER_ZOOM)
         elif state["single"]:
             bounds = (preview.winfo_width() - 4, preview.winfo_height() - 4)
         else:
@@ -3787,23 +3789,30 @@ class DeckPrintApp:
                 highlightthickness=0,
                 background=self.ui_colors["surface"],
             )
-            xbar = ttk.Scrollbar(panel, orient="horizontal", command=canvas.xview)
-            ybar = ttk.Scrollbar(panel, orient="vertical", command=canvas.yview)
-            canvas.configure(xscrollcommand=xbar.set, yscrollcommand=ybar.set)
-            panel.columnconfigure(0, weight=1)
-            panel.rowconfigure(0, weight=1)
-            canvas.grid(row=0, column=0, sticky="nsew")
-            ybar.grid(row=0, column=1, sticky="ns")
-            xbar.grid(row=1, column=0, sticky="ew")
+            canvas.pack(fill="both", expand=True)
             state["detail_canvas"] = canvas
-            state["detail_image"] = canvas.create_image(0, 0, anchor="nw")
+            state["detail_image"] = canvas.create_image(0, 0)
+            canvas.bind("<Configure>", lambda event: self._resize_copy_detail(event, state))
         state["detail_index"] = index
         canvas = state["detail_canvas"]
         canvas.itemconfigure(state["detail_image"], image="")
         state.pop("detail_photo", None)
-        canvas.xview_moveto(0)
-        canvas.yview_moveto(0)
         self._queue_copy_popup_preview(index, "detail")
+
+    def _resize_copy_detail(self, event, state: dict) -> None:
+        if self.copy_popup_state is not state:
+            return
+        canvas = state["detail_canvas"]
+        canvas.coords(state["detail_image"], event.width / 2, event.height / 2)
+        if state.get("detail_resize_job"):
+            self.root.after_cancel(state["detail_resize_job"])
+
+        def resize():
+            state.pop("detail_resize_job", None)
+            if self.copy_popup_state is state:
+                self._queue_copy_popup_preview(state["detail_index"], "detail")
+
+        state["detail_resize_job"] = self.root.after(80, resize)
 
     def _schedule_copy_resize(self, event, state: dict) -> None:
         if event.widget is state["window"]:
@@ -4032,6 +4041,8 @@ class DeckPrintApp:
         self._hide_copy_zoom()
         if state.get("resize_job"):
             self.root.after_cancel(state["resize_job"])
+        if state.get("detail_resize_job"):
+            self.root.after_cancel(state["detail_resize_job"])
         for row in state["rows"]:
             if row.get("preview_ticket"):
                 row["preview_ticket"].set()
@@ -4136,7 +4147,6 @@ class DeckPrintApp:
                 state["detail_photo"] = photo
                 canvas = state["detail_canvas"]
                 canvas.itemconfigure(state["detail_image"], image=photo)
-                canvas.configure(scrollregion=(0, 0, photo.width(), photo.height()))
             return
         window = state.get("zoom_window")
         if window is None:

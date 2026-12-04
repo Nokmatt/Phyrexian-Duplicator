@@ -650,7 +650,7 @@ def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> Non
         label.event_generate("<Button-1>")
         wait_for(app.root, lambda: state.get("detail_photo") is not None)
         assert state["detail_index"] == 1
-        panel = state["detail_canvas"]
+        panel = cast(tk.Canvas, state["detail_canvas"])
         old_photo = state["detail_photo"]
         cast(ttk.Label, first["preview"]).event_generate("<Button-1>")
         wait_for(
@@ -662,8 +662,22 @@ def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> Non
         )
         assert state["detail_canvas"] is panel
         assert state["detail_index"] == 0
-        width = photo_size(first["photo"])[0]
-        assert abs(photo_size(state["detail_photo"])[0] - width * 5) <= 1
+        width, height = photo_size(state["detail_photo"])
+        assert photo_size(first["photo"])[0] < width <= panel.winfo_width()
+        assert height <= panel.winfo_height()
+        assert abs(width / height - 5 / 7) < 0.01
+        assert panel.master.winfo_children() == [panel]
+
+        window.geometry("760x480")
+        wait_for(
+            app.root,
+            lambda: (
+                state.get("detail_photo") is not None
+                and photo_size(state["detail_photo"])[1] < height
+                and photo_size(state["detail_photo"])[0] <= panel.winfo_width() - 16
+                and photo_size(state["detail_photo"])[1] <= panel.winfo_height() - 16
+            ),
+        )
 
 
 @pytest.mark.parametrize("quantity", [1, 2])
