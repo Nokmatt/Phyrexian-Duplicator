@@ -70,6 +70,33 @@ def rect(item: Item) -> Rect:
     return cast(Rect, item["virtual_rect"])
 
 
+@pytest.mark.parametrize("columns", [5, 6, 7, 8])
+def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
+    cards = _virtual_items(max(7, columns + 1))
+    geometry = "2048x1080" if columns >= 7 else "1600x850"
+    with preview(cards, geometry=geometry) as app:
+        control = next(
+            button for button in app.preview_column_segments.winfo_children()
+            if isinstance(button, ttk.Radiobutton)
+            and button.cget("text") == str(columns)
+        )
+        assert rect(cards[6])[1] > rect(cards[0])[1]
+        control.invoke()
+        app.root.update()
+
+        row = [rect(card) for card in cards[:columns]]
+        assert all(cell[1] == row[0][1] for cell in row)
+        assert row[-1][0] + row[-1][2] <= app.preview_canvas.winfo_width()
+        assert rect(cards[columns])[1] > row[0][1]
+        assert not app.preview_horizontal_scrollbar.winfo_manager()
+
+        app.root.geometry("1100x800")
+        app.root.update()
+        assert app.preview_horizontal_scrollbar.winfo_manager()
+        # At minimum width, the tile still has room for a 220 px image.
+        assert rect(cards[0])[2] - 5 - 2 - 2 >= 220
+
+
 def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
     cards = _virtual_items(5)
     item = cards[0]
@@ -189,7 +216,11 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
         name = cast(ttk.Entry, item["name_entry"])
         mana = cast(ttk.Label, item["mana_label"])
         selection = cast(EditionPicker, item["choice_widget"])
-        assert name.get() == f"{item['name']} — Première extension #42 · FR"
+        caption = cast(ttk.Label, item["grid_edition_label"])
+        assert name.get() == item["name"]
+        assert caption.cget("text") == "Première extension #42 · FR"
+        assert caption.winfo_rooty() >= name.winfo_rooty() + name.winfo_height()
+        assert caption.winfo_rootx() >= name.winfo_rootx()
         first_mana = mana.cget("image")
         assert first_mana and name.instate(["readonly"])
         assert not selection.winfo_manager()
@@ -216,7 +247,8 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
         )
         old_height = rect(item)[3]
         next_button.invoke()
-        assert name.get() == f"{item['name']} — Deuxième extension #42 · FR"
+        assert name.get() == item["name"]
+        assert caption.cget("text") == "Deuxième extension #42 · FR"
         assert mana.cget("image") and mana.cget("image") != first_mana
         assert rect(item)[3] == old_height
 
@@ -340,7 +372,7 @@ def test_grid_face_selector_keeps_expected_wheel_behavior() -> None:
             "<MouseWheel>", delta=-120, x=5, y=5,
             rootx=face_choice.winfo_rootx() + 5, rooty=face_choice.winfo_rooty() + 5,
         )
-        assert view()[0] > before[0]
+        wait_for(app.root, lambda: view()[0] > before[0])
         assert face_choice.current() == 0
 
         app.root.tk.call("ttk::combobox::Post", str(face_choice))
@@ -422,6 +454,7 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
         face = cast(list[ttk.Label], first["image_widgets"])[0]
         hover(face)
         wait_for(app.root, lambda: app.list_hover_window is not None)
+        face.event_generate("<Leave>")
         hover(cast(ttk.Button, first["remove_button"]))
         assert app.list_hover_window is None and app.list_hover_job is None
         hover()
@@ -548,9 +581,8 @@ def test_compact_row_updates_edition_and_mana_and_removes_all_copies() -> None:
         # The arrows share the current choice with the full edition dialog.
         picker = cast(EditionPicker, item["choice_widget"])
         next_button = next(
-            widget
-            for frame in picker.master.winfo_children() if isinstance(frame, ttk.Frame)
-            for widget in frame.winfo_children() if isinstance(widget, ttk.Button)
+            widget for widget in picker.master.winfo_children()
+            if isinstance(widget, ttk.Button)
             and widget.cget("text") == "Édition suivante"
         )
         next_button.invoke()

@@ -936,10 +936,12 @@ def test_scroll_handler_scrolls_preview_only_when_pointer_is_inside_canvas() -> 
             Callable[[object], str | None],
             dynamic_attribute(app, "_on_preview_mousewheel"),
         )
+        flush = cast(Callable[[], None], dynamic_attribute(app, "_flush_preview_wheel"))
         event = SimpleNamespace(widget=canvas, delta=-120, num=0)
         with patch.object(app.root, "winfo_pointerxy", return_value=(100, 100)):
-            with patch.object(app.root, "winfo_containing", return_value=None):
+            with patch.object(app.root, "after", return_value="wheel"):
                 assert handler(event) == "break"
+        flush()
         assert canvas.scrolls == [(60, "units")]
 
         canvas.scrolls.clear()
@@ -949,8 +951,8 @@ def test_scroll_handler_scrolls_preview_only_when_pointer_is_inside_canvas() -> 
 
 
 
-def test_scroll_handler_applies_high_resolution_and_linux_wheel_deltas() -> None:
-    """Les petits deltas restent proportionnels et les boutons Linux ont le même pas."""
+def test_scroll_handler_batches_high_resolution_and_linux_wheel_deltas() -> None:
+    """Les deltas rapprochés s’additionnent avant le prochain mouvement du canevas."""
     with _hidden_app() as app:
         canvas = FakeScrollCanvas()
         app.preview_canvas = cast(tk.Canvas, canvas)
@@ -958,19 +960,25 @@ def test_scroll_handler_applies_high_resolution_and_linux_wheel_deltas() -> None
             Callable[[object], str | None],
             dynamic_attribute(app, "_on_preview_mousewheel"),
         )
+        flush = cast(Callable[[], None], dynamic_attribute(app, "_flush_preview_wheel"))
         with (
             patch.object(app.root, "winfo_pointerxy", return_value=(100, 100)),
-            patch.object(app.root, "winfo_containing", return_value=None),
+            patch.object(app.root, "after", return_value="wheel") as schedule,
         ):
             for delta in (-30, -30):
                 assert (
                     handler(SimpleNamespace(widget=canvas, delta=delta, num=0))
                     == "break"
                 )
-            assert canvas.scrolls == [(15, "units"), (15, "units")]
+            assert canvas.scrolls == []
+            schedule.assert_called_once()
+            flush()
+            assert canvas.scrolls == [(30, "units")]
             canvas.scrolls.clear()
             assert handler(SimpleNamespace(widget=canvas, delta=0, num=4)) == "break"
+            flush()
             assert handler(SimpleNamespace(widget=canvas, delta=0, num=5)) == "break"
+            flush()
         assert canvas.scrolls == [(-60, "units"), (60, "units")]
 
 
@@ -1053,6 +1061,8 @@ def test_virtual_grid_keeps_tk_tile_count_bounded_for_25_100_and_250_cards() -> 
     """La grille virtualisée conserve un petit pool malgré l’augmentation du deck."""
     with _hidden_app() as app:
         scroll_top = [0]
+        # Bound the pool to six rows, regardless of deck size.
+        tile_limit = 6 * app.preview_columns.get()
         with (
             patch.object(app.preview_canvas, "winfo_height", return_value=620),
             patch.object(
@@ -1085,9 +1095,9 @@ def test_virtual_grid_keeps_tk_tile_count_bounded_for_25_100_and_250_cards() -> 
                         dict[tuple[str, int], dict[str, object]],
                         dynamic_attribute(app, "preview_active_tiles"),
                     )
-                    assert len(active_tiles) <= 24
-                    assert len(app.preview_grid.winfo_children()) <= 28
-                assert highest_pool_size <= 24
+                    assert len(active_tiles) <= tile_limit
+                    assert len(app.preview_grid.winfo_children()) <= tile_limit + 4
+                assert highest_pool_size <= tile_limit
                 tile_pool = cast(
                     list[ttk.Frame], dynamic_attribute(app, "preview_tile_pool")
                 )
@@ -1095,7 +1105,7 @@ def test_virtual_grid_keeps_tk_tile_count_bounded_for_25_100_and_250_cards() -> 
                     dict[tuple[str, int], dict[str, object]],
                     dynamic_attribute(app, "preview_active_tiles"),
                 )
-                assert len(tile_pool) + len(active_tiles) <= 24
+                assert len(tile_pool) + len(active_tiles) <= tile_limit
 
 
 def test_virtual_recycling_preserves_selected_printing_dpi_and_face_mode() -> None:
