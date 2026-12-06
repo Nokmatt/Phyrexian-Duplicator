@@ -136,7 +136,6 @@ def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
             assert cast(ttk.Widget, item[field]).winfo_ismapped(), field
         assert not cast(ttk.Widget, item["choice_widget"]).winfo_manager()
         assert item["face_mode_widget"] is None
-        assert not cast(ttk.Label, item["resolution_label"]).winfo_manager()
 
         open_editions(item)
         state = copy_dialog(app)
@@ -160,7 +159,66 @@ def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
         assert app.preview_columns_control.winfo_manager() == "pack"
         assert item["face_mode"] == "face2"
         assert item["selected"] is first and item["quantity"] == 2
+
+        # A selected face uses the full grid preview height without clipping.
+        _, visible_face = cast(list[ttk.Label], item["image_widgets"])
+        with Image.new("RGB", (220, 308), "blue") as image:
+            photo = ImageTk.PhotoImage(image, master=app.root)
+        visible_face.configure(image=photo, text="")
+        app.root.update_idletasks()
+        frame = cast(ttk.Frame, visible_face.master)
+        assert visible_face.winfo_ismapped()
+        edge = visible_face.winfo_y() + visible_face.winfo_height()
+        assert edge <= frame.winfo_height()
         assert item["copy_printing_ids"] == [str(first["id"]), "alternate"]
+
+
+def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> None:
+    cards = _virtual_items(1)
+    item = cards[0]
+    printing = cast(Item, item["selected"])
+    printing.update(
+        set_name="Première extension", collector_number="42", mana_cost="{2}{B}",
+    )
+    alternate = dict(
+        printing, id="alternate", set_name="Deuxième extension", mana_cost="{G}",
+    )
+    item.update(candidates=[printing, alternate], warning="Image à vérifier")
+
+    with preview(cards) as app:
+        name = cast(ttk.Entry, item["name_entry"])
+        mana = cast(ttk.Label, item["mana_label"])
+        selection = cast(EditionPicker, item["choice_widget"])
+        assert name.get() == f"{item['name']} — Première extension #42 · FR"
+        first_mana = mana.cget("image")
+        assert first_mana and name.instate(["readonly"])
+        assert not selection.winfo_manager()
+        assert rect(item)[3] < 470
+        for field in (
+            "quantity_plus", "quantity_minus", "remove_button", "copy_choice_button",
+        ):
+            assert cast(ttk.Button, item[field]).winfo_ismapped()
+
+        open_editions(item)
+        state = copy_dialog(app)
+        picker = cast(EditionPicker, cast(list[Item], state["rows"])[0]["choice"])
+        assert picker.winfo_manager()
+        notes = cast(ttk.Label, state["details_label"])
+        assert "Image à vérifier" in str(notes.cget("text"))
+        finish_dialog(state, "Annuler")
+
+        next_button = next(
+            widget
+            for frame in selection.master.winfo_children()
+            if isinstance(frame, ttk.Frame)
+            for widget in frame.winfo_children() if isinstance(widget, ttk.Button)
+            and widget.cget("text") == "Édition suivante"
+        )
+        old_height = rect(item)[3]
+        next_button.invoke()
+        assert name.get() == f"{item['name']} — Deuxième extension #42 · FR"
+        assert mana.cget("image") and mana.cget("image") != first_mana
+        assert rect(item)[3] == old_height
 
 
 def test_list_keeps_the_scroll_anchor_and_a_bounded_tile_pool() -> None:
@@ -249,7 +307,7 @@ def test_apply_next_keyboard_and_single_visible_card() -> None:
         assert cast(ttk.Button, copy_dialog(app)["apply_next"]).instate(["disabled"])
 
 
-def test_wheel_over_closed_grid_combobox_scrolls_without_changing_choice() -> None:
+def test_grid_face_selector_keeps_expected_wheel_behavior() -> None:
     cards = _virtual_items(20)
     first = cards[0]
     printing = cast(Item, first["selected"])
@@ -269,46 +327,22 @@ def test_wheel_over_closed_grid_combobox_scrolls_without_changing_choice() -> No
             Callable[[], tuple[float, float]],
             dynamic_attribute(app.preview_canvas, "yview"),
         )
-        for field in ("choice_widget", "face_mode_widget"):
-            app.preview_canvas.yview_moveto(0)
-            app.root.update()
-            choice = cast(ttk.Combobox, first[field])
-            canvas = app.preview_canvas
-            relative_y = choice.winfo_rooty() - canvas.winfo_rooty()
-            if relative_y >= canvas.winfo_height():
-                canvas.yview_moveto((relative_y - canvas.winfo_height() / 2)
-                                    / app.preview_content_height)
-                app.root.update()
-            before = view()
-            choice.event_generate(
-                "<MouseWheel>", delta=-120, x=5, y=5,
-                rootx=choice.winfo_rootx() + 5, rooty=choice.winfo_rooty() + 5,
-            )
-            assert view()[0] > before[0]
-            assert choice.current() == 0
-
-        app.preview_canvas.yview_moveto(0)
-        app.root.update()
-        picker = cast(EditionPicker, first["choice_widget"])
-        relative_y = picker.winfo_rooty() - app.preview_canvas.winfo_rooty()
-        offset = max(0, relative_y - 200) / app.preview_content_height
-        app.preview_canvas.yview_moveto(offset)
-        app.root.update()
-        picker.post()
-        app.root.update()
-        assert picker.menu is not None
-        before = view()
-        menu_view = cast(
-            Callable[[], tuple[float, float]], dynamic_attribute(picker.canvas, "yview")
-        )
-        menu_before = menu_view()
-        picker.canvas.event_generate("<MouseWheel>", delta=-120, x=5, y=5)
-        assert menu_view()[0] > menu_before[0]
-        assert view() == before
-        assert picker.current() == 0
-        picker.dismiss()
-
         face_choice = cast(ttk.Combobox, first["face_mode_widget"])
+        canvas = app.preview_canvas
+        relative_y = face_choice.winfo_rooty() - canvas.winfo_rooty()
+        if relative_y >= canvas.winfo_height():
+            canvas.yview_moveto(
+                (relative_y - canvas.winfo_height() / 2) / app.preview_content_height
+            )
+            app.root.update()
+        before = view()
+        face_choice.event_generate(
+            "<MouseWheel>", delta=-120, x=5, y=5,
+            rootx=face_choice.winfo_rootx() + 5, rooty=face_choice.winfo_rooty() + 5,
+        )
+        assert view()[0] > before[0]
+        assert face_choice.current() == 0
+
         app.root.tk.call("ttk::combobox::Post", str(face_choice))
         app.root.update()
         grab = app.root.tk.call("grab", "current", str(app.root))
@@ -507,7 +541,7 @@ def test_compact_row_updates_edition_and_mana_and_removes_all_copies() -> None:
         assert right[0] + right[2] <= app.preview_canvas.winfo_width()
         title = cast(ttk.Button, item["list_title"])
         assert "Première extension #42" in str(title.cget("text"))
-        mana = cast(ttk.Label, item["list_mana"])
+        mana = cast(ttk.Label, item["mana_label"])
         initial_icon = mana.cget("image")
         assert initial_icon and not mana.cget("text")
 

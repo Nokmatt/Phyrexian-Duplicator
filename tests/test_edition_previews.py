@@ -221,14 +221,16 @@ def test_popup_measures_both_faces_before_opening_grid_and_resizes(
         assert grab() is window
         finish_dialog(state, "Annuler")
         assert deck.item["selected"] is deck.cards[0]
-        grid = cast(EditionPicker, deck.item["choice_widget"])
+        state = deck.open_dialog(app)
+        reopened = cast(EditionPicker, popup_rows(state)[0]["choice"])
         with patch.object(dynamic_attribute(app, "preview_jobs"), "put") as worker:
-            grid.focus_force()
+            reopened.focus_force()
             app.root.update()
-            grid.event_generate("<F4>")
-            assert grid.entries[1].dpi == "200 dpi"
+            reopened.event_generate("<F4>")
+            assert reopened.entries[1].dpi == "200 dpi"
             worker.assert_not_called()
-            grid.dismiss()
+            reopened.dismiss()
+        finish_dialog(state, "Annuler")
 
 
 @pytest.mark.parametrize("token", [False, True], ids=["carte", "jeton"])
@@ -391,7 +393,6 @@ def test_edition_menu_stays_above_owner_until_mouse_selection(tmp_path: Path) ->
     deck = LocalDeck(tmp_path, 2)
     deck.cards.extend(dict(deck.cards[0], id=f"copy-{i}") for i in range(497))
     with deck.visible(tmp_path) as app:
-        grid = cast(EditionPicker, deck.item["choice_widget"])
         state = deck.open_dialog(app)
         row = popup_rows(state)[0]
         dialog_picker = cast(EditionPicker, row["choice"])
@@ -431,9 +432,7 @@ def test_edition_menu_stays_above_owner_until_mouse_selection(tmp_path: Path) ->
             Callable[[], tk.Misc | None], dynamic_attribute(app.root, "grab_current")
         )
         assert grab() is owner
-        finish_dialog(state, "Annuler")
-
-        select_with_mouse(grid)
+        finish_dialog(state, "Appliquer")
         assert grab() is None
         assert deck.item["selected"] is deck.cards[1]
 
@@ -461,12 +460,9 @@ def test_edition_menu_releases_input_if_opening_fails(tmp_path: Path) -> None:
         finish_dialog(state, "Annuler")
 
 
-def open_picker(app: gui.DeckPrintApp, deck: LocalDeck, where: str) -> EditionPicker:
-    """Ouvrir la liste d’éditions de la tuile ou de la fenêtre par exemplaire."""
-    if where == "grille":
-        picker = cast(EditionPicker, deck.item["choice_widget"])
-    else:
-        picker = cast(EditionPicker, popup_rows(deck.open_dialog(app))[0]["choice"])
+def open_picker(app: gui.DeckPrintApp, deck: LocalDeck) -> EditionPicker:
+    """Ouvrir la liste dans la fenêtre de choix de l’édition."""
+    picker = cast(EditionPicker, popup_rows(deck.open_dialog(app))[0]["choice"])
     app.root.update()
     picker.event_generate("<ButtonPress-1>")
     app.root.update()
@@ -505,14 +501,11 @@ def test_hover_preview_sits_beside_the_list_inside_the_screen() -> None:
     ) == (-1092, 100)
 
 
-@pytest.mark.parametrize("where", ["grille", "dialogue"])
-def test_open_edition_list_lets_the_cards_show_through(
-    tmp_path: Path, where: str
-) -> None:
+def test_open_edition_list_lets_the_cards_show_through(tmp_path: Path) -> None:
     """La liste ouverte est translucide pour laisser voir les cartes derrière."""
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path) as app:
-        picker = open_picker(app, deck, where)
+        picker = open_picker(app, deck)
         menu = cast(tk.Toplevel, picker.menu)
         attribute = cast(Callable[[str], float], dynamic_attribute(menu, "attributes"))
         assert 0 < MENU_OPACITY < 1
@@ -522,12 +515,11 @@ def test_open_edition_list_lets_the_cards_show_through(
         close_dialog(app)
 
 
-@pytest.mark.parametrize("where", ["grille", "dialogue"])
-def test_hovering_an_edition_previews_that_printing(tmp_path: Path, where: str) -> None:
+def test_hovering_an_edition_previews_that_printing(tmp_path: Path) -> None:
     """Le survol d’une édition affiche sa carte à côté de la liste, sans la masquer."""
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path) as app:
-        picker = open_picker(app, deck, where)
+        picker = open_picker(app, deck)
         menu = cast(tk.Toplevel, picker.menu)
         canvas = picker.canvas
         row_height = picker.row_height
@@ -587,7 +579,7 @@ def test_scrolling_under_a_still_pointer_previews_the_new_row(tmp_path: Path) ->
     deck = LocalDeck(tmp_path, 1)
     deck.cards.extend(dict(deck.cards[0], id=f"other-{i}") for i in range(15))
     with deck.visible(tmp_path) as app:
-        picker = open_picker(app, deck, "grille")
+        picker = open_picker(app, deck)
         canvas = picker.canvas
         canvas.event_generate("<Motion>", x=10, y=10)
         assert picker.hovered == 0
@@ -612,7 +604,7 @@ def test_filtered_menu_and_preparation_arrows_use_original_indices(
         app.edition_filters[0].set(True)
         app.edition_filters[1].set(True)
         deck.item["candidate_dpis"] = {0: 300, 1: 200}
-        picker = open_picker(app, deck, "grille")
+        picker = open_picker(app, deck)
         assert [entry.printing_id for entry in picker.entries] == ["two"]
         # La première ligne visible correspond ici à la deuxième impression du deck.
         picker.canvas.event_generate("<Motion>", x=10, y=8)
@@ -630,11 +622,12 @@ def test_filtered_menu_and_preparation_arrows_use_original_indices(
         )
         step(tile, 1)
         assert deck.item["selected"] is deck.cards[1]
+        tile_selection = cast(EditionPicker, deck.item["choice_widget"])
         app.edition_filters[0].set(False)
         app.edition_filters[1].set(False)
         app.edition_filters[2].set(True)
-        assert picker.neighbor(-1) == 0
-        assert picker.neighbor(1) is None
+        assert tile_selection.neighbor(-1) == 0
+        assert tile_selection.neighbor(1) is None
 
 
 @pytest.mark.parametrize("quantity", [1, 2])
@@ -667,7 +660,9 @@ def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> 
 
 
 @pytest.mark.parametrize("quantity", [1, 2])
-def test_language_choices_filter_both_lists(tmp_path: Path, quantity: int) -> None:
+def test_language_choices_filter_grid_arrows_and_dialog(
+    tmp_path: Path, quantity: int,
+) -> None:
     deck = LocalDeck(tmp_path, quantity)
     with deck.visible(tmp_path) as app:
         grid_picker = cast(EditionPicker, deck.item["choice_widget"])
@@ -848,7 +843,7 @@ def test_hovering_a_double_faced_edition_previews_both_faces(tmp_path: Path) -> 
     """Au survol de la liste, une édition recto verso s’affiche en entier."""
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
-        picker = open_picker(app, deck, "grille")
+        picker = open_picker(app, deck)
         assert picker.entries[1].printing_id == "two"
         picker.canvas.event_generate("<Motion>", x=10, y=picker.row_height + 10)
 
