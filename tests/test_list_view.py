@@ -340,7 +340,7 @@ def test_grid_face_selector_keeps_expected_wheel_behavior() -> None:
             "<MouseWheel>", delta=-120, x=5, y=5,
             rootx=face_choice.winfo_rootx() + 5, rooty=face_choice.winfo_rooty() + 5,
         )
-        assert view()[0] > before[0]
+        wait_for(app.root, lambda: view()[0] > before[0])
         assert face_choice.current() == 0
 
         app.root.tk.call("ttk::combobox::Post", str(face_choice))
@@ -422,6 +422,7 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
         face = cast(list[ttk.Label], first["image_widgets"])[0]
         hover(face)
         wait_for(app.root, lambda: app.list_hover_window is not None)
+        face.event_generate("<Leave>")
         hover(cast(ttk.Button, first["remove_button"]))
         assert app.list_hover_window is None and app.list_hover_job is None
         hover()
@@ -548,9 +549,8 @@ def test_compact_row_updates_edition_and_mana_and_removes_all_copies() -> None:
         # The arrows share the current choice with the full edition dialog.
         picker = cast(EditionPicker, item["choice_widget"])
         next_button = next(
-            widget
-            for frame in picker.master.winfo_children() if isinstance(frame, ttk.Frame)
-            for widget in frame.winfo_children() if isinstance(widget, ttk.Button)
+            widget for widget in picker.master.winfo_children()
+            if isinstance(widget, ttk.Button)
             and widget.cget("text") == "Édition suivante"
         )
         next_button.invoke()

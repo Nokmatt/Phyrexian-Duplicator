@@ -936,10 +936,12 @@ def test_scroll_handler_scrolls_preview_only_when_pointer_is_inside_canvas() -> 
             Callable[[object], str | None],
             dynamic_attribute(app, "_on_preview_mousewheel"),
         )
+        flush = cast(Callable[[], None], dynamic_attribute(app, "_flush_preview_wheel"))
         event = SimpleNamespace(widget=canvas, delta=-120, num=0)
         with patch.object(app.root, "winfo_pointerxy", return_value=(100, 100)):
-            with patch.object(app.root, "winfo_containing", return_value=None):
+            with patch.object(app.root, "after", return_value="wheel"):
                 assert handler(event) == "break"
+        flush()
         assert canvas.scrolls == [(60, "units")]
 
         canvas.scrolls.clear()
@@ -949,8 +951,8 @@ def test_scroll_handler_scrolls_preview_only_when_pointer_is_inside_canvas() -> 
 
 
 
-def test_scroll_handler_applies_high_resolution_and_linux_wheel_deltas() -> None:
-    """Les petits deltas restent proportionnels et les boutons Linux ont le même pas."""
+def test_scroll_handler_batches_high_resolution_and_linux_wheel_deltas() -> None:
+    """Les deltas rapprochés s’additionnent avant le prochain mouvement du canevas."""
     with _hidden_app() as app:
         canvas = FakeScrollCanvas()
         app.preview_canvas = cast(tk.Canvas, canvas)
@@ -958,19 +960,25 @@ def test_scroll_handler_applies_high_resolution_and_linux_wheel_deltas() -> None
             Callable[[object], str | None],
             dynamic_attribute(app, "_on_preview_mousewheel"),
         )
+        flush = cast(Callable[[], None], dynamic_attribute(app, "_flush_preview_wheel"))
         with (
             patch.object(app.root, "winfo_pointerxy", return_value=(100, 100)),
-            patch.object(app.root, "winfo_containing", return_value=None),
+            patch.object(app.root, "after", return_value="wheel") as schedule,
         ):
             for delta in (-30, -30):
                 assert (
                     handler(SimpleNamespace(widget=canvas, delta=delta, num=0))
                     == "break"
                 )
-            assert canvas.scrolls == [(15, "units"), (15, "units")]
+            assert canvas.scrolls == []
+            schedule.assert_called_once()
+            flush()
+            assert canvas.scrolls == [(30, "units")]
             canvas.scrolls.clear()
             assert handler(SimpleNamespace(widget=canvas, delta=0, num=4)) == "break"
+            flush()
             assert handler(SimpleNamespace(widget=canvas, delta=0, num=5)) == "break"
+            flush()
         assert canvas.scrolls == [(-60, "units"), (60, "units")]
 
 

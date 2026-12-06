@@ -2,6 +2,7 @@
 """Two-step desktop interface for preparing and printing an MTG deck."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import hashlib
 from heapq import heappop, heappush
 import io
@@ -10,7 +11,7 @@ import json
 import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
-from functools import cache
+from functools import cache, lru_cache
 from concurrent.futures import ThreadPoolExecutor
 import os
 import queue
@@ -53,6 +54,8 @@ PREVIEW_DIR = CACHE_DIR / "previews"
 IMAGES_DIR = CACHE_DIR.parent / "images"
 UI_EVENT_BUDGET_MS = 8.0
 PREVIEW_TILE_BIND_BUDGET_MS = 6.0
+PREVIEW_PHOTO_CACHE_SIZE = 96
+PREVIEW_WHEEL_FRAME_MS = 12
 PREVIEW_WORKERS = 4
 PREPARATION_WORKERS = 6
 SCRYFALL_GROUP_SIZE = 8
@@ -736,6 +739,14 @@ def render_copy_popup_thumbnail(
     return buffer.getvalue()
 
 
+@lru_cache(maxsize=32)
+def _cached_copy_thumbnail(
+    files: tuple[tuple[Path, int, int], ...], bounds: tuple[int, int],
+) -> bytes:
+    """Reuse the same preview for copies with identical sources, sizes and file stamps."""
+    return render_copy_popup_thumbnail(tuple(path for path, _, _ in files), bounds)
+
+
 class PreviewJob(NamedTuple):
     priority: int
     sequence: int
@@ -925,6 +936,7 @@ class DeckPrintApp:
         self.quality_table: ttk.Treeview | None = None
         self.quality_all_button: ttk.Button | None = None
         self.quality_dialog_items: dict[str, dict] = {}
+        self.quality_dialog_rows: dict[str, tuple[str, str, str]] = {}
         self.image_dpis: dict[str, float | None] = {}
         self.quality_pending: set[str] = set()
         self.format_searches: set[tuple[int, str, str]] = set()
@@ -936,6 +948,8 @@ class DeckPrintApp:
         self.preview_item_indexes: dict[int, int] = {}
         self.open_variant_choice: ttk.Combobox | None = None
         self.wheel_pixel_remainder = 0.0
+        self.preview_wheel_pixels = 0
+        self.preview_wheel_job: str | None = None
         self.copy_popup_state: dict | None = None
         self.hover_zoom_enabled = tk.BooleanVar(root, value=True)
         self.list_hover_tile: ttk.Frame | None = None
@@ -959,6 +973,10 @@ class DeckPrintApp:
         self.preview_widgets: dict[tuple[str, int], tuple[list[ttk.Label], ttk.Combobox]] = {}
         self.preview_section_headers: list[tuple[int, str]] = []
         self.preview_layout_sections: list[dict] = []
+        self.preview_positioned: list[tuple[str, dict]] = []
+        self.preview_tops: list[int] = []
+        self.preview_bottoms: list[int] = []
+        self.preview_viewport_width = 0
         self.preview_tile_pool: list[ttk.Frame] = []
         self.preview_tile_states: dict[ttk.Frame, dict] = {}
         self.preview_active_tiles: dict[tuple[str, int], dict] = {}
@@ -967,6 +985,11 @@ class DeckPrintApp:
         self.preview_search_job: str | None = None
         self.preview_content_width = 1
         self.photo_refs: dict[tuple[str, int, int], ImageTk.PhotoImage] = {}
+        # Only decoded, screen-sized images are retained here. The PDF uses its own files.
+        self.preview_photos: OrderedDict[
+            tuple[str, int, int, str], tuple[bytes | Image.Image, ImageTk.PhotoImage]
+        ] = OrderedDict()
+        self.mana_photos: OrderedDict[tuple[tuple[str, ...], str], ImageTk.PhotoImage] = OrderedDict()
         self.prepared = False
         self.adding_cards = False
         self.prepared_include_tokens: bool = False
@@ -1001,8 +1024,9 @@ class DeckPrintApp:
         self.root.bind_all("<MouseWheel>", self._on_preview_mousewheel)
         self.root.bind_all("<Button-4>", self._on_preview_mousewheel)
         self.root.bind_all("<Button-5>", self._on_preview_mousewheel)
-        self.root.bind_all("<Motion>", self._on_list_hover_motion, add="+")
-        self.root.bind_all("<Enter>", self._on_list_hover_motion, add="+")
+        for event in ("<Enter>", "<Motion>"):
+            self.root.bind_class("DeckPreviewZoom", event, self._on_list_hover_motion)
+        self.root.bind_class("DeckPreviewZoom", "<Leave>", self._hide_list_zoom)
         self.root.bind_class("DeckPreviewRow", "<ButtonPress>", self._hide_list_zoom)
         for event in ("<Down>", "<F4>", "<space>", "<Return>"):
             self.root.bind_class("DeckPreviewRow", event, self._hide_list_zoom)
@@ -1603,7 +1627,7 @@ class DeckPrintApp:
             )
             if compact:
                 self._tag_preview_row_widget(label)
-                label.bind("<Leave>", self._hide_list_zoom)
+                label.bindtags(("DeckPreviewZoom", *label.bindtags()))
             labels.append(label)
         return labels
 
@@ -1622,9 +1646,7 @@ class DeckPrintApp:
         for target_column, face_index in enumerate(visible):
             labels[face_index].grid(row=0, column=target_column, padx=2)
             container.columnconfigure(target_column, weight=1, uniform="card-faces")
-            path = item.get("preview_face_paths", {}).get(face_index)
-            if path:
-                self._show_preview(item["kind"], item["grid_index"], face_index, path)
+            self._paint_preview_face(item, face_index)
 
     def _update_face_mode_control(self, item: dict, face_count: int) -> None:
         """Show a two-face PDF choice only for double-faced printings."""
@@ -2134,6 +2156,7 @@ class DeckPrintApp:
             self._set_action_icon(self.preview_search_toggle, "filters-closed")
 
     def _preview_layout_changed(self) -> None:
+        self._cancel_preview_wheel()
         self._hide_list_zoom()
         anchor, offset = self._preview_scroll_anchor()
         if anchor is not None and offset > 0:
@@ -2198,6 +2221,9 @@ class DeckPrintApp:
         row_gap = 2 if in_list else 10
         heading_height = 34 if in_list else 46
         y = 10
+        self.preview_positioned.clear()
+        self.preview_tops.clear()
+        self.preview_bottoms.clear()
 
         for index, section in enumerate(self.preview_layout_sections):
             entries = [(kind, item) for kind, item in section["entries"]
@@ -2256,14 +2282,20 @@ class DeckPrintApp:
                         max(1, int(round(span * column_width - 10))),
                         height,
                     )
+                    self.preview_positioned.append((row_kind, row_item))
+                    self.preview_tops.append(y)
+                    self.preview_bottoms.append(y + height)
                 y += height + row_gap
                 row_entries = []
                 row_height = 0
                 column = 0
 
             for kind, item in matching:
-                face_count = len(list(generator.image_candidates(item.get("selected") or {})))
-                span = 2 if not in_list and face_count == 2 and column_count > 1 else 1
+                span = 1
+                if not in_list and column_count > 1:
+                    face_count = len(list(generator.image_candidates(item.get("selected") or {})))
+                    if face_count == 2:
+                        span = 2
                 if column + span > column_count:
                     finish_row()
                 row_entries.append((kind, item, column, span))
@@ -2315,8 +2347,12 @@ class DeckPrintApp:
         )
         self._schedule_virtual_tile_sync()
 
-    def _resize_preview_canvas(self, _event):
-        self._relayout_preview_grid()
+    def _resize_preview_canvas(self, event):
+        if event.width != self.preview_viewport_width:
+            self.preview_viewport_width = event.width
+            self._relayout_preview_grid()
+        else:
+            self._schedule_virtual_tile_sync()
 
     def _on_preview_yview(self, first: str, last: str):
         self._hide_list_zoom()
@@ -2341,9 +2377,11 @@ class DeckPrintApp:
         if title is None:
             self.preview_sticky_frame.place_forget()
             return
-        self.preview_sticky_label.configure(text=title)
-        self.preview_sticky_frame.place(x=0, y=0, relwidth=1.0)
-        self.preview_sticky_frame.lift()
+        if self.preview_sticky_label.cget("text") != title:
+            self.preview_sticky_label.configure(text=title)
+        if not self.preview_sticky_frame.winfo_manager():
+            self.preview_sticky_frame.place(x=0, y=0, relwidth=1.0)
+            self.preview_sticky_frame.lift()
 
     def _schedule_virtual_tile_sync(self, delay: int = 12) -> None:
         if self.preview_sync_job is None and self.preview_canvas.winfo_exists():
@@ -2361,16 +2399,12 @@ class DeckPrintApp:
         top = float(self.preview_canvas.canvasy(0))
         bottom = top + max(1, self.preview_canvas.winfo_height())
         overscan = PREVIEW_TILE_OVERSCAN_ROWS * self._preview_layout_metrics()[2]
-        wanted: dict[tuple[str, int], tuple[str, dict]] = {}
-        for section in self.preview_layout_sections:
-            if not section.get("visible"):
-                continue
-            for kind, item in section["matching"]:
-                x, y, width, height = item.get("virtual_rect", (0, 0, 0, 0))
-                if y + height < top - overscan or y > bottom + overscan:
-                    continue
-                key = (kind, int(item["grid_index"]))
-                wanted[key] = (kind, item)
+        first = bisect_left(self.preview_bottoms, top - overscan)
+        last = bisect_right(self.preview_tops, bottom + overscan)
+        wanted = {
+            (kind, item["grid_index"]): (kind, item)
+            for kind, item in self.preview_positioned[first:last]
+        }
 
         if self.copy_popup_state:
             state = self.copy_popup_state
@@ -2391,37 +2425,28 @@ class DeckPrintApp:
                 continue
             if self.preview_active_tiles.get(key) is not item:
                 missing_tiles.append((key, kind, item, rect))
-                continue
-            tile = item.get("tile")
-            if tile is not None and tile.winfo_exists():
-                window_id = item.get("canvas_window")
-                if window_id is not None:
-                    self.preview_canvas.coords(window_id, rect[0], rect[1])
-                    self.preview_canvas.itemconfigure(
-                        window_id, width=rect[2], height=rect[3], state="normal"
-                    )
+            elif item.get("rendered_rect") != rect:
+                window_id = item["canvas_window"]
+                self.preview_canvas.coords(window_id, rect[0], rect[1])
+                self.preview_canvas.itemconfigure(window_id, width=rect[2], height=rect[3])
+                item["rendered_rect"] = rect
 
+        if not missing_tiles:
+            return
+        # Show actual viewport rows first after a scrollbar jump, then fill the buffer.
+        def distance(entry):
+            _, y, _, height = entry[3]
+            return max(top - (y + height), y - bottom, 0)
+
+        missing_tiles.sort(key=distance)
         deadline = time.perf_counter() + PREVIEW_TILE_BIND_BUDGET_MS / 1000
-        deferred = False
-        for tile_index, (key, kind, item, rect) in enumerate(missing_tiles):
-            self._add_preview_tile(kind, item, int(item["grid_index"]))
-            tile = item.get("tile")
-            if tile is not None and tile.winfo_exists():
-                window_id = item.get("canvas_window")
-                if window_id is not None:
-                    self.preview_canvas.coords(window_id, rect[0], rect[1])
-                    self.preview_canvas.itemconfigure(
-                        window_id, width=rect[2], height=rect[3], state="normal"
-                    )
+        for tile_index, (key, kind, item, _) in enumerate(missing_tiles):
+            self._add_preview_tile(kind, item, key[1])
             if time.perf_counter() >= deadline:
-                deferred = tile_index < len(missing_tiles) - 1
+                if tile_index + 1 < len(missing_tiles):
+                    self._schedule_virtual_tile_sync(1)
                 break
-        if deferred:
-            self._schedule_virtual_tile_sync(1)
         self._schedule_preview_tile_fit()
-        # Tile windows can be created after the scroll callback; restack the
-        # sticky section heading last so it remains above every visible card.
-        self._update_sticky_preview_heading()
 
     def _schedule_preview_tile_fit(self) -> None:
         if self.preview_fit_job is None and self.preview_active_tiles:
@@ -2432,8 +2457,6 @@ class DeckPrintApp:
         self.preview_fit_job = None
         if not self.preview_canvas.winfo_exists():
             return
-        # Geometry propagates through idle callbacks; settle it before measuring.
-        self.preview_canvas.update_idletasks()
         grown = False
         in_list = self.preview_layout.get() == "list"
         for item in list(self.preview_active_tiles.values()):
@@ -2473,7 +2496,7 @@ class DeckPrintApp:
             "copy_choice_button", "remove_button", "image_widgets", "edition_bar",
             "face_container", "tile",
             "scryfall_button", "face_mode_widget", "canvas_window",
-            "list_title", "mana_label",
+            "list_title", "mana_label", "rendered_rect",
         ):
             item.pop(field, None)
         self.preview_active_tiles.pop(key, None)
@@ -2694,8 +2717,25 @@ class DeckPrintApp:
             self.wheel_pixel_remainder = accumulated - pixels
         if pixels:
             self._hide_list_zoom()
-            canvas.yview_scroll(pixels, "units")
+            self.preview_wheel_pixels += pixels
+            if self.preview_wheel_job is None:
+                self.preview_wheel_job = self.root.after(
+                    PREVIEW_WHEEL_FRAME_MS, self._flush_preview_wheel,
+                )
         return "break"
+
+    def _flush_preview_wheel(self) -> None:
+        self.preview_wheel_job = None
+        pixels, self.preview_wheel_pixels = self.preview_wheel_pixels, 0
+        if (pixels and self.open_variant_choice is None and self.copy_popup_state is None
+                and self.preview_canvas.winfo_viewable()):
+            self.preview_canvas.yview_scroll(pixels, "units")
+
+    def _cancel_preview_wheel(self) -> None:
+        if self.preview_wheel_job is not None:
+            self.root.after_cancel(self.preview_wheel_job)
+            self.preview_wheel_job = None
+        self.preview_wheel_pixels = 0
 
     def _build_pdf_tab(self):
         self.pdf_tab.columnconfigure(0, weight=1)
@@ -3779,16 +3819,18 @@ class DeckPrintApp:
         self, kind: str, item: dict, grid_index: int,
         grid_position: tuple[int, int] | None = None, columnspan: int = 1,
     ):
-        column_count, minimum_width, row_estimate = self._preview_layout_metrics()
-        canvas_width = max(1, int(self.preview_canvas.winfo_width()))
-        column_width = max(minimum_width, max(1, canvas_width - 12) / column_count)
-        row, col = grid_position or divmod(grid_index, column_count)
+        rect = item.get("virtual_rect")
+        if rect is None:
+            column_count, minimum_width, row_estimate = self._preview_layout_metrics()
+            canvas_width = max(1, int(self.preview_canvas.winfo_width()))
+            column_width = max(minimum_width, max(1, canvas_width - 12) / column_count)
+            row, col = grid_position or divmod(grid_index, column_count)
+            rect = (
+                int(round(col * column_width + 4)), row * row_estimate + 5,
+                max(1, int(round(columnspan * column_width - 10))),
+                self._estimated_tile_height(item),
+            )
         tile = self._take_preview_tile()
-        rect = item.get("virtual_rect") or (
-            int(round(col * column_width + 4)), row * row_estimate + 5,
-            max(1, int(round(columnspan * column_width - 10))),
-            self._estimated_tile_height(item),
-        )
         window_id = self.preview_tile_windows.get(tile)
         if window_id is None:
             window_id = self.preview_canvas.create_window(
@@ -3799,19 +3841,21 @@ class DeckPrintApp:
         else:
             self.preview_canvas.coords(window_id, rect[0], rect[1])
             self.preview_canvas.itemconfigure(
-                window_id, window=tile, width=rect[2], height=rect[3], state="normal"
+                window_id, width=rect[2], height=rect[3], state="normal"
             )
         state = self.preview_tile_states.get(tile)
         if state is None:
             state = self._create_preview_tile_state(tile)
             self.preview_tile_states[tile] = state
+        item["rendered_rect"] = rect
         self._bind_preview_tile(tile, state, kind, item, grid_index, window_id)
 
     def _add_edition_filters(self, bar):
         def changed():
-            if self.copy_popup_state:
-                for row in self.copy_popup_state["rows"]:
-                    self._update_copy_edition_arrows(row)
+            if state := self.copy_popup_state:
+                indices = self._extension_indices(state["item"], state["extension"])
+                for row in state["rows"]:
+                    self._update_copy_edition_arrows(row, indices)
 
         for label, variable in zip(
             ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
@@ -3849,6 +3893,8 @@ class DeckPrintApp:
                 if label:
                     labels.setdefault((card["set"].casefold(), card["lang"].casefold()), label)
         values = ("Toutes les extensions", *sorted(labels.values(), key=str.casefold))
+        if picker.cget("values") == values:
+            return
         previous = picker.get()
         picker.configure(values=values)
         picker.set(previous if previous in values else values[0])
@@ -3860,7 +3906,9 @@ class DeckPrintApp:
 
     def _extension_indices(self, item, picker):
         indices = self._edition_indices(item)
-        matches = self._extension_matches(item, picker)
+        if picker.get() == "Toutes les extensions":
+            return indices
+        matches = set(self._extension_matches(item, picker))
         return [i for i in indices if i in matches] if matches else indices
 
     def _apply_deck_extension(self, picker):
@@ -3889,12 +3937,13 @@ class DeckPrintApp:
     def _apply_popup_extension(self, picker):
         state = self.copy_popup_state
         matches = self._extension_matches(state["item"], picker)
+        indices = self._extension_indices(state["item"], picker)
         for index, row in enumerate(state["rows"]):
             choice = row["choice"]
             if matches and choice.current() not in matches:
                 choice.current(matches[0])
                 self._queue_copy_popup_preview(index)
-            self._update_copy_edition_arrows(row)
+            self._update_copy_edition_arrows(row, indices)
 
     def _randomize_copy_editions(self):
         state = self.copy_popup_state
@@ -3930,22 +3979,22 @@ class DeckPrintApp:
 
     def _create_preview_tile_state(self, tile: ttk.Frame) -> dict:
         in_list = self.preview_layout.get() == "list"
-        controls = ttk.Frame(tile, style="ListRow.TFrame") if in_list else tile
         name_entry = list_title = None
         if in_list:
-            title_slot = ttk.Frame(controls, width=1, style="ListRow.TFrame")
-            title_slot.pack(side="left", fill="both", expand=True)
+            tile.columnconfigure(1, weight=1)
+            title_slot = ttk.Frame(tile, width=1, style="ListRow.TFrame")
+            title_slot.grid(row=0, column=1, sticky="nsew")
             title_slot.pack_propagate(False)
             list_title = ttk.Button(
                 title_slot, width=0, style="ListTitle.TButton",
                 command=lambda t=tile: self._open_list_editions(t),
             )
             list_title.pack(side="left")
-            list_title.bind("<Leave>", self._hide_list_zoom)
-            mana_label = ttk.Label(controls, style="Card.TLabel")
-            mana_label.pack(side="left", padx=(6, 8))
+            list_title.bindtags(("DeckPreviewZoom", *list_title.bindtags()))
+            mana_label = ttk.Label(tile, style="Card.TLabel")
+            mana_label.grid(row=0, column=2, padx=(6, 8))
         else:
-            header = ttk.Frame(controls, style="ListRow.TFrame")
+            header = ttk.Frame(tile, style="ListRow.TFrame")
             header.pack(fill="x", pady=(0, 3))
             mana_label = ttk.Label(header, style="Card.TLabel")
             mana_label.pack(side="right", padx=(3, 0))
@@ -3963,19 +4012,19 @@ class DeckPrintApp:
         face_container.pack_propagate(False)
         face_container.grid_propagate(False)
         if in_list:
-            face_container.pack(side="left", padx=(0, 5))
-            controls.pack(side="left", fill="both", expand=True)
+            face_container.grid(row=0, column=0, padx=(0, 5))
         else:
             face_container.pack(fill="x")
         face_labels = self._create_preview_face_widgets(face_container, 1)
 
-        edition_bar = ttk.Frame(controls, style="ListRow.TFrame")
+        edition_bar = ttk.Frame(tile, style="ListRow.TFrame")
         if in_list:
-            edition_bar.pack(side="left", padx=(0, 8))
+            edition_bar.grid(row=0, column=3, padx=(0, 8))
+            arrows = edition_bar
         else:
             edition_bar.pack(fill="x", pady=(4, 0))
-        arrows = ttk.Frame(edition_bar, style="ListRow.TFrame")
-        arrows.pack(side="left")
+            arrows = ttk.Frame(edition_bar, style="ListRow.TFrame")
+            arrows.pack(side="left")
         action_style = "TileAction.TButton"
         for delta, icon, title in (
             (-1, "back", "Édition précédente"),
@@ -4007,20 +4056,24 @@ class DeckPrintApp:
         self._bind_preview_combobox_wheel(choice)
         choice.bind("<<ComboboxSelected>>", lambda _event, t=tile: self._tile_variant_selected(t))
 
-        actions = ttk.Frame(controls if in_list else edition_bar, style="ListRow.TFrame")
-        actions.columnconfigure(4, weight=1)
+        if in_list:
+            # One grid per list row keeps the native widget hierarchy shallow.
+            actions, action_column = tile, 4
+        else:
+            actions, action_column = ttk.Frame(edition_bar, style="ListRow.TFrame"), 0
+            actions.columnconfigure(4, weight=1)
         quantity_var = tk.StringVar(value="1")
         minus = self._icon_button(
             actions, "minus", text="Retirer un exemplaire",
             style=action_style,
             command=lambda t=tile: self._change_tile_quantity(t, -1),
         )
-        minus.grid(row=0, column=0)
+        minus.grid(row=0, column=action_column)
         quantity_entry = ttk.Entry(
             actions, width=4 if in_list else 3, justify="center",
             textvariable=quantity_var, style="Quantity.TEntry",
         )
-        quantity_entry.grid(row=0, column=1, sticky="ns")
+        quantity_entry.grid(row=0, column=action_column + 1, sticky="" if in_list else "ns")
         for event in ("<FocusOut>", "<Return>"):
             quantity_entry.bind(event, lambda _event, t=tile: self._change_tile_quantity(t))
         plus = self._icon_button(
@@ -4028,7 +4081,7 @@ class DeckPrintApp:
             style=action_style,
             command=lambda t=tile: self._change_tile_quantity(t, 1),
         )
-        plus.grid(row=0, column=2)
+        plus.grid(row=0, column=action_column + 2)
         copy_button = None
         if not in_list:
             copy_button = self._icon_button(
@@ -4041,11 +4094,12 @@ class DeckPrintApp:
             style="TileRemove.TButton",
             command=lambda t=tile: self._remove_tile_copies(t),
         )
-        remove_button.grid(row=0, column=5, sticky="e", padx=(8 if in_list else 4, 0))
+        remove_button.grid(row=0, column=7 if in_list else 5, sticky="e",
+                           padx=(8 if in_list else 4, 0))
         scryfall_button = None
         if not in_list:
             scryfall_button = self._icon_button(
-                controls, "search", text="Chercher sur Scryfall", style=action_style,
+                tile, "search", text="Chercher sur Scryfall", style=action_style,
                 command=lambda t=tile: self._search_tile_scryfall(t),
             )
         if in_list:
@@ -4163,17 +4217,15 @@ class DeckPrintApp:
         self._refresh_quantity_controls(item)
 
         item["edition_bar"] = state["edition_bar"]
-        if self.preview_layout.get() == "list":
-            state["actions"].pack(side="left")
-        else:
+        if self.preview_layout.get() != "list":
             state["actions"].pack(side="right", fill="x", expand=True)
         self._update_face_mode_control(item, face_count)
         state["face_mode_widget"] = item.get("face_mode_widget")
-        self._refresh_copy_controls(item)
+        self._update_copy_choice_button(item)
         self.preview_widgets[(kind, grid_index)] = (image_widgets, choice)
         self._apply_face_mode_to_preview(item)
-        if face_count == 1 and item.get("preview_face_paths", {}).get(0):
-            self._show_preview(kind, grid_index, 0, item["preview_face_paths"][0])
+        if face_count == 1:
+            self._paint_preview_face(item, 0)
         self._refresh_tile_resolution(item)
 
         if selected_index >= 0:
@@ -4212,16 +4264,25 @@ class DeckPrintApp:
             mana.configure(image="", text=raw)
             mana.photo = None
             return
-        image = Image.new("RGBA", (18 * len(symbols) - 2, 16))
-        draw = ImageDraw.Draw(image)
-        for index, symbol in enumerate(symbols):
-            x = 18 * index
-            if symbol == "//":
-                draw.text((x + 2, 1), symbol, fill=self.ui_colors["text"])
-            else:
-                image.paste(self.list_mana_icons[symbol], (x, 0))
-        mana.photo = ImageTk.PhotoImage(image, master=self.root)
-        mana.configure(image=mana.photo, text="")
+        divider_color = self.ui_colors["text"] if "//" in symbols else ""
+        key = symbols, divider_color
+        photo = self.mana_photos.get(key)
+        if photo is None:
+            image = Image.new("RGBA", (18 * len(symbols) - 2, 16))
+            draw = ImageDraw.Draw(image)
+            for index, symbol in enumerate(symbols):
+                x = 18 * index
+                if symbol == "//":
+                    draw.text((x + 2, 1), symbol, fill=divider_color)
+                else:
+                    image.paste(self.list_mana_icons[symbol], (x, 0))
+            photo = self.mana_photos[key] = ImageTk.PhotoImage(image, master=self.root)
+            if len(self.mana_photos) > PREVIEW_PHOTO_CACHE_SIZE:
+                self.mana_photos.popitem(last=False)
+        else:
+            self.mana_photos.move_to_end(key)
+        mana.photo = photo
+        mana.configure(image=photo, text="")
 
     def _open_list_editions(self, tile: ttk.Frame) -> None:
         item = tile.preview_item
@@ -4341,6 +4402,8 @@ class DeckPrintApp:
             return
         item["selected"] = item["candidates"][selected_index]
         self._refresh_tile_printing(item)
+        if item.get("tile") is not None:
+            self._schedule_preview_tile_fit()
         if reset_copy_choices:
             item["copy_printing_ids"] = [
                 item["selected"].get("id", "")
@@ -4496,17 +4559,18 @@ class DeckPrintApp:
             choice.current(destination)
             self._queue_copy_popup_preview(row_index)
 
-    @staticmethod
-    def _update_copy_edition_arrows(row: dict) -> None:
-        choice = row["choice"]
-        previous = choice.neighbor(-1)
-        following = choice.neighbor(1)
-        row["previous_edition"].configure(
-            state="normal" if previous is not None else "disabled"
-        )
-        row["next_edition"].configure(
-            state="normal" if following is not None else "disabled"
-        )
+    def _update_copy_edition_arrows(self, row: dict, indices: list[int] | None = None) -> None:
+        if indices is None:
+            state = self.copy_popup_state
+            indices = self._extension_indices(state["item"], state["extension"])
+        current = row["choice"].current()
+        for button, enabled in (
+            (row["previous_edition"], bool(indices and indices[0] < current)),
+            (row["next_edition"], bool(indices and indices[-1] > current)),
+        ):
+            state = "normal" if enabled else "disabled"
+            if button.cget("state") != state:
+                button.configure(state=state)
 
     def _queue_copy_popup_preview(self, row_index: int, purpose: str = "preview"):
         state = self.copy_popup_state
@@ -4515,20 +4579,19 @@ class DeckPrintApp:
         row = state["rows"][row_index]
         preview = row["preview"]
         index = row["choice"].current()
-        if purpose == "preview":
-            self._update_copy_edition_arrows(row)
         cards = state["item"]["candidates"]
         card = cards[index] if 0 <= index < len(cards) else {}
         printing_id = str(card.get("id") or "")
         if row.get("selected_id") != printing_id:
             self._hide_copy_zoom()
             row["selected_id"] = printing_id
+            self._update_copy_edition_arrows(row)
+            if row_index == 0:
+                self._refresh_copy_popup_details(state["item"])
             row.pop("render_key", None)
             if row.get("detail_ticket"):
                 row["detail_ticket"].set()
         uris = card_face_uris(card)
-        if purpose == "preview":
-            self._refresh_copy_popup_details(state["item"])
         if purpose == "detail":
             canvas = state["detail_canvas"]
             bounds = (canvas.winfo_width() - 16, canvas.winfo_height() - 16)
@@ -4781,6 +4844,9 @@ class DeckPrintApp:
         labels = candidate_labels(
             candidates, item.get("candidate_dpis", {}), item.get("candidate_dpi_errors", set())
         )
+        indices = self._extension_indices(item, extension)
+        by_id = {str(card.get("id", "")): index for index, card in enumerate(candidates)}
+        default_index = by_id.get(str((item.get("selected") or {}).get("id", "")), 0)
         for copy_index in range(quantity):
             row_frame = ttk.Frame(rows_frame, padding=(4, 6))
             row_frame.pack(fill="both" if quantity == 1 else "x", expand=quantity == 1)
@@ -4839,17 +4905,7 @@ class DeckPrintApp:
                 preview.bind("<Enter>", lambda _, i=copy_index: self._start_copy_zoom(i))
                 preview.bind("<Leave>", lambda _: self._hide_copy_zoom())
             preview.bind("<Button-1>", lambda _, i=copy_index: self._show_copy_detail(i))
-            selected_index = next(
-                (index for index, card in enumerate(candidates)
-                 if str(card.get("id", "")) == ids[copy_index]),
-                -1,
-            )
-            if selected_index < 0:
-                selected_index = next(
-                    (index for index, card in enumerate(candidates)
-                     if card.get("id") == (item.get("selected") or {}).get("id")),
-                    0,
-                )
+            selected_index = by_id.get(ids[copy_index], default_index)
             choice.current(selected_index)
             row = {
                 "choice": choice, "preview": preview,
@@ -4859,7 +4915,7 @@ class DeckPrintApp:
                 "photo": None,
             }
             state["rows"].append(row)
-            self._update_copy_edition_arrows(row)
+            self._update_copy_edition_arrows(row, indices)
             choice.bind("<<ComboboxSelected>>",
                         lambda _, i=copy_index: self._queue_copy_popup_preview(i))
             if quantity > 1:
@@ -4975,18 +5031,15 @@ class DeckPrintApp:
         labels = candidate_labels(
             item["candidates"], item.get("candidate_dpis", {}), item.get("candidate_dpi_errors", set())
         )
+        indices = self._extension_indices(item, state["extension"])
+        by_id = {str(card.get("id", "")): index for index, card in enumerate(item["candidates"])}
         for row in state["rows"]:
-            selected_id = row.get("selected_id", "")
             choice = row["choice"]
             choice.configure(values=labels)
-            selected_index = next(
-                (index for index, card in enumerate(item["candidates"])
-                 if str(card.get("id", "")) == selected_id),
-                -1,
-            )
-            if selected_index >= 0:
+            selected_index = by_id.get(row.get("selected_id", ""))
+            if selected_index is not None and choice.current() != selected_index:
                 choice.current(selected_index)
-            self._update_copy_edition_arrows(row)
+            self._update_copy_edition_arrows(row, indices)
         self._refresh_copy_popup_details(item)
 
     def _show_copy_popup_preview(
@@ -5082,10 +5135,13 @@ class DeckPrintApp:
 
     def _refresh_tile_resolution(self, item: dict) -> None:
         if (scryfall := item.get("scryfall_button")) is not None:
-            if item.get("scryfall_button_visible"):
-                scryfall.pack(anchor="e", pady=(2, 0))
-            else:
-                scryfall.pack_forget()
+            visible = bool(item.get("scryfall_button_visible"))
+            if visible != bool(scryfall.winfo_manager()):
+                if visible:
+                    scryfall.pack(anchor="e", pady=(2, 0))
+                else:
+                    scryfall.pack_forget()
+                self._schedule_preview_tile_fit()
         self._refresh_copy_popup_details(item)
 
     @staticmethod
@@ -5396,11 +5452,14 @@ class DeckPrintApp:
             parts.append(f"{unavailable} visuel(s) indisponible(s)")
         if pending:
             parts.append(f"{pending} mesure(s) en cours")
-        self.quality_status.set(" · ".join(parts) or "Résolution des visuels sélectionnés vérifiée.")
-        if findings:
-            self.quality_details.grid()
-        else:
-            self.quality_details.grid_remove()
+        status = " · ".join(parts) or "Résolution des visuels sélectionnés vérifiée."
+        if self.quality_status.get() != status:
+            self.quality_status.set(status)
+        if bool(findings) != bool(self.quality_details.winfo_manager()):
+            if findings:
+                self.quality_details.grid()
+            else:
+                self.quality_details.grid_remove()
         self._render_quality_details(findings)
         if self.preview_review_all:
             review_items = {id(item) for item, _, _ in findings}
@@ -5493,6 +5552,7 @@ class DeckPrintApp:
         self.quality_table = None
         self.quality_all_button = None
         self.quality_dialog_items.clear()
+        self.quality_dialog_rows.clear()
 
     def _render_quality_details(self, findings: list[tuple[dict, float | None, bool]]) -> None:
         table = self.quality_table
@@ -5500,9 +5560,10 @@ class DeckPrintApp:
             return
         if self.quality_all_button is not None:
             self.quality_all_button.configure(state="normal" if findings else "disabled")
-        previous = set(table.get_children())
+        previous = self.quality_dialog_rows
+        current = {}
         self.quality_dialog_items = {str(id(item)): item for item, _, _ in findings}
-        for key in previous - self.quality_dialog_items.keys():
+        for key in previous.keys() - self.quality_dialog_items.keys():
             table.delete(key)
         for item, dpi, failed in findings:
             proposal = recommend_printing(item, dpi if dpi is not None and not failed else 0, self.image_dpis)
@@ -5516,10 +5577,12 @@ class DeckPrintApp:
                     message += " · mesure en cours"
             values = ("Indisponible" if failed else f"{dpi:.1f} DPI", message)
             key = str(id(item))
-            if key in previous:
-                table.item(key, values=values)
-            else:
+            display = current[key] = (item["name"], *values)
+            if key not in previous:
                 table.insert("", "end", iid=key, text=item["name"], values=values)
+            elif previous[key] != display:
+                table.item(key, text=item["name"], values=values)
+        self.quality_dialog_rows = current
 
 
     def _schedule_candidate_labels(self, item: dict) -> None:
@@ -5575,9 +5638,11 @@ class DeckPrintApp:
                               priority=1 if first is not None else 3)
 
     def _apply_dpi_highlights(self, item: dict):
-        if self.copy_popup_state and self.copy_popup_state["item"] is item:
-            for row in self.copy_popup_state["rows"]:
-                self._update_copy_edition_arrows(row)
+        state = self.copy_popup_state
+        if state and state["item"] is item:
+            indices = self._extension_indices(item, state["extension"])
+            for row in state["rows"]:
+                self._update_copy_edition_arrows(row, indices)
         picker = self.open_variant_choice
         if isinstance(picker, EditionPicker) and (
             picker is item.get("choice_widget")
@@ -5642,7 +5707,12 @@ class DeckPrintApp:
                     for uri, path in zip(uris, paths, strict=True):
                         self._download_preview_file(uri, path, session)
                     if not ticket.is_set():
-                        thumbnail = render_copy_popup_thumbnail(paths, bounds)
+                        if purpose == "preview" and bounds[0] * bounds[1] <= 100_000:
+                            files = tuple((path, stat.st_mtime_ns, stat.st_size)
+                                          for path in paths for stat in (path.stat(),))
+                            thumbnail = _cached_copy_thumbnail(files, bounds)
+                        else:
+                            thumbnail = render_copy_popup_thumbnail(paths, bounds)
                         self.events.put(("copy_popup_preview_ready", (
                             generation, row_index, purpose, ticket, thumbnail, "")))
                 elif job[0] == "edition_hover_image":
@@ -5765,8 +5835,8 @@ class DeckPrintApp:
         current = item.get("selected")
         if not current:
             return
-        expected = PREVIEW_DIR / f"{hashlib.sha256((preview_uri(current, face_index) or '').encode('utf-8')).hexdigest()}.img"
-        if expected.resolve() != Path(path).resolve():
+        expected = generator.preview_image_path(PREVIEW_DIR, preview_uri(current, face_index) or "")
+        if Path(path) != expected:
             return
         item.setdefault("preview_faces_ready", set()).add(face_index)
         item.setdefault("preview_face_paths", {})[face_index] = path
@@ -5795,29 +5865,7 @@ class DeckPrintApp:
                 item.setdefault("candidate_dpi_errors", set()).discard(selected_index)
                 self._refresh_candidate_labels(item)
         face_count = len(list(generator.image_candidates(current)))
-        key = (kind, grid_index)
-        widgets = self.preview_widgets.get(key, (None, None))[0]
-        if widgets is not None and face_index < len(widgets):
-            widget = widgets[face_index]
-            if widget.winfo_manager():
-                try:
-                    if self.preview_layout.get() == "list":
-                        compact = item.get("preview_compact_thumbnails", {}).get(face_index)
-                        if compact is None:
-                            raise ValueError("Miniature non préparée par le worker d’aperçu.")
-                        photo = ImageTk.PhotoImage(compact, master=self.root)
-                    else:
-                        standard, paired = thumbnails.get(face_index, (None, None))
-                        both = face_count == 2 and item.get("face_mode", "both") == "both"
-                        thumbnail = paired if both and paired is not None else standard
-                        if thumbnail is None:
-                            raise ValueError("Miniature non préparée par le worker d’aperçu.")
-                        photo = ImageTk.PhotoImage(data=thumbnail, master=self.root)
-                    self.photo_refs[(kind, grid_index, face_index)] = photo
-                    widget.configure(image=photo, text="")
-                except Exception as exc:
-                    item.setdefault("preview_errors", {})[face_index] = str(exc)
-                    widget.configure(text=f"Aperçu illisible : {exc}")
+        self._paint_preview_face(item, face_index)
         if len(item.get("preview_faces_ready", set())) >= face_count:
             face_dpis = item.get("preview_face_dpi", {}).values()
             item["effective_dpi"] = min(face_dpis) if face_dpis else None
@@ -5835,7 +5883,45 @@ class DeckPrintApp:
                 if not item.get("low_res_followup_started"):
                     item["low_res_followup_started"] = True
                     self._append_log(f"[QUALITÉ] {item['name']} : {dpi:.1f} DPI depuis {provider}.")
-        self._schedule_virtual_tile_sync()
+
+    def _paint_preview_face(self, item: dict, face_index: int) -> None:
+        """Attach an existing thumbnail to a visible face without reprocessing its DPI."""
+        key = (item["kind"], item["grid_index"])
+        widgets = self.preview_widgets.get(key, ((), None))[0]
+        if face_index >= len(widgets) or not item.get("preview_thumbnail_bytes", {}).get(face_index):
+            return
+        widget = widgets[face_index]
+        if not widget.winfo_manager():
+            return
+        layout = self.preview_layout.get()
+        if layout == "list":
+            source = item.get("preview_compact_thumbnails", {}).get(face_index)
+        else:
+            standard, paired = item["preview_thumbnail_bytes"][face_index]
+            if paired is not None and item.get("face_mode", "both") == "both":
+                source, layout = paired, "paired"
+            else:
+                source = standard
+        if source is None:
+            return
+        face_key = (*key, face_index)
+        cache_key = (*face_key, layout)
+        cached = self.preview_photos.get(cache_key)
+        try:
+            if cached is not None and cached[0] is source:
+                photo = cached[1]
+            else:
+                photo = (ImageTk.PhotoImage(source, master=self.root) if layout == "list"
+                         else ImageTk.PhotoImage(data=source, master=self.root))
+                self.preview_photos[cache_key] = source, photo
+            self.preview_photos.move_to_end(cache_key)
+            if len(self.preview_photos) > PREVIEW_PHOTO_CACHE_SIZE:
+                self.preview_photos.popitem(last=False)
+            self.photo_refs[face_key] = photo
+            widget.configure(image=photo, text="")
+        except Exception as exc:
+            item.setdefault("preview_errors", {})[face_index] = str(exc)
+            widget.configure(image="", text=f"Aperçu illisible : {exc}")
 
     def _check_scryfall_preview(self, generation: object, kind: str, grid_index: int,
                                 card_id: str, oracle_id: str | None, search_name: str,
@@ -5926,6 +6012,7 @@ class DeckPrintApp:
             self._append_log(f"[Scryfall] Erreur d’ouverture de la recherche pour {name} : {exc}")
 
     def _clear_preview(self):
+        self._cancel_preview_wheel()
         self._hide_list_zoom()
         if isinstance(self.open_variant_choice, EditionPicker):
             self.open_variant_choice.dismiss()
@@ -5988,10 +6075,14 @@ class DeckPrintApp:
         self.preview_active_tiles.clear()
         self.preview_section_headers.clear()
         self.preview_layout_sections.clear()
+        self.preview_positioned.clear()
+        self.preview_tops.clear()
+        self.preview_bottoms.clear()
         self.preview_content_height = 1
         self.preview_sticky_frame.place_forget()
         self.preview_widgets.clear()
         self.photo_refs.clear()
+        self.preview_photos.clear()
         self.card_items.clear()
         self.token_items.clear()
 
@@ -6192,6 +6283,7 @@ class DeckPrintApp:
 
     def _poll_events(self):
         processed = 0
+        pending_logs = []
         deadline = time.perf_counter() + UI_EVENT_BUDGET_MS / 1000
         try:
             while processed == 0 or time.perf_counter() < deadline:
@@ -6201,6 +6293,9 @@ class DeckPrintApp:
                     cancel, (kind, value) = value
                     if cancel is not self.preparation_cancel:
                         continue
+                if pending_logs and kind != "log":
+                    self._append_log("\n".join(pending_logs))
+                    pending_logs.clear()
                 if kind == "prepared":
                     self._install_preparation(value)
                 elif kind == "cards_added":
@@ -6317,7 +6412,7 @@ class DeckPrintApp:
                 elif kind == "cache_cleared":
                     self._cache_cleared(value)
                 elif kind == "log":
-                    self._append_log(value)
+                    pending_logs.append(value)
                     if self.export_cancel is None or not self.export_cancel.is_set():
                         self._update_export_progress(value)
                 elif kind == "done":
@@ -6359,6 +6454,8 @@ class DeckPrintApp:
         except queue.Empty:
             pass
         finally:
+            if pending_logs:
+                self._append_log("\n".join(pending_logs))
             self._refresh_progress_clock()
             delay = 10 if not self.events.empty() else 100
             self.root.after(delay, self._poll_events)
@@ -6385,6 +6482,7 @@ class DeckPrintApp:
             os.startfile(str(path))
 
     def close(self):
+        self._cancel_preview_wheel()
         self._hide_list_zoom()
         if self.process and self.process.poll() is None:
             if not messagebox.askyesno(
