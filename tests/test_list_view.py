@@ -70,7 +70,7 @@ def rect(item: Item) -> Rect:
     return cast(Rect, item["virtual_rect"])
 
 
-def test_list_uses_full_width_and_rebuilds_tiles_with_all_controls() -> None:
+def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
     cards = _virtual_items(5)
     item = cards[0]
     first = cast(Item, item["selected"])
@@ -80,6 +80,8 @@ def test_list_uses_full_width_and_rebuilds_tiles_with_all_controls() -> None:
         {"image_uris": {"png": "https://images.example/back.png"}},
     ]
     alternate = dict(first, id="alternate")
+    for card in cards[3:]:
+        cast(Item, card["selected"])["type_line"] = "Sorcery"
     item.update(quantity=2, candidates=[first, alternate],
                 copy_printing_ids=[str(first["id"]), "alternate"], face_mode="both",
                 warning="Visuel signalé", resolution_message="Résolution : 160 dpi",
@@ -100,30 +102,40 @@ def test_list_uses_full_width_and_rebuilds_tiles_with_all_controls() -> None:
         app.root.update()
         assert not original_tile.winfo_exists()
         tile = cast(ttk.Frame, item["tile"])
-        assert rect(item)[0] == rect(cards[1])[0]
-        assert rect(item)[1] < rect(cards[1])[1]
-        assert rect(item)[2] >= app.preview_canvas.winfo_width() - 24
-        assert 60 <= rect(item)[3] <= 80 < grid_rect[3]
+        left, right, lone, next_left, next_right = map(rect, cards)
+        assert left[0] == lone[0] == next_left[0] < right[0] == next_right[0]
+        assert left[1] == right[1] < lone[1] < next_left[1] == next_right[1]
+        assert all(cell[2] == left[2] for cell in (right, lone, next_left, next_right))
+        assert right[0] + right[2] <= app.preview_canvas.winfo_width()
+        assert 42 <= left[3] <= 52 < grid_rect[3]
         faces = cast(list[ttk.Label], item["image_widgets"])
         assert len(faces) == 2 and all(face.winfo_ismapped() for face in faces)
         assert faces[0].winfo_rootx() < faces[1].winfo_rootx()
         assert faces[0].winfo_rooty() == faces[1].winfo_rooty()
-        name = cast(ttk.Entry, item["name_entry"])
-        assert name.winfo_rootx() > faces[1].winfo_rootx()
-        assert name.get() == item["name"]
-        for field in ("choice_widget", "quantity_minus", "quantity_plus",
-                      "copy_choice_button", "remove_button", "face_mode_widget",
-                      "list_notes_button", "scryfall_button"):
+        title = cast(ttk.Button, item["list_title"])
+        assert title.winfo_rootx() > faces[1].winfo_rootx()
+        assert str(title.cget("text")).startswith(str(item["name"]))
+        for field in ("quantity_minus", "quantity_plus", "remove_button"):
             assert cast(ttk.Widget, item[field]).winfo_ismapped(), field
-        with patch.object(gui.messagebox, "showinfo") as info:
-            cast(ttk.Button, item["list_notes_button"]).invoke()
-        assert "Visuel signalé" in info.call_args.args[1]
-        assert "160 dpi" in info.call_args.args[1]
+        assert not cast(ttk.Widget, item["choice_widget"]).winfo_manager()
+        assert item["face_mode_widget"] is None
         assert not cast(ttk.Label, item["resolution_label"]).winfo_manager()
 
-        face_mode = cast(ttk.Combobox, item["face_mode_widget"])
+        open_editions(item)
+        state = copy_dialog(app)
+        label = cast(ttk.Label, state["details_label"])
+        assert "Visuel signalé" in str(label.cget("text"))
+        assert "160 dpi" in str(label.cget("text"))
+        assert cast(ttk.Button, state["details_link"]).winfo_manager() == "pack"
+        face_mode = cast(ttk.Combobox, state["face_choice"])
+        assert face_mode.winfo_manager() == "pack"
         face_mode.current(2)
-        face_mode.event_generate("<<ComboboxSelected>>")
+        finish_dialog(state, "Annuler")
+        assert item["face_mode"] == "both"
+        open_editions(item)
+        state = copy_dialog(app)
+        cast(ttk.Combobox, state["face_choice"]).current(2)
+        finish_dialog(state, "Appliquer")
         assert not faces[0].winfo_manager() and faces[1].winfo_manager()
         grid.invoke()
         _sync_virtual_tiles_now(app)
@@ -160,7 +172,7 @@ def copy_dialog(app: gui.DeckPrintApp) -> Item:
 
 
 def open_editions(item: Item) -> None:
-    cast(ttk.Button, item["copy_choice_button"]).invoke()
+    cast(ttk.Button, item.get("list_title") or item["copy_choice_button"]).invoke()
 
 
 def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> None:
@@ -220,7 +232,7 @@ def test_apply_next_keyboard_and_single_visible_card() -> None:
         assert cast(ttk.Button, copy_dialog(app)["apply_next"]).instate(["disabled"])
 
 
-def test_wheel_over_closed_preview_combobox_scrolls_without_changing_choice() -> None:
+def test_wheel_over_closed_grid_combobox_scrolls_without_changing_choice() -> None:
     cards = _virtual_items(20)
     first = cards[0]
     printing = cast(Item, first["selected"])
@@ -234,7 +246,6 @@ def test_wheel_over_closed_preview_combobox_scrolls_without_changing_choice() ->
     ]
     first["selected"] = first["candidates"][0]
     with preview(cards) as app:
-        view_button(app, "Liste").invoke()
         _sync_virtual_tiles_now(app)
         app.root.update()
         view = cast(
@@ -245,16 +256,27 @@ def test_wheel_over_closed_preview_combobox_scrolls_without_changing_choice() ->
             app.preview_canvas.yview_moveto(0)
             app.root.update()
             choice = cast(ttk.Combobox, first[field])
+            canvas = app.preview_canvas
+            relative_y = choice.winfo_rooty() - canvas.winfo_rooty()
+            if relative_y >= canvas.winfo_height():
+                canvas.yview_moveto((relative_y - canvas.winfo_height() / 2)
+                                    / app.preview_content_height)
+                app.root.update()
+            before = view()
             choice.event_generate(
                 "<MouseWheel>", delta=-120, x=5, y=5,
                 rootx=choice.winfo_rootx() + 5, rooty=choice.winfo_rooty() + 5,
             )
-            assert view()[0] > 0
+            assert view()[0] > before[0]
             assert choice.current() == 0
 
         app.preview_canvas.yview_moveto(0)
         app.root.update()
         picker = cast(EditionPicker, first["choice_widget"])
+        relative_y = picker.winfo_rooty() - app.preview_canvas.winfo_rooty()
+        offset = max(0, relative_y - 200) / app.preview_content_height
+        app.preview_canvas.yview_moveto(offset)
+        app.root.update()
         picker.post()
         app.root.update()
         assert picker.menu is not None
@@ -317,14 +339,22 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
         _sync_virtual_tiles_now(app)
         app.root.update()
         tile = cast(ttk.Frame, first["tile"])
-        name = cast(ttk.Entry, first["name_entry"])
+        name = cast(ttk.Button, first["list_title"])
 
-        def hover() -> None:
-            name.event_generate(
-                "<Motion>", x=5, y=5,
-                rootx=name.winfo_rootx() + 5, rooty=name.winfo_rooty() + 5,
+        def hover(widget: ttk.Widget = name, *, x: int = 2) -> None:
+            widget.event_generate(
+                "<Motion>", x=x, y=2,
+                rootx=widget.winfo_rootx() + x, rooty=widget.winfo_rooty() + 2,
             )
 
+        # The title leaves empty space before the controls.
+        slot = cast(ttk.Frame, name.master)
+        assert name.winfo_width() < slot.winfo_width()
+        hover(slot, x=name.winfo_width() + 3)
+        assert app.list_hover_job is None and app.list_hover_window is None
+        for widget in (tile, cast(ttk.Button, first["quantity_plus"])):
+            hover(widget)
+            assert app.list_hover_job is None and app.list_hover_window is None
         hover()
         assert app.list_hover_job is not None and app.list_hover_window is None
         wait_for(app.root, lambda: app.list_hover_window is not None)
@@ -335,6 +365,16 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
         pixels = ImageTk.getimage(photo)
         assert pixels.getpixel((4, 4)) == (255, 0, 0, 255)
         assert pixels.getpixel((pixels.width - 4, 4)) == (0, 0, 255, 255)
+
+        name.event_generate("<Leave>")
+        assert app.list_hover_window is None
+        face = cast(list[ttk.Label], first["image_widgets"])[0]
+        hover(face)
+        wait_for(app.root, lambda: app.list_hover_window is not None)
+        hover(cast(ttk.Button, first["remove_button"]))
+        assert app.list_hover_window is None and app.list_hover_job is None
+        hover()
+        wait_for(app.root, lambda: app.list_hover_window is not None)
 
         picker = cast(EditionPicker, first["choice_widget"])
         picker.post()
@@ -427,30 +467,56 @@ def test_placeholder_without_editions_does_not_open_dialog() -> None:
         assert dynamic_attribute(app, "copy_popup_state") is None
 
 
-def test_compact_row_keeps_edition_picker_at_minimum_window_size() -> None:
-    cards = _virtual_items(1)
+def test_compact_row_updates_edition_and_mana_and_removes_all_copies() -> None:
+    cards = _virtual_items(2)
     item = cards[0]
     printing = cast(Item, item["selected"])
-    printing.pop("image_uris")
-    printing["card_faces"] = [
-        {"image_uris": {"png": "https://images.example/front.png"}},
-        {"image_uris": {"png": "https://images.example/back.png"}},
-    ]
-    item.update(quantity=2)
+    printing.update(
+        set_name="Première extension", collector_number="42", mana_cost="{2}{B}",
+    )
+    alternate = dict(
+        printing, id="alternate", set_name="Deuxième extension",
+        mana_cost="{X}{B/R}{R/P}",
+    )
+    item.update(quantity=2, candidates=[printing, alternate])
+
     with preview(cards, geometry="800x620") as app:
         view_button(app, "Liste").invoke()
         _sync_virtual_tiles_now(app)
-        item.update(warning="Visuel signalé", resolution_message="160 dpi",
-                    scryfall_button_visible=True)
-        update_notes = cast(
-            Callable[[Item], None], dynamic_attribute(app, "_refresh_tile_resolution"),
-        )
-        update_notes(item)
+        app.root.update()
+        assert not app.preview_horizontal_scrollbar.winfo_ismapped()
+        right = rect(cards[1])
+        assert right[0] > rect(item)[0]
+        assert right[0] + right[2] <= app.preview_canvas.winfo_width()
+        title = cast(ttk.Button, item["list_title"])
+        assert "Première extension #42" in str(title.cget("text"))
+        mana = cast(ttk.Label, item["list_mana"])
+        initial_icon = mana.cget("image")
+        assert initial_icon and not mana.cget("text")
+
+        # The arrows share the current choice with the full edition dialog.
         picker = cast(EditionPicker, item["choice_widget"])
-        wait_for(app.root, lambda: picker.winfo_width() >= picker.winfo_reqwidth())
-        assert picker.winfo_ismapped()
-        assert app.preview_horizontal_scrollbar.winfo_ismapped()
-        assert rect(item)[3] <= 80
+        next_button = next(
+            widget
+            for frame in picker.master.winfo_children() if isinstance(frame, ttk.Frame)
+            for widget in frame.winfo_children() if isinstance(widget, ttk.Button)
+            and widget.cget("text") == "Édition suivante"
+        )
+        next_button.invoke()
+        assert "Deuxième extension" in str(title.cget("text"))
+        assert mana.cget("image") and mana.cget("image") != initial_icon
+        assert item["copy_printing_ids"] == ["alternate", "alternate"]
+
+        cast(ttk.Button, item["quantity_plus"]).invoke()
+        assert item["quantity"] == 3
+        cast(ttk.Button, item["quantity_minus"]).invoke()
+        assert item["quantity"] == 2
+        with patch.object(gui.messagebox, "askyesno", return_value=True):
+            cast(ttk.Button, item["remove_button"]).invoke()
+        _sync_virtual_tiles_now(app)
+        assert item["quantity"] == 0
+        assert not item.get("show_zero_quantity")
+        assert "tile" not in item
 
 
 @pytest.mark.parametrize("menu_open", [False, True])

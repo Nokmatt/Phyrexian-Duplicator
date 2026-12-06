@@ -15,6 +15,30 @@ from tests.support import dynamic_attribute, set_dynamic_attribute
 from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
 
 
+@pytest.mark.parametrize("frozen", [False, True])
+def test_deck_dialogs_default_to_decks_next_to_project_or_executable(
+    tmp_path: Path, frozen: bool,
+) -> None:
+    project, install = tmp_path / "source", tmp_path / "installed"
+    project.mkdir()
+    install.mkdir()
+    with (
+        _hidden_app() as app,
+        patch.object(gui, "BASE_DIR", project),
+        patch.object(gui, "FROZEN", frozen),
+        patch.object(gui.sys, "executable", str(install / "Phyrexian-Duplicator.exe")),
+        patch.object(gui.filedialog, "asksaveasfilename", return_value="") as save,
+        patch.object(gui.filedialog, "askopenfilename", return_value="") as open_deck,
+    ):
+        for method in ("_export_session", "_browse_session"):
+            action = cast(Callable[[], None], dynamic_attribute(app, method))
+            action()
+        expected = (install if frozen else project) / "decks"
+        assert expected.is_dir()
+        assert save.call_args.kwargs["initialdir"] == str(expected)
+        assert open_deck.call_args.kwargs["initialdir"] == str(expected)
+
+
 def _printing(card_id: str) -> dict[str, object]:
     return {
         "id": card_id,

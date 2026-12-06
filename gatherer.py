@@ -418,11 +418,15 @@ def _normalise_card(card: dict) -> dict:
                 {
                     "name": card.get("instanceName") or card.get("oracleName") or "Face 1",
                     "type_line": card.get("instanceTypeLine") or card.get("oracleTypeLine") or "",
+                    "instanceManaText": card.get("instanceManaText"),
+                    "oracleManaText": card.get("oracleManaText"),
                     "image_uris": image_uris,
                 },
                 {
                     "name": composite.get("instanceName") or composite.get("oracleName") or "Face 2",
                     "type_line": composite.get("instanceTypeLine") or composite.get("oracleTypeLine") or "",
+                    "instanceManaText": composite.get("instanceManaText"),
+                    "oracleManaText": composite.get("oracleManaText"),
                     "image_uris": composite_uris,
                 },
             ]
