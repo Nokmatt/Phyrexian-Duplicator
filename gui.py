@@ -530,6 +530,10 @@ def preview_quantity_visible(item: dict[str, object]) -> bool:
     return int(str(item.get("quantity", 1))) > 0 or bool(item.get("show_zero_quantity"))
 
 
+def preview_can_choose_edition(item: dict[str, object]) -> bool:
+    return int(str(item.get("quantity", 1))) > 0 and bool(item.get("candidates"))
+
+
 def group_preview_sections(
     cards: list[dict[str, object]], tokens: list[dict[str, object]]
 ) -> list[tuple[str, int, list[tuple[str, dict[str, object]]]]]:
@@ -1567,6 +1571,10 @@ class DeckPrintApp:
                     anchor="center", width=4 if compact else 22, style="Card.TLabel",
                 )
                 label.pack(fill="x", pady=(0, 5))
+            label.bind(
+                "<Button-1>",
+                lambda _event, tile=container.master: self._open_tile_copy_editions(tile),
+            )
             if compact:
                 self._tag_preview_row_widget(label)
             labels.append(label)
@@ -2657,6 +2665,12 @@ class DeckPrintApp:
         if isinstance(self.open_variant_choice, EditionPicker):
             return self.open_variant_choice.scroll_menu(event)
         if self.open_variant_choice is not None or self.copy_popup_state is not None:
+            return
+
+        # Tk's native face selector owns a separate popdown grab. Its listbox
+        # can handle the wheel and still let the event reach the global binding.
+        grab = self.root.tk.call("grab", "current", str(self.root))
+        if grab and self.root.tk.call("winfo", "class", grab) == "ComboboxPopdown":
             return
 
         if hasattr(event, "x_root") and hasattr(event, "y_root"):
@@ -4230,6 +4244,9 @@ class DeckPrintApp:
             state["face_caption_widgets"] = captions
         self.preview_widgets[(item["kind"], item["grid_index"])] = (labels, item["choice_widget"])
         self._update_face_mode_control(item, face_count)
+        if state is not None:
+            state["face_mode_widget"] = item.get("face_mode_widget")
+        self._update_copy_choice_button(item)
         self._apply_face_mode_to_preview(item)
         for key in [key for key in self.photo_refs if key[0] == item["kind"] and key[1] == item["grid_index"]]:
             self.photo_refs.pop(key, None)
@@ -4281,7 +4298,10 @@ class DeckPrintApp:
         if button is None:
             return
         quantity = int(item.get("quantity", 1))
-        if quantity <= 0 or not item.get("candidates"):
+        available = preview_can_choose_edition(item)
+        for picture in item.get("image_widgets", []):
+            picture.configure(cursor="hand2" if available else "")
+        if not available:
             button.grid_remove()
             return
         label = (
@@ -4579,7 +4599,7 @@ class DeckPrintApp:
         item = self._item_for(kind, grid_index)
         quantity = int(item.get("quantity", 1))
         candidates = item.get("candidates", [])
-        if not candidates or quantity <= 0:
+        if not preview_can_choose_edition(item):
             return
         ids = copy_printing_ids(
             item.get("copy_printing_ids", []),

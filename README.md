@@ -21,6 +21,8 @@ Colle une decklist ou un lien Moxfield, choisis les langues souhaitées, puis cl
 
 Dans l’aperçu, **Affichage → Liste** présente les miniatures et les contrôles d’édition, de faces et de quantité sur une ligne compacte. Active **Agrandir au survol** pour voir la carte et ses deux faces à côté du pointeur. Le bouton d’information donne accès aux avertissements et à la résolution. **Grille** est l’affichage par défaut. Les deux vues conservent les sections, la recherche et les filtres. La molette fait défiler l’aperçu au-dessus d’un sélecteur fermé et fait défiler ses options lorsqu’il est ouvert.
 
+Clique sur le visuel d’une carte, dans la grille ou la liste, pour ouvrir **Choisir l’édition**.
+
 Dans **Choisir l’édition**, clique sur **Appliquer et passer à la carte suivante** ou appuie sur **Ctrl+Entrée** pour valider et ouvrir la prochaine carte visible qui possède une édition et une quantité positive.
 
 ## Export PDF

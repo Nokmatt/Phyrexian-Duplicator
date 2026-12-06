@@ -10,12 +10,13 @@ from tkinter import Toplevel, ttk
 from typing import cast
 from unittest.mock import patch
 
+import pytest
 from PIL import Image, ImageTk
 
 import gui
 from edition_picker import EditionPicker, hover_preview_position
 from tests.support import dynamic_attribute
-from tests.test_edition_previews import wait_for
+from tests.test_edition_previews import finish_dialog, wait_for
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -268,6 +269,20 @@ def test_wheel_over_closed_preview_combobox_scrolls_without_changing_choice() ->
         assert picker.current() == 0
         picker.dismiss()
 
+        face_choice = cast(ttk.Combobox, first["face_mode_widget"])
+        app.root.tk.call("ttk::combobox::Post", str(face_choice))
+        app.root.update()
+        grab = app.root.tk.call("grab", "current", str(app.root))
+        assert app.root.tk.call("winfo", "class", grab) == "ComboboxPopdown"
+        before = view()
+        app.root.tk.call(
+            "event", "generate", f"{face_choice}.popdown.f.l", "<MouseWheel>",
+            "-delta", -120, "-rootx", face_choice.winfo_rootx() + 5,
+            "-rooty", face_choice.winfo_rooty() + 5,
+        )
+        assert view() == before
+        app.root.tk.call("ttk::combobox::Unpost", str(face_choice))
+
 
 def test_double_face_zoom_fits_to_either_side_of_cursor() -> None:
     work = (-640, -12, 0, 288)
@@ -339,3 +354,74 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
         hover()
         assert app.list_hover_job is None
         assert tile.winfo_exists()
+
+
+def test_preview_click_requires_a_printable_quantity_and_editions() -> None:
+    candidates = [{"id": "p"}]
+    assert gui.preview_can_choose_edition({"quantity": 2, "candidates": candidates})
+    assert not gui.preview_can_choose_edition({"quantity": 0, "candidates": candidates})
+    assert not gui.preview_can_choose_edition({"quantity": 1, "candidates": []})
+
+
+@pytest.mark.parametrize("layout", ["Grille", "Liste"])
+def test_click_opens_editions_for_each_face_after_rebuild_and_recycle(
+    layout: str,
+) -> None:
+    cards = _virtual_items(70)
+    item = cards[0]
+    single = cast(Item, item["selected"])
+    double = {k: v for k, v in single.items() if k != "image_uris"}
+    double.update(id="double", card_faces=[
+        {"image_uris": {"png": "https://images.example/front.png"}},
+        {"image_uris": {"png": "https://images.example/back.png"}},
+    ])
+    item["candidates"] = [single, double]
+    with preview(cards) as app:
+        view_button(app, layout).invoke()
+        _sync_virtual_tiles_now(app)
+        app.root.update()
+
+        choice = cast(ttk.Combobox, item["choice_widget"])
+        choice.current(1)
+        choice.event_generate("<<ComboboxSelected>>")
+        app.root.update()
+
+        def click_faces() -> None:
+            labels = cast(list[ttk.Label], item["image_widgets"])
+            assert len(labels) == 2
+            for label in labels:
+                assert str(label.cget("cursor")) == "hand2"
+                label.event_generate("<Button-1>")
+                state = copy_dialog(app)
+                assert state["item"] is item
+                assert app.list_hover_job is None and app.list_hover_window is None
+                finish_dialog(state, "Annuler")
+
+        click_faces()
+        tile = cast(ttk.Frame, item["tile"])
+        app.preview_canvas.yview_moveto(1)
+        _sync_virtual_tiles_now(app)
+        assert getattr(tile, "preview_item", None) is not item
+        app.preview_canvas.yview_moveto(0)
+        _sync_virtual_tiles_now(app)
+        app.root.update()
+        click_faces()
+
+        cast(ttk.Button, item["quantity_minus"]).invoke()
+        app.root.update()
+        assert item["quantity"] == 0
+        for label in cast(list[ttk.Label], item["image_widgets"]):
+            assert not label.cget("cursor")
+            label.event_generate("<Button-1>")
+            assert dynamic_attribute(app, "copy_popup_state") is None
+
+
+def test_placeholder_without_editions_does_not_open_dialog() -> None:
+    cards = _virtual_items(1)
+    item = cards[0]
+    item.update(candidates=[], selected=None)
+    with preview(cards) as app:
+        (label,) = cast(list[ttk.Label], item["image_widgets"])
+        assert not label.cget("cursor")
+        label.event_generate("<Button-1>")
+        assert dynamic_attribute(app, "copy_popup_state") is None
