@@ -59,6 +59,8 @@ BASIC_LAND_NAMES = frozenset({"plains", "island", "swamp", "mountain", "forest",
 PREVIEW_IMAGE_LOCKS = 64
 PREVIEW_TILE_OVERSCAN_ROWS = 2
 PREVIEW_ROW_ESTIMATE = 520
+PREVIEW_LIST_ROW_ESTIMATE = 195
+PREVIEW_LIST_MIN_WIDTH = 470
 PREVIEW_HOVER_ZOOM = 3
 EDITION_HOVER_CACHE_SIZE = 48
 PREVIEW_CARD_MIN_WIDTH = 248
@@ -821,7 +823,9 @@ class DeckPrintApp:
         self.ui_colors: dict[str, str] = {}
         self.theme_images: dict[str, list[ImageTk.PhotoImage]] = {}
         self._setup_styles()
-        self.missing_card_preview = ImageTk.PhotoImage(missing_card_image(), master=root)
+        missing_card = missing_card_image()
+        self.missing_card_preview = ImageTk.PhotoImage(missing_card, master=root)
+        self.missing_card_list_preview = ImageTk.PhotoImage(missing_card.reduce(2), master=root)
 
         self.mode = tk.StringVar(value="decklist")
         self.moxfield_url = tk.StringVar()
@@ -903,6 +907,7 @@ class DeckPrintApp:
         self.prepared_include_tokens: bool = False
         self.prepared_languages: frozenset[str] = frozenset({"fr", "en"})
         self.preview_columns = tk.IntVar(value=4)
+        self.preview_layout = tk.StringVar(value="grid")
         self.preview_type_buttons: dict[str, ttk.Button] = {}
         self.preview_type_images: dict[str, tuple[ImageTk.PhotoImage, ...]] = {}
         self.active_preview_types: set[str] = set()
@@ -1511,6 +1516,7 @@ class DeckPrintApp:
                 label = ttk.Label(
                     container, text="Chargement de l’aperçu…", anchor="center",
                     style="Card.TLabel",
+                    wraplength=102 if self.preview_layout.get() == "list" else 0,
                 )
                 label.grid(row=1, column=face_index, sticky="n", padx=2, pady=(0, 5))
             else:
@@ -1557,9 +1563,12 @@ class DeckPrintApp:
             return
         labels = ("Les deux faces", "Face 1 uniquement", "Face 2 uniquement")
         modes = ("both", "face1", "face2")
+        anchor = item["choice_widget"]
+        if self.preview_layout.get() == "list":
+            anchor = anchor.master  # Edition bar, next to the face selector in the controls.
         if choice is None or not choice.winfo_exists():
             choice = ttk.Combobox(
-                item["tile"], values=labels, state="readonly", width=30,
+                anchor.master, values=labels, state="readonly", width=30,
                 style="Edition.TCombobox",
             )
             choice.bind(
@@ -1570,7 +1579,7 @@ class DeckPrintApp:
         mode = item.get("face_mode", "both")
         choice.current(modes.index(mode) if mode in modes else 0)
         if not choice.winfo_manager():
-            choice.pack(fill="x", pady=(0, 5), before=item["choice_widget"])
+            choice.pack(fill="x", pady=(0, 5), before=anchor)
 
     def _face_mode_changed(self, kind: str, grid_index: int) -> None:
         item = self._item_for(kind, grid_index)
@@ -1751,8 +1760,23 @@ class DeckPrintApp:
             command=lambda: self.preview_search_text.set(""),
         )
         self.preview_search_clear.grid(row=0, column=3, sticky="e")
-        columns_control = ttk.Frame(preview_toolbar, style="Surface.TFrame")
-        columns_control.grid(row=0, column=3, sticky="e")
+        display_controls = ttk.Frame(preview_toolbar, style="Surface.TFrame")
+        display_controls.grid(row=0, column=3, sticky="e")
+        ttk.Label(display_controls, text="Affichage :", style="SurfaceMuted.TLabel").pack(
+            side="left", padx=(0, 7)
+        )
+        self.preview_layout_segments = ttk.Frame(display_controls, style="Columns.TFrame")
+        self.preview_layout_segments.pack(side="left")
+        for value, label in (("grid", "Grille"), ("list", "Liste")):
+            ttk.Radiobutton(
+                self.preview_layout_segments, text=label, value=value,
+                variable=self.preview_layout, command=self._preview_layout_changed,
+                style="Columns.TRadiobutton",
+            ).pack(side="left")
+        self.preview_columns_control = columns_control = ttk.Frame(
+            display_controls, style="Surface.TFrame"
+        )
+        columns_control.pack(side="left", padx=(12, 0))
         ttk.Label(columns_control, text="Cartes par ligne :", style="SurfaceMuted.TLabel").pack(
             side="left", padx=(0, 7)
         )
@@ -2031,6 +2055,39 @@ class DeckPrintApp:
             self.preview_search_toggle.configure(text="Afficher la recherche et les filtres")
             self._set_action_icon(self.preview_search_toggle, "filters-closed")
 
+    def _preview_layout_changed(self) -> None:
+        anchor, offset = self._preview_scroll_anchor()
+        if anchor is not None and offset > 0:
+            offset /= anchor["virtual_rect"][3]
+        else:
+            offset = 0.0
+        if isinstance(self.open_variant_choice, EditionPicker):
+            self.open_variant_choice.dismiss()
+        for key, item in list(self.preview_active_tiles.items()):
+            self._release_preview_tile(key, item)
+        for tile in self.preview_tile_pool:
+            self.preview_canvas.delete(self.preview_tile_windows.pop(tile))
+            self.preview_tile_states.pop(tile)
+            tile.destroy()
+        self.preview_tile_pool.clear()
+        for section in self.preview_layout_sections:
+            for _, item in section["entries"]:
+                item.pop("virtual_height", None)
+        if self.preview_layout.get() == "list":
+            self.preview_columns_control.pack_forget()
+        else:
+            self.preview_columns_control.pack(side="left", padx=(12, 0))
+        self._relayout_preview_grid()
+        if anchor is not None:
+            _, y, _, height = anchor["virtual_rect"]
+            self.preview_canvas.yview_moveto((y + offset * height) / self.preview_content_height)
+
+    def _preview_layout_metrics(self) -> tuple[int, int, int]:
+        """Return the column count, minimum column width and row estimate."""
+        if self.preview_layout.get() == "list":
+            return 1, PREVIEW_LIST_MIN_WIDTH, PREVIEW_LIST_ROW_ESTIMATE
+        return max(1, int(self.preview_columns.get())), PREVIEW_CARD_MIN_WIDTH, PREVIEW_ROW_ESTIMATE
+
     def _preview_columns_changed(self) -> None:
         if self.preview_canvas.winfo_exists():
             self._relayout_preview_grid()
@@ -2039,6 +2096,8 @@ class DeckPrintApp:
         choice = item.get("choice_widget")
         if choice is None:
             return
+        if self.preview_layout.get() == "list":
+            return  # The row's expanding edition field follows the available width.
         if int(self.preview_columns.get()) == 3:
             choice.configure(width=96)
             return
@@ -2047,6 +2106,13 @@ class DeckPrintApp:
         choice.configure(width=max(18, min(96, (tile_width - 20) // 7)))
 
     def _estimated_tile_height(self, item: dict) -> int:
+        if self.preview_layout.get() == "list":
+            height = PREVIEW_LIST_ROW_ESTIMATE
+            if item.get("warning"):
+                height += 28
+            if item.get("scryfall_button_visible"):
+                height += 48
+            return max(height, int(item.get("virtual_height", 0)))
         face_count = len(list(generator.image_candidates(item.get("selected") or {})))
         height = 438 if face_count < 2 else 486
         if item.get("warning"):
@@ -2067,10 +2133,8 @@ class DeckPrintApp:
         review_items = self.preview_review_items
         width = max(1, int(self.preview_canvas.winfo_width()))
         viewport_content_width = max(1, width - 12)
-        column_count = max(1, int(self.preview_columns.get()))
-        column_width = max(
-            PREVIEW_CARD_MIN_WIDTH, viewport_content_width / column_count
-        )
+        column_count, minimum_width, row_estimate = self._preview_layout_metrics()
+        column_width = max(minimum_width, viewport_content_width / column_count)
         content_width = max(1, int(round(column_width * column_count)))
         self.preview_content_width = content_width
         y = 10
@@ -2124,7 +2188,7 @@ class DeckPrintApp:
                 nonlocal y, row_entries, row_height, column
                 if not row_entries:
                     return
-                height = max(PREVIEW_ROW_ESTIMATE, row_height)
+                height = max(row_estimate, row_height)
                 for row_kind, row_item, row_column, span in row_entries:
                     row_item["virtual_rect"] = (
                         int(round(row_column * column_width + 4)),
@@ -2140,7 +2204,7 @@ class DeckPrintApp:
 
             for kind, item in matching:
                 face_count = len(list(generator.image_candidates(item.get("selected") or {})))
-                span = 2 if face_count == 2 else 1
+                span = 2 if face_count == 2 and column_count > 1 else 1
                 if column + span > column_count:
                     finish_row()
                 row_entries.append((kind, item, column, span))
@@ -2231,7 +2295,7 @@ class DeckPrintApp:
             return
         top = float(self.preview_canvas.canvasy(0))
         bottom = top + max(1, self.preview_canvas.winfo_height())
-        overscan = PREVIEW_TILE_OVERSCAN_ROWS * PREVIEW_ROW_ESTIMATE
+        overscan = PREVIEW_TILE_OVERSCAN_ROWS * self._preview_layout_metrics()[2]
         wanted: dict[tuple[str, int], tuple[str, dict]] = {}
         for section in self.preview_layout_sections:
             if not section.get("visible"):
@@ -3497,15 +3561,13 @@ class DeckPrintApp:
         self, kind: str, item: dict, grid_index: int,
         grid_position: tuple[int, int] | None = None, columnspan: int = 1,
     ):
-        column_count = max(1, int(self.preview_columns.get()))
+        column_count, minimum_width, row_estimate = self._preview_layout_metrics()
         canvas_width = max(1, int(self.preview_canvas.winfo_width()))
-        column_width = max(
-            PREVIEW_CARD_MIN_WIDTH, max(1, canvas_width - 12) / column_count
-        )
+        column_width = max(minimum_width, max(1, canvas_width - 12) / column_count)
         row, col = grid_position or divmod(grid_index, column_count)
         tile = self._take_preview_tile()
         rect = item.get("virtual_rect") or (
-            int(round(col * column_width + 4)), row * PREVIEW_ROW_ESTIMATE + 5,
+            int(round(col * column_width + 4)), row * row_estimate + 5,
             max(1, int(round(columnspan * column_width - 10))),
             self._estimated_tile_height(item),
         )
@@ -3649,20 +3711,35 @@ class DeckPrintApp:
             self._tile_variant_selected(tile)
 
     def _create_preview_tile_state(self, tile: ttk.Frame) -> dict:
+        in_list = self.preview_layout.get() == "list"
+        controls = ttk.Frame(tile, style="Card.TFrame") if in_list else tile
         name_entry = ttk.Entry(
-            tile, style="CardName.TEntry", justify="left", font=("Segoe UI", 12, "bold"),
+            controls, style="CardName.TEntry", justify="left", font=("Segoe UI", 12, "bold"),
         )
         name_entry.configure(state="readonly")
         name_entry.pack(fill="x", pady=(0, 5))
 
-        face_container = ttk.Frame(tile, style="Card.TFrame", height=335)
+        face_container = ttk.Frame(
+            tile, style="Card.TFrame", height=177 if in_list else 335,
+            **({"width": 236} if in_list else {}),
+        )
         face_container.pack_propagate(False)
         face_container.grid_propagate(False)
-        face_container.pack(fill="x")
+        if in_list:
+            face_container.pack(side="left", anchor="n", padx=(0, 10))
+            controls.pack(side="left", fill="both", expand=True)
+        else:
+            face_container.pack(fill="x")
         face_labels, face_captions = self._create_preview_face_widgets(face_container, 1)
 
-        arrows = ttk.Frame(tile, style="Card.TFrame")
-        arrows.pack(anchor="center")
+        edition_bar = ttk.Frame(controls, style="Card.TFrame") if in_list else controls
+        if in_list:
+            edition_bar.pack(fill="x")
+        arrows = ttk.Frame(edition_bar, style="Card.TFrame")
+        if in_list:
+            arrows.pack(side="left", padx=(0, 6))
+        else:
+            arrows.pack(anchor="center")
         for delta, icon, title in (
             (-1, "back", "Édition précédente"),
             (1, "next", "Édition suivante"),
@@ -3676,7 +3753,8 @@ class DeckPrintApp:
             ).pack(side="left")
 
         choice = EditionPicker(
-            tile, width=96, style="Edition.TCombobox", palette=self.ui_colors,
+            edition_bar, width=18 if in_list else 96, style="Edition.TCombobox",
+            palette=self.ui_colors,
             rows=lambda: edition_rows(tile.preview_item),
             indices=lambda: self._extension_indices(tile.preview_item or {}, self.extension_picker),
             on_open=lambda picker: self._edition_menu_opened(picker, *self._tile_key(tile)),
@@ -3687,10 +3765,13 @@ class DeckPrintApp:
                 picker, tile.preview_item, row
             ),
         )
-        choice.pack(anchor="center")
+        if in_list:
+            choice.pack(side="left", fill="x", expand=True)
+        else:
+            choice.pack(anchor="center")
         choice.bind("<<ComboboxSelected>>", lambda _event, t=tile: self._tile_variant_selected(t))
 
-        actions = ttk.Frame(tile, style="Surface.TFrame")
+        actions = ttk.Frame(controls, style="Surface.TFrame")
         actions.columnconfigure(4, weight=1)
         quantity_var = tk.StringVar(value="1")
         minus = self._icon_button(
@@ -3719,10 +3800,10 @@ class DeckPrintApp:
             command=lambda t=tile: self._remove_tile_copies(t),
         )
         remove_button.grid(row=0, column=5, sticky="e", padx=(8, 0))
-        warning_label = ttk.Label(tile, wraplength=290, style="Warning.TLabel")
-        resolution_label = ttk.Label(tile, style="Dpi.TLabel")
+        warning_label = ttk.Label(controls, wraplength=290, style="Warning.TLabel")
+        resolution_label = ttk.Label(controls, style="Dpi.TLabel", wraplength=290 if in_list else 0)
         scryfall_button = self._icon_button(
-            tile, "search", text="Chercher sur Scryfall", style="Quiet.TButton",
+            controls, "search", text="Chercher sur Scryfall", style="Quiet.TButton",
             command=lambda t=tile: self._search_tile_scryfall(t),
         )
         return {
@@ -3742,7 +3823,7 @@ class DeckPrintApp:
             "resolution_label": resolution_label,
             "scryfall_button": scryfall_button,
             "face_mode_widget": None,
-            "edition_status_label": ttk.Label(tile, style="CardMuted.TLabel"),
+            "edition_status_label": ttk.Label(controls, style="CardMuted.TLabel"),
         }
 
     def _bind_preview_tile(
@@ -3815,10 +3896,14 @@ class DeckPrintApp:
             state["image_widgets"] = labels
             state["face_caption_widgets"] = captions
         image_widgets = state["image_widgets"]
+        missing = (
+            self.missing_card_list_preview if self.preview_layout.get() == "list"
+            else self.missing_card_preview
+        )
         for face_index, image_widget in enumerate(image_widgets):
             error = item.get("preview_errors", {}).get(face_index)
             image_widget.configure(
-                image=self.missing_card_preview if not options else "",
+                image=missing if not options else "",
                 text="" if not options
                 else "Aperçu indisponible" if error
                 else "Chargement de l’aperçu…",
@@ -5305,7 +5390,11 @@ class DeckPrintApp:
                     thumbnail = paired if both_faces_visible and paired is not None else standard
                     if thumbnail is None:
                         raise ValueError("Miniature non préparée par le worker d’aperçu.")
-                    photo = ImageTk.PhotoImage(data=thumbnail, master=self.root)
+                    if self.preview_layout.get() == "list":
+                        with Image.open(io.BytesIO(thumbnail)) as image:
+                            photo = ImageTk.PhotoImage(image.reduce(2), master=self.root)
+                    else:
+                        photo = ImageTk.PhotoImage(data=thumbnail, master=self.root)
                     self.photo_refs[(kind, grid_index, face_index)] = photo
                     widget.configure(image=photo, text="")
                 except Exception as exc:
