@@ -62,7 +62,7 @@ SCRYFALL_GROUP_SIZE = 8
 BASIC_LAND_NAMES = frozenset({"plains", "island", "swamp", "mountain", "forest", "wastes"})
 PREVIEW_IMAGE_LOCKS = 64
 PREVIEW_TILE_OVERSCAN_ROWS = 2
-PREVIEW_ROW_ESTIMATE = 400
+PREVIEW_ROW_ESTIMATE = 420
 PREVIEW_LIST_ROW_ESTIMATE = 48
 PREVIEW_LIST_MIN_WIDTH = 330
 LIST_THUMBNAIL_DIVISOR = 8
@@ -653,7 +653,7 @@ def printing_edition(printing: dict) -> str:
     edition = f"{extension} #{number}" if number else extension
     if language:
         edition += f" · {language}"
-    return f"— {edition}"
+    return edition
 
 
 @cache
@@ -1123,6 +1123,13 @@ class DeckPrintApp:
         )
         style.configure(
             "SurfaceMuted.TLabel", background=colors["surface"], foreground=colors["muted"]
+        )
+        edition_color = "#" + "".join(
+            f"{round(channel * 0.95):02x}" for channel in bytes.fromhex(colors["text"][1:])
+        )
+        style.configure(
+            "GridEdition.TLabel", background=colors["surface"], foreground=edition_color,
+            font=("Segoe UI", 9),
         )
         style.configure(
             "CardMuted.TLabel", background=colors["surface"], foreground=colors["muted"]
@@ -2496,7 +2503,7 @@ class DeckPrintApp:
             "copy_choice_button", "remove_button", "image_widgets", "edition_bar",
             "face_container", "tile",
             "scryfall_button", "face_mode_widget", "canvas_window",
-            "list_title", "mana_label", "rendered_rect",
+            "list_title", "grid_edition_label", "mana_label", "rendered_rect",
         ):
             item.pop(field, None)
         self.preview_active_tiles.pop(key, None)
@@ -3979,7 +3986,7 @@ class DeckPrintApp:
 
     def _create_preview_tile_state(self, tile: ttk.Frame) -> dict:
         in_list = self.preview_layout.get() == "list"
-        name_entry = list_title = None
+        name_entry = list_title = grid_edition_label = None
         if in_list:
             tile.columnconfigure(1, weight=1)
             title_slot = ttk.Frame(tile, width=1, style="ListRow.TFrame")
@@ -4003,6 +4010,10 @@ class DeckPrintApp:
                 font=("Segoe UI", 10, "bold"), state="readonly",
             )
             name_entry.pack(side="left", fill="x", expand=True)
+            grid_edition_label = ttk.Label(
+                tile, width=1, anchor="w", style="GridEdition.TLabel",
+            )
+            grid_edition_label.pack(fill="x", padx=4, pady=(0, 3))
 
         face_container = ttk.Frame(
             tile, style="ListRow.TFrame",
@@ -4106,6 +4117,7 @@ class DeckPrintApp:
             self._tag_preview_row_widget(tile)
         return {
             "name_entry": name_entry,
+            "grid_edition_label": grid_edition_label,
             "edition_bar": edition_bar,
             "list_title": list_title,
             "mana_label": mana_label,
@@ -4156,6 +4168,7 @@ class DeckPrintApp:
         )
 
         item["name_entry"] = state["name_entry"]
+        item["grid_edition_label"] = state["grid_edition_label"]
         item["list_title"] = state["list_title"]
         item["mana_label"] = state["mana_label"]
         self._refresh_tile_printing(item)
@@ -4241,15 +4254,18 @@ class DeckPrintApp:
             return
         printing = item.get("selected") or {}
         edition = printing_edition(printing)
-        summary = f"{item['name']} {edition}" if edition else item["name"]
+        name = item["name"]
         if (title := item.get("list_title")) is not None:
-            title.configure(text=summary)
+            title.configure(text=f"{name} — {edition}" if edition else name)
         else:
+            caption = item["grid_edition_label"]
+            if caption.cget("text") != edition:
+                caption.configure(text=edition)
             entry = item["name_entry"]
-            if entry.get() != summary:
+            if entry.get() != name:
                 entry.configure(state="normal")
                 entry.delete(0, "end")
-                entry.insert(0, summary)
+                entry.insert(0, name)
                 entry.xview_moveto(0)
                 entry.configure(state="readonly")
         symbols = mana_symbols(printing)

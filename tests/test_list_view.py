@@ -189,7 +189,11 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
         name = cast(ttk.Entry, item["name_entry"])
         mana = cast(ttk.Label, item["mana_label"])
         selection = cast(EditionPicker, item["choice_widget"])
-        assert name.get() == f"{item['name']} — Première extension #42 · FR"
+        caption = cast(ttk.Label, item["grid_edition_label"])
+        assert name.get() == item["name"]
+        assert caption.cget("text") == "Première extension #42 · FR"
+        assert caption.winfo_rooty() >= name.winfo_rooty() + name.winfo_height()
+        assert caption.winfo_rootx() >= name.winfo_rootx()
         first_mana = mana.cget("image")
         assert first_mana and name.instate(["readonly"])
         assert not selection.winfo_manager()
@@ -216,7 +220,8 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
         )
         old_height = rect(item)[3]
         next_button.invoke()
-        assert name.get() == f"{item['name']} — Deuxième extension #42 · FR"
+        assert name.get() == item["name"]
+        assert caption.cget("text") == "Deuxième extension #42 · FR"
         assert mana.cget("image") and mana.cget("image") != first_mana
         assert rect(item)[3] == old_height
 
