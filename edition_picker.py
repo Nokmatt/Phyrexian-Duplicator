@@ -26,8 +26,10 @@ class EditionRow(NamedTuple):
     best: bool
 
 
-def monitor_work_area(field: tk.Misc) -> tuple[int, int, int, int]:
-    """Return the work area containing the field in Tk's desktop coordinates."""
+def monitor_work_area(
+    field: tk.Misc, point: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Return the work area containing the field or pointer in desktop coordinates."""
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -44,9 +46,13 @@ def monitor_work_area(field: tk.Misc) -> tuple[int, int, int, int]:
         api.MonitorFromRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD]
         api.MonitorFromRect.restype = wintypes.HANDLE
         left, top = field.winfo_rootx(), field.winfo_rooty()
-        rect = wintypes.RECT(
-            left, top, left + field.winfo_width(), top + field.winfo_height()
-        )
+        if point is None:
+            rect = wintypes.RECT(
+                left, top, left + field.winfo_width(), top + field.winfo_height()
+            )
+        else:
+            x, y = point
+            rect = wintypes.RECT(x, y, x + 1, y + 1)
         monitor = api.MonitorFromRect(ctypes.byref(rect), 2)  # MONITOR_DEFAULTTONEAREST
         info = MonitorInfo()
         info.size = ctypes.sizeof(info)

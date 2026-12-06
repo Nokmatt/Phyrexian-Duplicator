@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from pathlib import Path
 from tkinter import Toplevel, ttk
 from typing import cast
 from unittest.mock import patch
 
+from PIL import Image, ImageTk
+
 import gui
-from edition_picker import EditionPicker
+from edition_picker import EditionPicker, hover_preview_position
 from tests.support import dynamic_attribute
+from tests.test_edition_previews import wait_for
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -23,25 +28,34 @@ Rect = tuple[int, int, int, int]
 
 
 @contextmanager
-def preview(cards: list[Item]) -> Generator[gui.DeckPrintApp]:
-    with (
-        _hidden_app() as app,
-        patch.object(app.preview_jobs, "put"),
-        patch.object(app, "_maybe_search_placeholder_editions"),
-        patch.object(app, "_schedule_variant_scan"),
-    ):
-        app.root.geometry("1100x800")
-        app.root.deiconify()
-        app.root.update()
-        _install_virtual_items(app, cards)
-        collapse = cast(
-            Callable[[bool], None], dynamic_attribute(app, "_set_settings_expanded")
-        )
-        collapse(False)
-        app.root.update()
-        _sync_virtual_tiles_now(app)
-        app.root.update()
-        yield app
+def preview(
+    cards: list[Item], *, hover_cache: Path | None = None,
+) -> Generator[gui.DeckPrintApp]:
+    with _hidden_app() as app:
+        queue_preview = app.preview_jobs.put
+
+        def enqueue(job: tuple[object, ...], *, priority: int = 0) -> None:
+            if hover_cache is not None and job[0] == "edition_hover_image":
+                queue_preview(job, priority=priority)
+
+        with (
+            patch.object(gui, "PREVIEW_DIR", hover_cache or gui.PREVIEW_DIR),
+            patch.object(app.preview_jobs, "put", side_effect=enqueue),
+            patch.object(app, "_maybe_search_placeholder_editions"),
+            patch.object(app, "_schedule_variant_scan"),
+        ):
+            app.root.geometry("1100x800")
+            app.root.deiconify()
+            app.root.update()
+            _install_virtual_items(app, cards)
+            collapse = cast(
+                Callable[[bool], None], dynamic_attribute(app, "_set_settings_expanded")
+            )
+            collapse(False)
+            app.root.update()
+            _sync_virtual_tiles_now(app)
+            app.root.update()
+            yield app
 
 
 def view_button(app: gui.DeckPrintApp, label: str) -> ttk.Radiobutton:
@@ -88,7 +102,7 @@ def test_list_uses_full_width_and_rebuilds_tiles_with_all_controls() -> None:
         assert rect(item)[0] == rect(cards[1])[0]
         assert rect(item)[1] < rect(cards[1])[1]
         assert rect(item)[2] >= app.preview_canvas.winfo_width() - 24
-        assert rect(item)[3] < grid_rect[3]
+        assert 60 <= rect(item)[3] <= 80 < grid_rect[3]
         faces = cast(list[ttk.Label], item["image_widgets"])
         assert len(faces) == 2 and all(face.winfo_ismapped() for face in faces)
         assert faces[0].winfo_rootx() < faces[1].winfo_rootx()
@@ -98,8 +112,13 @@ def test_list_uses_full_width_and_rebuilds_tiles_with_all_controls() -> None:
         assert name.get() == item["name"]
         for field in ("choice_widget", "quantity_minus", "quantity_plus",
                       "copy_choice_button", "remove_button", "face_mode_widget",
-                      "resolution_label", "scryfall_button"):
+                      "list_notes_button", "scryfall_button"):
             assert cast(ttk.Widget, item[field]).winfo_ismapped(), field
+        with patch.object(gui.messagebox, "showinfo") as info:
+            cast(ttk.Button, item["list_notes_button"]).invoke()
+        assert "Visuel signalé" in info.call_args.args[1]
+        assert "160 dpi" in info.call_args.args[1]
+        assert not cast(ttk.Label, item["resolution_label"]).winfo_manager()
 
         face_mode = cast(ttk.Combobox, item["face_mode_widget"])
         face_mode.current(2)
@@ -248,3 +267,75 @@ def test_wheel_over_closed_preview_combobox_scrolls_without_changing_choice() ->
         assert view() == before
         assert picker.current() == 0
         picker.dismiss()
+
+
+def test_double_face_zoom_fits_to_either_side_of_cursor() -> None:
+    work = (-640, -12, 0, 288)
+    size = gui.list_hover_bounds(work, 2)
+    assert size[0] <= 320 - 16
+    for point in ((-638, -10), (-340, 140), (-2, 286)):
+        x, y = point
+        px, py = hover_preview_position((x, y, 1, 1), size, work)
+        assert work[0] <= px < px + size[0] <= work[2]
+        assert work[1] <= py < py + size[1] <= work[3]
+        assert x < px or x >= px + size[0]
+
+
+def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
+    tmp_path: Path,
+) -> None:
+    cards = _virtual_items(20)
+    first = cards[0]
+    printing = cast(Item, first["selected"])
+    printing.pop("image_uris")
+    faces: list[Item] = []
+    for color in ("red", "blue"):
+        uri = f"https://images.example/{color}.png"
+        digest = hashlib.sha256(uri.encode()).hexdigest()
+        with Image.new("RGB", (240, 336), color) as image:
+            image.save(tmp_path / f"{digest}.img", "PNG")
+        faces.append({"image_uris": {"png": uri}})
+    printing["card_faces"] = faces
+
+    with preview(cards, hover_cache=tmp_path) as app:
+        view_button(app, "Liste").invoke()
+        _sync_virtual_tiles_now(app)
+        app.root.update()
+        tile = cast(ttk.Frame, first["tile"])
+        name = cast(ttk.Entry, first["name_entry"])
+
+        def hover() -> None:
+            name.event_generate(
+                "<Motion>", x=5, y=5,
+                rootx=name.winfo_rootx() + 5, rooty=name.winfo_rooty() + 5,
+            )
+
+        hover()
+        assert app.list_hover_job is not None and app.list_hover_window is None
+        wait_for(app.root, lambda: app.list_hover_window is not None)
+        window = app.list_hover_window
+        assert window is not None
+        label = window.children["image"]
+        photo = cast(ImageTk.PhotoImage, dynamic_attribute(label, "photo"))
+        pixels = ImageTk.getimage(photo)
+        assert pixels.getpixel((4, 4)) == (255, 0, 0, 255)
+        assert pixels.getpixel((pixels.width - 4, 4)) == (0, 0, 255, 255)
+
+        picker = cast(EditionPicker, first["choice_widget"])
+        picker.post()
+        assert app.list_hover_window is None
+        picker.dismiss()
+        hover()
+        wait_for(app.root, lambda: app.list_hover_window is not None)
+        app.preview_canvas.yview_scroll(10, "units")
+        app.root.update()
+        assert app.list_hover_window is None
+
+        hover()
+        assert app.list_hover_job is not None
+        app.list_hover_toggle.invoke()
+        assert app.list_hover_job is None
+        assert not app.hover_zoom_enabled.get()
+        hover()
+        assert app.list_hover_job is None
+        assert tile.winfo_exists()
