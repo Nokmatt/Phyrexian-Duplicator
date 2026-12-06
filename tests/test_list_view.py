@@ -70,10 +70,11 @@ def rect(item: Item) -> Rect:
     return cast(Rect, item["virtual_rect"])
 
 
-@pytest.mark.parametrize("columns", [5, 6])
+@pytest.mark.parametrize("columns", [5, 6, 7, 8])
 def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
     cards = _virtual_items(columns + 1)
-    with preview(cards, geometry="1600x850") as app:
+    geometry = "2048x1080" if columns >= 7 else "1600x850"
+    with preview(cards, geometry=geometry) as app:
         control = next(
             button for button in app.preview_column_segments.winfo_children()
             if isinstance(button, ttk.Radiobutton)
@@ -87,8 +88,13 @@ def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
         assert all(cell[1] == row[0][1] for cell in row)
         assert row[-1][0] + row[-1][2] <= app.preview_canvas.winfo_width()
         assert rect(cards[columns])[1] > row[0][1]
+        assert not app.preview_horizontal_scrollbar.winfo_manager()
+
+        app.root.geometry("1100x800")
+        app.root.update()
+        assert app.preview_horizontal_scrollbar.winfo_manager()
         # At minimum width, the tile still has room for a 220 px image.
-        assert gui.PREVIEW_CARD_MIN_WIDTH - 10 - 5 - 2 - 2 >= 220
+        assert rect(cards[0])[2] - 5 - 2 - 2 >= 220
 
 
 def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:

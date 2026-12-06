@@ -70,6 +70,7 @@ LIST_HOVER_DELAY_MS = 150
 PREVIEW_HOVER_ZOOM = 3
 EDITION_HOVER_CACHE_SIZE = 48
 PREVIEW_CARD_MIN_WIDTH = 239
+PREVIEW_DENSE_CARD_MIN_WIDTH = 233
 def safe_pdf_name(value: str, default: str) -> str:
     stem = re.sub(r"(?i)\.pdf$", "", value.strip())
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", stem).strip(" .")[:180].rstrip(" .")
@@ -1885,7 +1886,7 @@ class DeckPrintApp:
         )
         self.preview_column_segments = ttk.Frame(columns_control, style="Columns.TFrame")
         self.preview_column_segments.pack(side="left")
-        for column_count in (3, 4, 5, 6):
+        for column_count in (3, 4, 5, 6, 7, 8):
             ttk.Radiobutton(
                 self.preview_column_segments, text=str(column_count), value=column_count,
                 variable=self.preview_columns, command=self._preview_columns_changed,
@@ -2197,7 +2198,11 @@ class DeckPrintApp:
         """Return the column count, minimum column width and row estimate."""
         if self.preview_layout.get() == "list":
             return 2, self.preview_list_min_width, PREVIEW_LIST_ROW_ESTIMATE
-        return max(1, int(self.preview_columns.get())), PREVIEW_CARD_MIN_WIDTH, PREVIEW_ROW_ESTIMATE
+        columns = max(1, int(self.preview_columns.get()))
+        minimum_width = (
+            PREVIEW_DENSE_CARD_MIN_WIDTH if columns >= 7 else PREVIEW_CARD_MIN_WIDTH
+        )
+        return columns, minimum_width, PREVIEW_ROW_ESTIMATE
 
     def _preview_columns_changed(self) -> None:
         if self.preview_canvas.winfo_exists():
@@ -2225,6 +2230,7 @@ class DeckPrintApp:
         content_width = max(1, int(round(column_width * column_count)))
         self.preview_content_width = content_width
         in_list = self.preview_layout.get() == "list"
+        inset, gap = (2, 4) if not in_list and column_count >= 7 else (4, 10)
         row_gap = 2 if in_list else 10
         heading_height = 34 if in_list else 46
         y = 10
@@ -2284,9 +2290,9 @@ class DeckPrintApp:
                 height = max(row_estimate, row_height)
                 for row_kind, row_item, row_column, span in row_entries:
                     row_item["virtual_rect"] = (
-                        int(round(row_column * column_width + 4)),
+                        int(round(row_column * column_width + inset)),
                         y,
-                        max(1, int(round(span * column_width - 10))),
+                        max(1, int(round(span * column_width - gap))),
                         height,
                     )
                     self.preview_positioned.append((row_kind, row_item))
@@ -3831,10 +3837,11 @@ class DeckPrintApp:
             column_count, minimum_width, row_estimate = self._preview_layout_metrics()
             canvas_width = max(1, int(self.preview_canvas.winfo_width()))
             column_width = max(minimum_width, max(1, canvas_width - 12) / column_count)
+            inset, gap = (2, 4) if column_count >= 7 else (4, 10)
             row, col = grid_position or divmod(grid_index, column_count)
             rect = (
-                int(round(col * column_width + 4)), row * row_estimate + 5,
-                max(1, int(round(columnspan * column_width - 10))),
+                int(round(col * column_width + inset)), row * row_estimate + 5,
+                max(1, int(round(columnspan * column_width - gap))),
                 self._estimated_tile_height(item),
             )
         tile = self._take_preview_tile()
