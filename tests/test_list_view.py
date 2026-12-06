@@ -72,7 +72,7 @@ def rect(item: Item) -> Rect:
 
 @pytest.mark.parametrize("columns", [5, 6, 7, 8])
 def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
-    cards = _virtual_items(columns + 1)
+    cards = _virtual_items(max(7, columns + 1))
     geometry = "2048x1080" if columns >= 7 else "1600x850"
     with preview(cards, geometry=geometry) as app:
         control = next(
@@ -80,7 +80,7 @@ def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
             if isinstance(button, ttk.Radiobutton)
             and button.cget("text") == str(columns)
         )
-        assert rect(cards[4])[1] > rect(cards[0])[1]
+        assert rect(cards[6])[1] > rect(cards[0])[1]
         control.invoke()
         app.root.update()
 

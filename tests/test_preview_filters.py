@@ -211,23 +211,25 @@ def test_action_icon_changes_with_the_search_panel() -> None:
         assert action.cget("text") == "Masquer la recherche et les filtres"
 
 
-def test_preview_starts_with_four_columns_and_switches_using_the_segments() -> None:
+def test_preview_starts_with_six_columns_and_switches_using_the_segments() -> None:
     with _hidden_app() as app:
-        cards = _virtual_items(5)
+        cards = _virtual_items(7)
         _install_virtual_items(app, cards)
-        three, four, *additional = (
+        three, four, five, six, seven, eight = (
             cast(gui.ttk.Radiobutton, child)
             for child in app.preview_column_segments.winfo_children()
         )
-        assert app.preview_columns.get() == 4
-        assert four.instate(["selected"])
-        assert not three.instate(["selected"])
+        assert app.preview_columns.get() == 6
+        assert six.instate(["selected"])
+        assert not four.instate(["selected"])
         assert str(four.cget("style")) == "Columns.TRadiobutton"
         initial_rows = [
             cast(tuple[int, int, int, int], card["virtual_rect"])[1] for card in cards
         ]
-        assert initial_rows[0] == initial_rows[3] < initial_rows[4]
-        assert all(not button.instate(["selected"]) for button in additional)
+        assert initial_rows[0] == initial_rows[5] < initial_rows[6]
+        assert not any(
+            button.instate(["selected"]) for button in (three, five, seven, eight)
+        )
         three.invoke()
         assert app.preview_columns.get() == 3
         assert three.instate(["selected"])

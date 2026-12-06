@@ -1061,6 +1061,8 @@ def test_virtual_grid_keeps_tk_tile_count_bounded_for_25_100_and_250_cards() -> 
     """La grille virtualisée conserve un petit pool malgré l’augmentation du deck."""
     with _hidden_app() as app:
         scroll_top = [0]
+        # Bound the pool to six rows, regardless of deck size.
+        tile_limit = 6 * app.preview_columns.get()
         with (
             patch.object(app.preview_canvas, "winfo_height", return_value=620),
             patch.object(
@@ -1093,9 +1095,9 @@ def test_virtual_grid_keeps_tk_tile_count_bounded_for_25_100_and_250_cards() -> 
                         dict[tuple[str, int], dict[str, object]],
                         dynamic_attribute(app, "preview_active_tiles"),
                     )
-                    assert len(active_tiles) <= 24
-                    assert len(app.preview_grid.winfo_children()) <= 28
-                assert highest_pool_size <= 24
+                    assert len(active_tiles) <= tile_limit
+                    assert len(app.preview_grid.winfo_children()) <= tile_limit + 4
+                assert highest_pool_size <= tile_limit
                 tile_pool = cast(
                     list[ttk.Frame], dynamic_attribute(app, "preview_tile_pool")
                 )
@@ -1103,7 +1105,7 @@ def test_virtual_grid_keeps_tk_tile_count_bounded_for_25_100_and_250_cards() -> 
                     dict[tuple[str, int], dict[str, object]],
                     dynamic_attribute(app, "preview_active_tiles"),
                 )
-                assert len(tile_pool) + len(active_tiles) <= 24
+                assert len(tile_pool) + len(active_tiles) <= tile_limit
 
 
 def test_virtual_recycling_preserves_selected_printing_dpi_and_face_mode() -> None:

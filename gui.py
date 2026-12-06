@@ -995,7 +995,7 @@ class DeckPrintApp:
         self.adding_cards = False
         self.prepared_include_tokens: bool = False
         self.prepared_languages: frozenset[str] = frozenset({"fr", "en"})
-        self.preview_columns = tk.IntVar(value=4)
+        self.preview_columns = tk.IntVar(value=6)
         self.preview_layout = tk.StringVar(value="grid")
         self.preview_list_min_width = PREVIEW_LIST_MIN_WIDTH
         self.preview_type_buttons: dict[str, ttk.Button] = {}
