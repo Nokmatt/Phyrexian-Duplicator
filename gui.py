@@ -69,7 +69,7 @@ LIST_THUMBNAIL_DIVISOR = 8
 LIST_HOVER_DELAY_MS = 150
 PREVIEW_HOVER_ZOOM = 3
 EDITION_HOVER_CACHE_SIZE = 48
-PREVIEW_CARD_MIN_WIDTH = 248
+PREVIEW_CARD_MIN_WIDTH = 239
 def safe_pdf_name(value: str, default: str) -> str:
     stem = re.sub(r"(?i)\.pdf$", "", value.strip())
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", stem).strip(" .")[:180].rstrip(" .")
@@ -1885,7 +1885,7 @@ class DeckPrintApp:
         )
         self.preview_column_segments = ttk.Frame(columns_control, style="Columns.TFrame")
         self.preview_column_segments.pack(side="left")
-        for column_count in (3, 4):
+        for column_count in (3, 4, 5, 6):
             ttk.Radiobutton(
                 self.preview_column_segments, text=str(column_count), value=column_count,
                 variable=self.preview_columns, command=self._preview_columns_changed,
@@ -2515,7 +2515,7 @@ class DeckPrintApp:
         if self.preview_layout.get() == "list":
             return ttk.Frame(self.preview_canvas, padding=(6, 2), style="ListRow.TFrame")
         return ttk.Frame(
-            self.preview_canvas, relief="solid", borderwidth=1, padding=7,
+            self.preview_canvas, relief="solid", borderwidth=1, padding=(5, 7, 2, 7),
             style="Card.TFrame",
         )
 

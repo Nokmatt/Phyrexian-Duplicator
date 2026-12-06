@@ -70,6 +70,27 @@ def rect(item: Item) -> Rect:
     return cast(Rect, item["virtual_rect"])
 
 
+@pytest.mark.parametrize("columns", [5, 6])
+def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
+    cards = _virtual_items(columns + 1)
+    with preview(cards, geometry="1600x850") as app:
+        control = next(
+            button for button in app.preview_column_segments.winfo_children()
+            if isinstance(button, ttk.Radiobutton)
+            and button.cget("text") == str(columns)
+        )
+        assert rect(cards[4])[1] > rect(cards[0])[1]
+        control.invoke()
+        app.root.update()
+
+        row = [rect(card) for card in cards[:columns]]
+        assert all(cell[1] == row[0][1] for cell in row)
+        assert row[-1][0] + row[-1][2] <= app.preview_canvas.winfo_width()
+        assert rect(cards[columns])[1] > row[0][1]
+        # At minimum width, the tile still has room for a 220 px image.
+        assert gui.PREVIEW_CARD_MIN_WIDTH - 10 - 5 - 2 - 2 >= 220
+
+
 def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
     cards = _virtual_items(5)
     item = cards[0]

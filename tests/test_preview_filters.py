@@ -215,7 +215,7 @@ def test_preview_starts_with_four_columns_and_switches_using_the_segments() -> N
     with _hidden_app() as app:
         cards = _virtual_items(5)
         _install_virtual_items(app, cards)
-        three, four = (
+        three, four, five, six = (
             cast(gui.ttk.Radiobutton, child)
             for child in app.preview_column_segments.winfo_children()
         )
@@ -227,6 +227,8 @@ def test_preview_starts_with_four_columns_and_switches_using_the_segments() -> N
             cast(tuple[int, int, int, int], card["virtual_rect"])[1] for card in cards
         ]
         assert initial_rows[0] == initial_rows[3] < initial_rows[4]
+        assert not five.instate(["selected"])
+        assert not six.instate(["selected"])
         three.invoke()
         assert app.preview_columns.get() == 3
         assert three.instate(["selected"])
