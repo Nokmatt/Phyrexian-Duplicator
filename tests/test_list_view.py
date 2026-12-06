@@ -112,6 +112,23 @@ def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
         assert len(faces) == 2 and all(face.winfo_ismapped() for face in faces)
         assert faces[0].winfo_rootx() < faces[1].winfo_rootx()
         assert faces[0].winfo_rooty() == faces[1].winfo_rooty()
+
+        # The two faces and a single-face card each keep a snug individual border.
+        single, = cast(list[ttk.Label], cards[1]["image_widgets"])
+        with Image.new("RGB", (28, 39), "red") as image:
+            photo = ImageTk.PhotoImage(image, master=app.root)
+        for thumbnail in (*faces, single):
+            thumbnail.configure(image=photo, text="")
+        app.root.update_idletasks()
+        for thumbnail in (*faces, single):
+            container = cast(ttk.Frame, thumbnail.master)
+            assert container.cget("style") == "ListRow.TFrame"
+            assert thumbnail.cget("style") == "ListThumbnail.TLabel"
+            assert 0 < thumbnail.winfo_width() - photo.width() <= 4
+            assert 0 < thumbnail.winfo_height() - photo.height() <= 4
+            assert thumbnail.winfo_width() == thumbnail.winfo_reqwidth()
+            assert thumbnail.winfo_height() == thumbnail.winfo_reqheight()
+
         title = cast(ttk.Button, item["list_title"])
         assert title.winfo_rootx() > faces[1].winfo_rootx()
         assert str(title.cget("text")).startswith(str(item["name"]))

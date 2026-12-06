@@ -1119,6 +1119,10 @@ class DeckPrintApp:
             "Card.TLabel", background=colors["surface"], foreground=colors["text"]
         )
         style.configure(
+            "ListThumbnail.TLabel", background=colors["surface"], foreground=colors["text"],
+            bordercolor=colors["border"], borderwidth=1, relief="solid", padding=0,
+        )
+        style.configure(
             "CardName.TLabel", background=colors["surface"], foreground=colors["text"],
             font=("Segoe UI", 9, "bold"),
         )
@@ -1600,6 +1604,7 @@ class DeckPrintApp:
         labels: list[ttk.Label] = []
         captions: list[ttk.Label] = []
         compact = self.preview_layout.get() == "list"
+        image_style = "ListThumbnail.TLabel" if compact else "Card.TLabel"
         columns = max(1, face_count)
         if face_count > 1:
             for column in range(face_count):
@@ -1614,7 +1619,7 @@ class DeckPrintApp:
                 captions.append(caption)
                 label = ttk.Label(
                     container, text="…" if compact else "Chargement de l’aperçu…",
-                    anchor="center", style="Card.TLabel",
+                    anchor="center", style=image_style,
                 )
                 label.grid(
                     row=0 if compact else 1, column=face_index, sticky="n",
@@ -1623,7 +1628,7 @@ class DeckPrintApp:
             else:
                 label = ttk.Label(
                     container, text="…" if compact else "Chargement de l’aperçu…",
-                    anchor="center", width=4 if compact else 22, style="Card.TLabel",
+                    anchor="center", width=0 if compact else 22, style=image_style,
                 )
                 label.pack(fill="none" if compact else "x", pady=(0, 0 if compact else 5))
             label.bind(
@@ -3986,8 +3991,9 @@ class DeckPrintApp:
             name_entry.pack(fill="x", pady=(0, 5))
 
         face_container = ttk.Frame(
-            tile, style="Card.TFrame", height=42 if in_list else 335,
-            **({"width": 70} if in_list else {}),
+            tile, style="ListRow.TFrame" if in_list else "Card.TFrame",
+            height=44 if in_list else 335,
+            **({"width": 74} if in_list else {}),
         )
         face_container.pack_propagate(False)
         face_container.grid_propagate(False)
