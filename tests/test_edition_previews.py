@@ -132,6 +132,19 @@ def photo_size(value: object) -> tuple[int, int]:
     return photo.width(), photo.height()
 
 
+def test_edit_dialog_uses_main_windows_monitor(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    monitor = (-1400, 60, -200, 920)
+    with (
+        deck.visible(tmp_path) as app,
+        patch.object(gui, "monitor_work_area", return_value=monitor) as work,
+        patch.object(tk.Toplevel, "geometry", autospec=True) as geometry,
+    ):
+        deck.open_dialog(app)
+        work.assert_called_once_with(app.root)
+        assert geometry.call_args.args[1] == "860x700+-1230+140"
+
+
 def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
@@ -143,10 +156,14 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
         window.update()
         footer = window.winfo_children()[0].winfo_children()[-1]
         buttons = footer.winfo_children()
-        assert {button.cget("text") for button in buttons} == {"Annuler", "Appliquer"}
+        assert {button.cget("text") for button in buttons} == {
+            "Annuler", "Appliquer", "Appliquer et passer à la carte suivante",
+        }
         for button in buttons:
             assert button.winfo_viewable()
+            x = button.winfo_rootx() - window.winfo_rootx()
             y = button.winfo_rooty() - window.winfo_rooty()
+            assert 0 <= x < x + button.winfo_width() <= window.winfo_width()
             assert 0 <= y < y + button.winfo_height() <= window.winfo_height()
         finish_dialog(state, "Appliquer")
 
