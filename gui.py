@@ -4636,8 +4636,12 @@ class DeckPrintApp:
         popup.title(popup_title)
         popup.transient(self.root)
         width, height = self.copy_popup_sizes.get(quantity == 1, (860, 700))
-        popup.geometry(f"{width}x{height}")
-        popup.minsize(640, 420)
+        left, top, right, bottom = monitor_work_area(self.root)
+        width, height = min(width, right - left), min(height, bottom - top)
+        x = left + (right - left - width) // 2
+        y = top + (bottom - top - height) // 2
+        popup.geometry(f"{width}x{height}+{x}+{y}")
+        popup.minsize(min(640, width), min(420, height))
         outer = ttk.Frame(popup, padding=10)
         outer.pack(fill="both", expand=True)
         filters = ttk.Frame(outer)

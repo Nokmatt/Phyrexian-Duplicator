@@ -132,6 +132,19 @@ def photo_size(value: object) -> tuple[int, int]:
     return photo.width(), photo.height()
 
 
+def test_edit_dialog_uses_main_windows_monitor(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    monitor = (-1400, 60, -200, 920)
+    with (
+        deck.visible(tmp_path) as app,
+        patch.object(gui, "monitor_work_area", return_value=monitor) as work,
+        patch.object(tk.Toplevel, "geometry", autospec=True) as geometry,
+    ):
+        deck.open_dialog(app)
+        work.assert_called_once_with(app.root)
+        assert geometry.call_args.args[1] == "860x700+-1230+140"
+
+
 def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
