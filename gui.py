@@ -2239,6 +2239,11 @@ class DeckPrintApp:
         else:
             summary = f"{total_entries} visuels chargés"
         self.preview_search_result.set(summary)
+        if self.copy_popup_state and (button := self.copy_popup_state.get("apply_next")):
+            button.configure(
+                state="normal" if self._next_visible_edition_item(self.copy_popup_state["item"])
+                else "disabled"
+            )
         self._schedule_virtual_tile_sync()
         self._update_sticky_preview_heading()
 
@@ -4363,11 +4368,39 @@ class DeckPrintApp:
         state.pop("zoom_photo", None)
 
 
+    def _next_visible_edition_item(self, current: dict) -> dict | None:
+        found = False
+        for section in self.preview_layout_sections:
+            for _, item in section["matching"]:
+                if found and item.get("candidates") and item["quantity"] > 0:
+                    return item
+                if item is current:
+                    found = True
+        return None
+
+    def _apply_copy_and_next(self, _event=None) -> str:
+        state = self.copy_popup_state
+        if not state:
+            return "break"
+        target = self._next_visible_edition_item(state["item"])
+        if target is None:
+            return "break"
+        self._close_copy_popup(True)
+        _, y, _, height = target["virtual_rect"]
+        top = self.preview_canvas.canvasy(0)
+        viewport = self.preview_canvas.winfo_height()
+        heading = self.preview_sticky_frame.winfo_reqheight()
+        if y < top + heading or y + height > top + viewport:
+            self.preview_canvas.yview_moveto(max(0, y - heading) / self.preview_content_height)
+        self._open_copy_editions(target["kind"], target["grid_index"])
+        self._schedule_virtual_tile_sync()
+        return "break"
+
     def _open_copy_editions(self, kind: str, grid_index: int):
         item = self._item_for(kind, grid_index)
         quantity = int(item.get("quantity", 1))
         candidates = item.get("candidates", [])
-        if not candidates:
+        if not candidates or quantity <= 0:
             return
         ids = copy_printing_ids(
             item.get("copy_printing_ids", []),
@@ -4535,6 +4568,14 @@ class DeckPrintApp:
             buttons, "check", text="Appliquer", style="Accent.TButton",
             command=lambda: self._close_copy_popup(True)
         ).pack(side="right")
+        state["apply_next"] = self._icon_button(
+            buttons, "next", text="Appliquer et passer à la carte suivante",
+            command=self._apply_copy_and_next, compound="left", style="Quiet.TButton",
+            state="normal" if self._next_visible_edition_item(item) else "disabled",
+        )
+        state["apply_next"].pack(side="right", padx=(0, 6))
+        for sequence in ("<Control-Return>", "<Control-KP_Enter>"):
+            popup.bind(sequence, self._apply_copy_and_next)
         popup.protocol("WM_DELETE_WINDOW", lambda: self._close_copy_popup(False))
         popup.grab_set()
         self._schedule_variant_scan(kind, grid_index)
@@ -4569,9 +4610,9 @@ class DeckPrintApp:
                     -1,
                 )
                 if first >= 0:
-                    item["choice_widget"].current(first)
                     self._variant_changed(
-                        state["kind"], state["grid_index"], reset_copy_choices=False
+                        state["kind"], state["grid_index"], reset_copy_choices=False,
+                        selected_index=first,
                     )
                 self._update_copy_choice_button(item)
         window = state["window"]

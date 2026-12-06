@@ -1,0 +1,199 @@
+"""Exercise the actual Tk preview layouts and the edition dialog without HTTP."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from tkinter import Toplevel, ttk
+from typing import cast
+from unittest.mock import patch
+
+import gui
+from tests.support import dynamic_attribute
+from tests.test_gui_behaviors import (
+    _hidden_app,  # pyright: ignore[reportPrivateUsage]
+    _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
+    _sync_virtual_tiles_now,  # pyright: ignore[reportPrivateUsage]
+    _virtual_items,  # pyright: ignore[reportPrivateUsage]
+)
+
+Item = dict[str, object]
+Rect = tuple[int, int, int, int]
+
+
+@contextmanager
+def preview(cards: list[Item]) -> Generator[gui.DeckPrintApp]:
+    with (
+        _hidden_app() as app,
+        patch.object(app.preview_jobs, "put"),
+        patch.object(app, "_maybe_search_placeholder_editions"),
+        patch.object(app, "_schedule_variant_scan"),
+    ):
+        app.root.geometry("1100x800")
+        app.root.deiconify()
+        app.root.update()
+        _install_virtual_items(app, cards)
+        collapse = cast(
+            Callable[[bool], None], dynamic_attribute(app, "_set_settings_expanded")
+        )
+        collapse(False)
+        app.root.update()
+        _sync_virtual_tiles_now(app)
+        app.root.update()
+        yield app
+
+
+def view_button(app: gui.DeckPrintApp, label: str) -> ttk.Radiobutton:
+    return next(
+        button for button in app.preview_layout_segments.winfo_children()
+        if isinstance(button, ttk.Radiobutton) and button.cget("text") == label
+    )
+
+
+def rect(item: Item) -> Rect:
+    return cast(Rect, item["virtual_rect"])
+
+
+def test_list_uses_full_width_and_rebuilds_tiles_with_all_controls() -> None:
+    cards = _virtual_items(5)
+    item = cards[0]
+    first = cast(Item, item["selected"])
+    first.pop("image_uris")
+    first["card_faces"] = [
+        {"image_uris": {"png": "https://images.example/front.png"}},
+        {"image_uris": {"png": "https://images.example/back.png"}},
+    ]
+    alternate = dict(first, id="alternate")
+    item.update(quantity=2, candidates=[first, alternate],
+                copy_printing_ids=[str(first["id"]), "alternate"], face_mode="both",
+                warning="Visuel signalé", resolution_message="Résolution : 160 dpi",
+                scryfall_button_visible=True)
+    with preview(cards) as app:
+        grid = view_button(app, "Grille")
+        listed = view_button(app, "Liste")
+        assert grid.instate(["selected"])
+        assert app.preview_columns_control.winfo_ismapped()
+        original_tile = cast(ttk.Frame, item["tile"])
+        grid_rect = rect(item)
+        assert rect(cards[1])[1] == grid_rect[1]
+
+        listed.invoke()
+        assert listed.instate(["selected"])
+        assert not app.preview_columns_control.winfo_manager()
+        _sync_virtual_tiles_now(app)
+        app.root.update()
+        assert not original_tile.winfo_exists()
+        tile = cast(ttk.Frame, item["tile"])
+        assert rect(item)[0] == rect(cards[1])[0]
+        assert rect(item)[1] < rect(cards[1])[1]
+        assert rect(item)[2] >= app.preview_canvas.winfo_width() - 24
+        assert rect(item)[3] < grid_rect[3]
+        faces = cast(list[ttk.Label], item["image_widgets"])
+        assert len(faces) == 2 and all(face.winfo_ismapped() for face in faces)
+        assert faces[0].winfo_rootx() < faces[1].winfo_rootx()
+        assert faces[0].winfo_rooty() == faces[1].winfo_rooty()
+        name = cast(ttk.Entry, item["name_entry"])
+        assert name.winfo_rootx() > faces[1].winfo_rootx()
+        assert name.get() == item["name"]
+        for field in ("choice_widget", "quantity_minus", "quantity_plus",
+                      "copy_choice_button", "remove_button", "face_mode_widget",
+                      "resolution_label", "scryfall_button"):
+            assert cast(ttk.Widget, item[field]).winfo_ismapped(), field
+
+        face_mode = cast(ttk.Combobox, item["face_mode_widget"])
+        face_mode.current(2)
+        face_mode.event_generate("<<ComboboxSelected>>")
+        assert not faces[0].winfo_manager() and faces[1].winfo_manager()
+        grid.invoke()
+        _sync_virtual_tiles_now(app)
+        assert not tile.winfo_exists()
+        assert app.preview_columns_control.winfo_manager() == "pack"
+        assert item["face_mode"] == "face2"
+        assert item["selected"] is first and item["quantity"] == 2
+        assert item["copy_printing_ids"] == [str(first["id"]), "alternate"]
+
+
+def test_list_keeps_the_scroll_anchor_and_a_bounded_tile_pool() -> None:
+    cards = _virtual_items(250)
+    with preview(cards) as app:
+        anchor = cast(
+            Callable[[], tuple[Item | None, float]],
+            dynamic_attribute(app, "_preview_scroll_anchor"),
+        )
+        app.preview_canvas.yview_moveto(0.45)
+        item, _ = anchor()
+        assert item is not None
+        view_button(app, "Liste").invoke()
+        _sync_virtual_tiles_now(app)
+        app.root.update()
+        moved, _ = anchor()
+        assert moved is item or moved is cards[max(0, cards.index(item) - 1)]
+        for position in (0.25, 0.75, 1.0):
+            app.preview_canvas.yview_moveto(position)
+            _sync_virtual_tiles_now(app)
+        assert len(app.preview_tile_windows) < 30
+
+
+def copy_dialog(app: gui.DeckPrintApp) -> Item:
+    return cast(Item, dynamic_attribute(app, "copy_popup_state"))
+
+
+def open_editions(item: Item) -> None:
+    cast(ttk.Button, item["copy_choice_button"]).invoke()
+
+
+def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> None:
+    current, hidden, unavailable, zero, last = cards = _virtual_items(5)
+    for item in (current, unavailable, zero, last):
+        item["name"] = f"Visible {item['name']}"
+    unavailable.update(candidates=[], selected=None)
+    zero.update(quantity=0, show_zero_quantity=True)
+    # This card must come after all creature entries despite its source order.
+    cast(Item, last["selected"])["type_line"] = "Sorcery"
+    cards[:] = [last, current, hidden, unavailable, zero]
+    printing = cast(Item, current["selected"])
+    current["candidates"] = [printing, dict(printing, id="new-printing")]
+    with preview(cards) as app:
+        view_button(app, "Liste").invoke()
+        app.preview_search_text.set("Visible")
+        apply_search = cast(
+            Callable[[], None], dynamic_attribute(app, "_apply_preview_search")
+        )
+        apply_search()
+        _sync_virtual_tiles_now(app)
+        open_editions(current)
+        state = copy_dialog(app)
+        rows = cast(list[Item], state["rows"])
+        choice = cast(ttk.Combobox, rows[0]["choice"])
+        choice.current(1)
+        choice.event_generate("<<ComboboxSelected>>")
+        cast(ttk.Button, state["apply_next"]).invoke()
+        assert current["copy_printing_ids"] == ["new-printing"]
+        assert cast(Item, current["selected"])["id"] == "new-printing"
+        assert copy_dialog(app)["item"] is last
+        assert cast(ttk.Button, copy_dialog(app)["apply_next"]).instate(["disabled"])
+        top = app.preview_canvas.canvasy(0)
+        assert top <= rect(last)[1] < top + app.preview_canvas.winfo_height()
+
+
+def test_apply_next_keyboard_and_single_visible_card() -> None:
+    cards = _virtual_items(2)
+    with preview(cards) as app:
+        open_editions(cards[0])
+        popup = cast(Toplevel, copy_dialog(app)["window"])
+        popup.update()
+        popup.focus_force()
+        popup.event_generate("<Control-Return>")
+        assert copy_dialog(app)["item"] is cards[1]
+        close = cast(
+            Callable[[bool], None], dynamic_attribute(app, "_close_copy_popup")
+        )
+        close(False)
+        app.preview_search_text.set(str(cards[0]["name"]))
+        apply_search = cast(
+            Callable[[], None], dynamic_attribute(app, "_apply_preview_search")
+        )
+        apply_search()
+        _sync_virtual_tiles_now(app)
+        open_editions(cards[0])
+        assert cast(ttk.Button, copy_dialog(app)["apply_next"]).instate(["disabled"])

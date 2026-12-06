@@ -1654,7 +1654,9 @@ def test_copy_edition_popup_commits_independent_printings() -> None:
 
         assert item["copy_printing_ids"] == ["printing-fr", "printing-en"]
         assert choice.current() == 0
-        variant_changed.assert_called_once_with("card", 0, reset_copy_choices=False)
+        variant_changed.assert_called_once_with(
+            "card", 0, reset_copy_choices=False, selected_index=0
+        )
 
 
 def test_scroll_over_open_variant_menu_is_not_forwarded_to_preview() -> None:

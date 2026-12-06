@@ -143,10 +143,14 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
         window.update()
         footer = window.winfo_children()[0].winfo_children()[-1]
         buttons = footer.winfo_children()
-        assert {button.cget("text") for button in buttons} == {"Annuler", "Appliquer"}
+        assert {button.cget("text") for button in buttons} == {
+            "Annuler", "Appliquer", "Appliquer et passer à la carte suivante",
+        }
         for button in buttons:
             assert button.winfo_viewable()
+            x = button.winfo_rootx() - window.winfo_rootx()
             y = button.winfo_rooty() - window.winfo_rooty()
+            assert 0 <= x < x + button.winfo_width() <= window.winfo_width()
             assert 0 <= y < y + button.winfo_height() <= window.winfo_height()
         finish_dialog(state, "Appliquer")
 
