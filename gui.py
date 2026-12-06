@@ -1510,10 +1510,10 @@ class DeckPrintApp:
         frame.pack()
         ttk.Label(frame, text=button.cget("text"), style="Surface.TLabel").pack()
         hint.update_idletasks()
-        left, top = parent.winfo_rootx(), parent.winfo_rooty()
-        x = max(left, min(button.winfo_rootx(), left + parent.winfo_width() - hint.winfo_reqwidth()))
+        left, top, right, bottom = monitor_work_area(parent)
+        x = max(left, min(button.winfo_rootx(), right - hint.winfo_reqwidth()))
         y = button.winfo_rooty() + button.winfo_height() + 5
-        if y + hint.winfo_reqheight() > top + parent.winfo_height():
+        if y + hint.winfo_reqheight() > bottom:
             y = button.winfo_rooty() - hint.winfo_reqheight() - 5
         hint.geometry(f"+{x}+{max(top, y)}")
         hint.deiconify()
@@ -2791,9 +2791,25 @@ class DeckPrintApp:
             self.deck_text.grid_remove()
             self.url_entry.grid()
 
+    def _center_dialog(
+        self, dialog: tk.Toplevel, size: tuple[int, int] | None = None,
+    ) -> tuple[int, int]:
+        """Place a dialog in the work area of the main window's monitor."""
+        if size is None:
+            dialog.update_idletasks()
+            size = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+        left, top, right, bottom = monitor_work_area(self.root)
+        width = min(size[0], max(1, right - left - 24))
+        height = min(size[1], max(1, bottom - top - 40))
+        x = left + (right - left - width) // 2
+        y = top + (bottom - top - height) // 2
+        # The leading plus makes a negative coordinate absolute in Tk.
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+        return width, height
+
     def _load_deck_file(self):
         path = filedialog.askopenfilename(
-            title="Charger une decklist", initialdir=str(Path.home() if FROZEN else BASE_DIR),
+            parent=self.root, title="Charger une decklist", initialdir=str(Path.home() if FROZEN else BASE_DIR),
             filetypes=(("Listes de deck", "*.txt *.dek *.dec *.csv"), ("Tous les fichiers", "*.*")))
         if path:
             self._set_settings_expanded(True)
@@ -2803,8 +2819,10 @@ class DeckPrintApp:
             self.deck_text.insert("1.0", Path(path).read_text(encoding="utf-8-sig"))
 
     def _browse_output(self):
-        path = filedialog.askdirectory(title="Choisir le dossier du PDF",
-                                       initialdir=self.output_dir.get() or str(BASE_DIR))
+        path = filedialog.askdirectory(
+            parent=self.root, title="Choisir le dossier du PDF",
+            initialdir=self.output_dir.get() or str(BASE_DIR),
+        )
         if path:
             self.output_dir.set(path)
 
@@ -2817,6 +2835,7 @@ class DeckPrintApp:
         if not self._can_add_cards():
             return
         dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
         dialog.title("Ajouter des cartes au deck")
         dialog.transient(self.root)
         form = ttk.Frame(dialog, padding=16, style="App.TFrame")
@@ -2846,6 +2865,8 @@ class DeckPrintApp:
         ttk.Button(actions, text="Annuler", command=dialog.destroy).pack(side="right", padx=(0, 8))
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.bind("<Control-Return>", lambda _event: submit())
+        self._center_dialog(dialog)
+        dialog.deiconify()
         dialog.grab_set()
         list_input.focus_set()
 
@@ -2974,6 +2995,7 @@ class DeckPrintApp:
 
     def _ask_resume_session(self, summary: str, saved_at: str) -> bool:
         dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
         dialog.title("Reprendre le dernier deck ?")
         dialog.resizable(False, False)
         if self.root.winfo_viewable():
@@ -3011,10 +3033,8 @@ class DeckPrintApp:
         dialog.protocol("WM_DELETE_WINDOW", lambda: choose(False))
         dialog.bind("<Escape>", lambda _event: choose(False))
         dialog.bind("<Return>", lambda _event: choose(True))
-        dialog.update_idletasks()
-        x = (dialog.winfo_screenwidth() - dialog.winfo_reqwidth()) // 2
-        y = (dialog.winfo_screenheight() - dialog.winfo_reqheight()) // 3
-        dialog.geometry(f"+{x}+{y}")
+        self._center_dialog(dialog)
+        dialog.deiconify()
         dialog.grab_set()
         resume_button.focus_set()
         self.root.wait_window(dialog)
@@ -3103,13 +3123,19 @@ class DeckPrintApp:
         if self.mode.get() == "moxfield":
             source = self.moxfield_url.get().strip()
             if not source.startswith(("https://", "http://")):
-                messagebox.showerror("URL invalide", "Colle une URL complète de deck Moxfield public.")
+                messagebox.showerror(
+                    "URL invalide", "Colle une URL complète de deck Moxfield public.",
+                    parent=self.root,
+                )
                 return
             is_url = True
         else:
             source = self.deck_text.get("1.0", "end-1c").strip()
             if not source:
-                messagebox.showerror("Decklist vide", "Colle une decklist avant de préparer les visuels.")
+                messagebox.showerror(
+                    "Decklist vide", "Colle une decklist avant de préparer les visuels.",
+                    parent=self.root,
+                )
                 return
             is_url = False
         self._start_preparation(
@@ -4546,8 +4572,7 @@ class DeckPrintApp:
             panel = ttk.Frame(state["body"])
             panel.pack(side="right", fill="both", expand=True)
             window = state["window"]
-            width = min(window.winfo_screenwidth() - 24, window.winfo_width() + 520)
-            window.geometry(f"{width}x{window.winfo_height()}")
+            self._center_dialog(window, (window.winfo_width() + 520, window.winfo_height()))
             canvas = tk.Canvas(
                 panel,
                 width=320,
@@ -4679,12 +4704,8 @@ class DeckPrintApp:
         )
         popup.title(popup_title)
         popup.transient(self.root)
-        width, height = self.copy_popup_sizes.get(quantity == 1, (860, 700))
-        left, top, right, bottom = monitor_work_area(self.root)
-        width, height = min(width, right - left), min(height, bottom - top)
-        x = left + (right - left - width) // 2
-        y = top + (bottom - top - height) // 2
-        popup.geometry(f"{width}x{height}+{x}+{y}")
+        size = self.copy_popup_sizes.get(quantity == 1, (860, 700))
+        width, height = self._center_dialog(popup, size)
         popup.minsize(min(640, width), min(420, height))
         outer = ttk.Frame(popup, padding=10)
         outer.pack(fill="both", expand=True)
@@ -5023,11 +5044,12 @@ class DeckPrintApp:
             state["window"], state.get("zoom_window"), photo
         )
         state["zoom_photo"] = photo
-        x = label.winfo_rootx() + label.winfo_width() + 6
-        if x + photo.width() > label.winfo_screenwidth():
-            x = label.winfo_rootx() - photo.width() - 6
-        y = min(label.winfo_rooty(), label.winfo_screenheight() - photo.height())
-        self._map_zoom_window(window, max(0, x), max(0, y))
+        anchor = (label.winfo_rootx(), label.winfo_rooty(), label.winfo_width(),
+                  label.winfo_height())
+        x, y = hover_preview_position(
+            anchor, (photo.width(), photo.height()), monitor_work_area(label), gap=6,
+        )
+        self._map_zoom_window(window, x, y)
 
     @staticmethod
     def _update_zoom_image(parent, window, photo) -> tk.Toplevel:
@@ -5416,10 +5438,13 @@ class DeckPrintApp:
 
     def _open_quality_details(self) -> None:
         if self.quality_dialog is not None:
-            self.quality_dialog.lift()
+            dialog = self.quality_dialog
+            self._center_dialog(dialog, (dialog.winfo_width(), dialog.winfo_height()))
+            dialog.lift()
             return
         findings, _ = self._quality_findings()
         dialog = self.quality_dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
         dialog.title("Résolution des visuels à imprimer")
         dialog.transient(self.root)
         results = ttk.Frame(dialog, padding=6, style="App.TFrame")
@@ -5458,6 +5483,8 @@ class DeckPrintApp:
         self._render_quality_details(findings)
         table.bind("<Double-Button-1>", show_card)
         dialog.protocol("WM_DELETE_WINDOW", self._close_quality_details)
+        self._center_dialog(dialog)
+        dialog.deiconify()
 
     def _close_quality_details(self) -> None:
         if self.quality_dialog is not None:
@@ -5992,7 +6019,7 @@ class DeckPrintApp:
         active_tokens = [item for item in self.token_items if item["quantity"] > 0]
         out_text = self.output_dir.get().strip()
         if not out_text:
-            messagebox.showerror("Dossier manquant", "Choisis un dossier de sortie.")
+            messagebox.showerror("Dossier manquant", "Choisis un dossier de sortie.", parent=self.root)
             return
         if self.quality_enabled:
             self._refresh_print_quality()
@@ -6201,7 +6228,7 @@ class DeckPrintApp:
                     self.prepare_button.configure(state="normal")
                     self._set_settings_expanded(True)
                     self.preview_summary.configure(text="Aucun deck préparé.")
-                    messagebox.showerror("Erreur de préparation", value)
+                    messagebox.showerror("Erreur de préparation", value, parent=self.root)
                 elif kind == "preview_ready":
                     generation, *preview = value
                     if generation is self.preview_generation:
@@ -6360,7 +6387,10 @@ class DeckPrintApp:
     def close(self):
         self._hide_list_zoom()
         if self.process and self.process.poll() is None:
-            if not messagebox.askyesno("Génération en cours", "Arrêter la génération et fermer l’application ?"):
+            if not messagebox.askyesno(
+                "Génération en cours", "Arrêter la génération et fermer l’application ?",
+                parent=self.root,
+            ):
                 return
             self.process.terminate()
         if self.session_path is not None:
