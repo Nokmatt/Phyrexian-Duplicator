@@ -121,6 +121,7 @@ class EditionPicker(ttk.Combobox):
         on_hover: Callable[[EditionPicker, int | None], None] | None = None,
         indices: Callable[[], list[int]] | None = None,
         on_empty: Callable[[], None] | None = None,
+        on_control_enter: Callable[[tk.Event], str] | None = None,
         opacity: float = MENU_OPACITY,
         **kwargs,
     ):
@@ -128,6 +129,7 @@ class EditionPicker(ttk.Combobox):
         self.rows = rows
         self.indices = indices
         self.on_empty = on_empty
+        self.on_control_enter = on_control_enter
         self.menu_indices: list[int] = []
         self.on_open = on_open
         self.on_close = on_close
@@ -158,8 +160,14 @@ class EditionPicker(ttk.Combobox):
             self.bind(sequence, self.post)
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.bind(sequence, lambda _event: "break")
+        self._bind_control_enter(self)
         self.bind("<Unmap>", lambda _event: self.dismiss())
         self.bind("<Destroy>", lambda _event: self.dismiss())
+
+    def _bind_control_enter(self, widget: tk.Misc) -> None:
+        if self.on_control_enter is not None:
+            for sequence in ("<Control-Return>", "<Control-KP_Enter>"):
+                widget.bind(sequence, self.on_control_enter)
 
     def post(self, _event: tk.Event | None = None) -> str:
         if self.menu is not None or self.instate(["disabled"]):
@@ -322,6 +330,7 @@ class EditionPicker(ttk.Combobox):
             "<F4>",
         ):
             menu.bind(seq, self._key)
+        self._bind_control_enter(menu)
 
     def filtered_rows(self) -> list[EditionRow]:
         rows = self.rows()

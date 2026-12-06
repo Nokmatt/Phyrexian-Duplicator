@@ -943,6 +943,7 @@ class DeckPrintApp:
         self.prepared_languages: frozenset[str] = frozenset({"fr", "en"})
         self.preview_columns = tk.IntVar(value=4)
         self.preview_layout = tk.StringVar(value="grid")
+        self.preview_list_min_width = PREVIEW_LIST_MIN_WIDTH
         self.preview_type_buttons: dict[str, ttk.Button] = {}
         self.preview_type_images: dict[str, tuple[ImageTk.PhotoImage, ...]] = {}
         self.active_preview_types: set[str] = set()
@@ -2156,7 +2157,7 @@ class DeckPrintApp:
     def _preview_layout_metrics(self) -> tuple[int, int, int]:
         """Return the column count, minimum column width and row estimate."""
         if self.preview_layout.get() == "list":
-            return 1, PREVIEW_LIST_MIN_WIDTH, PREVIEW_LIST_ROW_ESTIMATE
+            return 1, self.preview_list_min_width, PREVIEW_LIST_ROW_ESTIMATE
         return max(1, int(self.preview_columns.get())), PREVIEW_CARD_MIN_WIDTH, PREVIEW_ROW_ESTIMATE
 
     def _preview_columns_changed(self) -> None:
@@ -2425,25 +2426,35 @@ class DeckPrintApp:
                 break
         if deferred:
             self._schedule_virtual_tile_sync(1)
-        if self.preview_fit_job is None and self.preview_active_tiles:
-            self.preview_fit_job = self.root.after_idle(self._fit_rows_to_tiles)
+        self._schedule_preview_tile_fit()
         # Tile windows can be created after the scroll callback; restack the
         # sticky section heading last so it remains above every visible card.
         self._update_sticky_preview_heading()
 
+    def _schedule_preview_tile_fit(self) -> None:
+        if self.preview_fit_job is None and self.preview_active_tiles:
+            self.preview_fit_job = self.root.after_idle(self._fit_rows_to_tiles)
+
     def _fit_rows_to_tiles(self) -> None:
-        """Grow rows whose tiles need more room than estimated, so no control is cut."""
+        """Reserve the measured width and height needed by the row controls."""
         self.preview_fit_job = None
         if not self.preview_canvas.winfo_exists():
             return
         # Geometry propagates through idle callbacks; settle it before measuring.
         self.preview_canvas.update_idletasks()
         grown = False
+        in_list = self.preview_layout.get() == "list"
         for item in list(self.preview_active_tiles.values()):
             tile = item.get("tile")
             rect = item.get("virtual_rect")
             if tile is None or rect is None or not tile.winfo_exists():
                 continue
+            if in_list:
+                # The virtual layout subtracts 10 px for horizontal tile margins.
+                required_width = tile.winfo_reqwidth() + 10
+                if required_width > self.preview_list_min_width:
+                    self.preview_list_min_width = required_width
+                    grown = True
             needed = int(tile.winfo_reqheight())
             if needed > int(rect[3]):
                 item["virtual_height"] = max(int(item.get("virtual_height", 0)), needed)
@@ -4584,7 +4595,19 @@ class DeckPrintApp:
         if target is None:
             return "break"
         self._close_copy_popup(True)
-        _, y, _, height = target["virtual_rect"]
+        x, y, width, height = target["virtual_rect"]
+        inset = sum(
+            self.preview_canvas.winfo_pixels(self.preview_canvas.cget(option))
+            for option in ("borderwidth", "highlightthickness")
+        )
+        left = self.preview_canvas.canvasx(inset)
+        viewport_width = max(1, self.preview_canvas.winfo_width() - 2 * inset)
+        if x < left or width >= viewport_width:
+            self.preview_canvas.xview_moveto(x / self.preview_content_width)
+        elif x + width > left + viewport_width:
+            self.preview_canvas.xview_moveto(
+                (x + width - viewport_width) / self.preview_content_width
+            )
         top = self.preview_canvas.canvasy(0)
         viewport = self.preview_canvas.winfo_height()
         heading = self.preview_sticky_frame.winfo_reqheight()
@@ -4680,6 +4703,7 @@ class DeckPrintApp:
                 on_open=lambda picker: self._edition_menu_opened(picker, kind, grid_index),
                 on_close=self._close_variant_popup,
                 on_hover=lambda picker, row: self._edition_menu_hovered(picker, item, row),
+                on_control_enter=self._apply_copy_and_next,
             )
             preview_panel = ttk.Frame(row_frame)
             preview_panel.columnconfigure(0, weight=1)
@@ -4937,10 +4961,13 @@ class DeckPrintApp:
         scryfall = item.get("scryfall_button")
         notes = item.get("list_notes_button")
         if notes is not None:
-            if self._list_tile_notes(item):
-                notes.pack(side="left", padx=(2, 0))
-            else:
-                notes.pack_forget()
+            visible = bool(self._list_tile_notes(item))
+            if visible != bool(notes.winfo_manager()):
+                if visible:
+                    notes.pack(side="left", padx=(2, 0))
+                else:
+                    notes.pack_forget()
+                self._schedule_preview_tile_fit()
         else:
             label = item.get("resolution_label")
             if label is not None:
@@ -4952,7 +4979,9 @@ class DeckPrintApp:
         if scryfall is not None:
             if item.get("scryfall_button_visible"):
                 if notes is not None:
-                    scryfall.pack(side="left", padx=(2, 0))
+                    if not scryfall.winfo_manager():
+                        scryfall.pack(side="left", padx=(2, 0))
+                        self._schedule_preview_tile_fit()
                 else:
                     scryfall.pack(pady=(4, 0))
             else:

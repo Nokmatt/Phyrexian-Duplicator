@@ -30,7 +30,7 @@ Rect = tuple[int, int, int, int]
 
 @contextmanager
 def preview(
-    cards: list[Item], *, hover_cache: Path | None = None,
+    cards: list[Item], *, hover_cache: Path | None = None, geometry: str = "1100x800",
 ) -> Generator[gui.DeckPrintApp]:
     with _hidden_app() as app:
         queue_preview = app.preview_jobs.put
@@ -45,7 +45,7 @@ def preview(
             patch.object(app, "_maybe_search_placeholder_editions"),
             patch.object(app, "_schedule_variant_scan"),
         ):
-            app.root.geometry("1100x800")
+            app.root.geometry(geometry)
             app.root.deiconify()
             app.root.update()
             _install_virtual_items(app, cards)
@@ -425,3 +425,77 @@ def test_placeholder_without_editions_does_not_open_dialog() -> None:
         assert not label.cget("cursor")
         label.event_generate("<Button-1>")
         assert dynamic_attribute(app, "copy_popup_state") is None
+
+
+def test_compact_row_keeps_edition_picker_at_minimum_window_size() -> None:
+    cards = _virtual_items(1)
+    item = cards[0]
+    printing = cast(Item, item["selected"])
+    printing.pop("image_uris")
+    printing["card_faces"] = [
+        {"image_uris": {"png": "https://images.example/front.png"}},
+        {"image_uris": {"png": "https://images.example/back.png"}},
+    ]
+    item.update(quantity=2)
+    with preview(cards, geometry="800x620") as app:
+        view_button(app, "Liste").invoke()
+        _sync_virtual_tiles_now(app)
+        item.update(warning="Visuel signalé", resolution_message="160 dpi",
+                    scryfall_button_visible=True)
+        update_notes = cast(
+            Callable[[Item], None], dynamic_attribute(app, "_refresh_tile_resolution"),
+        )
+        update_notes(item)
+        picker = cast(EditionPicker, item["choice_widget"])
+        wait_for(app.root, lambda: picker.winfo_width() >= picker.winfo_reqwidth())
+        assert picker.winfo_ismapped()
+        assert app.preview_horizontal_scrollbar.winfo_ismapped()
+        assert rect(item)[3] <= 80
+
+
+@pytest.mark.parametrize("menu_open", [False, True])
+def test_apply_next_shortcut_with_focus_inside_edition_picker(menu_open: bool) -> None:
+    cards = _virtual_items(2)
+    first = cards[0]
+    selected = cast(Item, first["selected"])
+    first["candidates"] = [selected, dict(selected, id="alternate")]
+    with preview(cards) as app:
+        open_editions(first)
+        state = copy_dialog(app)
+        row = cast(list[Item], state["rows"])[0]
+        picker = cast(EditionPicker, row["choice"])
+        picker.current(1)
+        picker.event_generate("<<ComboboxSelected>>")
+        picker.focus_force()
+        app.root.update()
+        if menu_open:
+            picker.post()
+            app.root.update()
+            assert picker.menu is not None
+            picker.canvas.focus_force()
+            picker.canvas.event_generate("<Down>")
+            picker.canvas.event_generate("<Control-Return>")
+        else:
+            assert picker.focus_get() == picker
+            picker.event_generate("<Control-Return>")
+        assert copy_dialog(app)["item"] is cards[1]
+        assert first["copy_printing_ids"] == ["alternate"]
+
+
+def test_apply_next_scrolls_horizontally_to_the_next_grid_card() -> None:
+    cards = _virtual_items(4)
+    third, fourth = cards[2:]
+    with preview(cards, geometry="800x620") as app:
+        canvas = app.preview_canvas
+        assert rect(fourth)[0] >= canvas.canvasx(canvas.winfo_width())
+        open_editions(third)
+        cast(ttk.Button, copy_dialog(app)["apply_next"]).invoke()
+        assert copy_dialog(app)["item"] is fourth
+        app.root.update()
+        x, _, width, _ = rect(fourth)
+        inset = sum(
+            canvas.winfo_pixels(canvas.cget(option))
+            for option in ("borderwidth", "highlightthickness")
+        )
+        assert canvas.canvasx(inset) <= x
+        assert canvas.canvasx(canvas.winfo_width() - inset) >= x + width
