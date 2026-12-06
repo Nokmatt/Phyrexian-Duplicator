@@ -1575,6 +1575,7 @@ class DeckPrintApp:
                 "<<ComboboxSelected>>",
                 lambda _event, tile=item["tile"]: self._face_mode_for_tile(tile),
             )
+            self._bind_preview_combobox_wheel(choice)
             item["face_mode_widget"] = choice
         mode = item.get("face_mode", "both")
         choice.current(modes.index(mode) if mode in modes else 0)
@@ -2483,6 +2484,15 @@ class DeckPrintApp:
         else:
             picker.show_preview(row, ImageTk.PhotoImage(data=thumbnail, master=picker), size=bounds)
 
+    def _bind_preview_combobox_wheel(self, choice: ttk.Combobox) -> None:
+        def scroll(event):
+            self._on_preview_mousewheel(event)
+            # A closed ttk combobox must never advance its value via the wheel.
+            return "break"
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            choice.bind(sequence, scroll)
+
     def _on_preview_mousewheel(self, event):
         canvas = self.preview_canvas
         if not canvas.winfo_exists() or not canvas.winfo_viewable():
@@ -2494,16 +2504,10 @@ class DeckPrintApp:
         if self.open_variant_choice is not None or self.copy_popup_state is not None:
             return
 
-        pointer_x, pointer_y = self.root.winfo_pointerxy()
-        event_widget = getattr(event, "widget", None)
-        if isinstance(event_widget, ttk.Combobox):
-            return
-        try:
-            pointer_widget = self.root.winfo_containing(pointer_x, pointer_y)
-        except tk.TclError:
-            pointer_widget = None
-        if isinstance(pointer_widget, ttk.Combobox):
-            return
+        if hasattr(event, "x_root") and hasattr(event, "y_root"):
+            pointer_x, pointer_y = event.x_root, event.y_root
+        else:
+            pointer_x, pointer_y = self.root.winfo_pointerxy()
 
         left, top = canvas.winfo_rootx(), canvas.winfo_rooty()
         if not (left <= pointer_x < left + canvas.winfo_width()
@@ -3770,6 +3774,7 @@ class DeckPrintApp:
                 picker, tile.preview_item, row
             ),
         )
+        self._bind_preview_combobox_wheel(choice)
         if in_list:
             choice.pack(side="left", fill="x", expand=True)
         else:

@@ -9,6 +9,7 @@ from typing import cast
 from unittest.mock import patch
 
 import gui
+from edition_picker import EditionPicker
 from tests.support import dynamic_attribute
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
@@ -197,3 +198,53 @@ def test_apply_next_keyboard_and_single_visible_card() -> None:
         _sync_virtual_tiles_now(app)
         open_editions(cards[0])
         assert cast(ttk.Button, copy_dialog(app)["apply_next"]).instate(["disabled"])
+
+
+def test_wheel_over_closed_preview_combobox_scrolls_without_changing_choice() -> None:
+    cards = _virtual_items(20)
+    first = cards[0]
+    printing = cast(Item, first["selected"])
+    printing.pop("image_uris")
+    printing["card_faces"] = [
+        {"image_uris": {"png": "https://images.example/front.png"}},
+        {"image_uris": {"png": "https://images.example/back.png"}},
+    ]
+    first["candidates"] = [
+        dict(printing, id=f"variant-{index}") for index in range(14)
+    ]
+    first["selected"] = first["candidates"][0]
+    with preview(cards) as app:
+        view_button(app, "Liste").invoke()
+        _sync_virtual_tiles_now(app)
+        app.root.update()
+        view = cast(
+            Callable[[], tuple[float, float]],
+            dynamic_attribute(app.preview_canvas, "yview"),
+        )
+        for field in ("choice_widget", "face_mode_widget"):
+            app.preview_canvas.yview_moveto(0)
+            app.root.update()
+            choice = cast(ttk.Combobox, first[field])
+            choice.event_generate(
+                "<MouseWheel>", delta=-120, x=5, y=5,
+                rootx=choice.winfo_rootx() + 5, rooty=choice.winfo_rooty() + 5,
+            )
+            assert view()[0] > 0
+            assert choice.current() == 0
+
+        app.preview_canvas.yview_moveto(0)
+        app.root.update()
+        picker = cast(EditionPicker, first["choice_widget"])
+        picker.post()
+        app.root.update()
+        assert picker.menu is not None
+        before = view()
+        menu_view = cast(
+            Callable[[], tuple[float, float]], dynamic_attribute(picker.canvas, "yview")
+        )
+        menu_before = menu_view()
+        picker.canvas.event_generate("<MouseWheel>", delta=-120, x=5, y=5)
+        assert menu_view()[0] > menu_before[0]
+        assert view() == before
+        assert picker.current() == 0
+        picker.dismiss()
