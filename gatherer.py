@@ -1737,6 +1737,20 @@ PDF_IMAGE_WORKERS = min(8, os.cpu_count() or 1)
 PDF_IMAGE_MASK = "auto"
 
 
+class _WrittenOnceImageXObject(pdfdoc.PDFImageXObject):
+    """An image XObject that frees its compressed pixels once formatted.
+
+    ``Canvas.save`` formats every object exactly once into the list of file
+    pieces it then joins; keeping the stream here as well would hold a third
+    copy of every image until the file is written.
+    """
+
+    def format(self, document):
+        formatted = super().format(document)
+        self.streamContent = b""
+        return formatted
+
+
 def _prepare_pdf_image(source: str) -> pdfdoc.PDFImageXObject:
     """Decode and Flate-compress one image exactly as ``drawImage`` would.
 
@@ -1746,7 +1760,7 @@ def _prepare_pdf_image(source: str) -> pdfdoc.PDFImageXObject:
     several images at once with unchanged bytes.
     """
     name = _rl_digester(f"{source}{PDF_IMAGE_MASK}".encode())
-    image = pdfdoc.PDFImageXObject(name, source, mask=PDF_IMAGE_MASK)
+    image = _WrittenOnceImageXObject(name, source, mask=PDF_IMAGE_MASK)
     image.name = name
     return image
 
