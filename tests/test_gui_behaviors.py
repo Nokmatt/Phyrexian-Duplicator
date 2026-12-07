@@ -161,7 +161,7 @@ def _preview_entry(
 
 
 def test_preview_card_type_recognizes_french_and_english_type_lines() -> None:
-    """Les quinze types de carte sont reconnus dans les deux langues."""
+    """Les types principaux et spéciaux sont reconnus dans les deux langues."""
     type_cases = [
         ("Basic Land — Island", "land"),
         ("Terrain de base — Île", "land"),
@@ -178,8 +178,15 @@ def test_preview_card_type_recognizes_french_and_english_type_lines() -> None:
         ("Éphémère", "instant"),
         ("Sorcery", "sorcery"),
         ("Rituel", "sorcery"),
-        ("Kindred Artifact", "kindred"),
-        ("Parenté artefact", "kindred"),
+        ("Kindred Artifact", "artifact"),
+        ("Artefact de clan", "artifact"),
+        ("Kindred Enchantment", "enchantment"),
+        ("Enchantement de clan", "enchantment"),
+        ("Kindred Instant", "instant"),
+        ("Éphémère de clan", "instant"),
+        ("Tribal Sorcery", "sorcery"),
+        ("Rituel de clan", "sorcery"),
+        ("Machination", "scheme"),
         ("Plane", "plane"),
         ("Plan", "plane"),
         ("Phenomenon", "phenomenon"),

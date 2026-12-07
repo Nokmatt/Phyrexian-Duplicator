@@ -25,9 +25,24 @@ Clique sur le visuel d’une carte, dans la grille ou la liste, pour ouvrir **Ch
 
 Dans **Choisir l’édition**, clique sur **Appliquer et passer à la carte suivante** ou appuie sur **Ctrl+Entrée** pour valider et ouvrir la prochaine carte visible qui possède une édition et une quantité positive.
 
+Les cartes de clan sont rangées dans la section de leur autre type. Les types
+spéciaux, comme les machinations et les plans, gardent leurs propres sections.
+Les tokens saisis dans la liste sont inclus même si la recherche de tokens
+associés est désactivée.
+
+La capsule DPI indique la résolution du visuel le moins défini parmi les faces
+et exemplaires retenus. Dans la fenêtre d'édition, **Carte précédente** applique
+les choix avant de revenir à la carte précédente. La poubelle retire des
+exemplaires de l'impression. Sur la dernière carte éditable affichée,
+**Passer à l'impression** applique les choix et ouvre l'onglet PDF.
+
 ## Export PDF
 
 L’export place neuf cartes sur chaque page A4. Les cartes mesurent 63,5 × 88,9 mm, avec 0,508 mm entre les cartes et des repères de découpe. Imprime à **100 %** ou en **taille réelle**. L’aperçu signale les cartes introuvables avec une image 404. Pour exporter, chaque carte sélectionnée doit disposer d’un visuel exploitable.
+
+Le journal de génération affiche les dernières lignes par défaut.
+Clique sur **Agrandir le journal** pour voir davantage de lignes.
+Il se déploie automatiquement si la génération échoue.
 
 Pour utiliser la ligne de commande avec la decklist d’exemple incluse dans les sources, lance cette commande.
 

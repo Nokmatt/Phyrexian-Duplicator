@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from tkinter import Toplevel, ttk
+from tkinter import Canvas, Toplevel, ttk
 from typing import cast
 from unittest.mock import patch
 
@@ -112,7 +112,7 @@ def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
     item.update(quantity=2, candidates=[first, alternate],
                 copy_printing_ids=[str(first["id"]), "alternate"], face_mode="both",
                 warning="Visuel signalé", resolution_message="Résolution : 160 dpi",
-                scryfall_button_visible=True)
+                show_scryfall_link=True)
     with preview(cards) as app:
         grid = view_button(app, "Grille")
         listed = view_button(app, "Liste")
@@ -303,6 +303,7 @@ def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> Non
         _sync_virtual_tiles_now(app)
         open_editions(current)
         state = copy_dialog(app)
+        assert not cast(ttk.Button, state["apply_print"]).winfo_manager()
         rows = cast(list[Item], state["rows"])
         choice = cast(ttk.Combobox, rows[0]["choice"])
         choice.current(1)
@@ -314,6 +315,37 @@ def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> Non
         assert cast(ttk.Button, copy_dialog(app)["apply_next"]).instate(["disabled"])
         top = app.preview_canvas.canvasy(0)
         assert top <= rect(last)[1] < top + app.preview_canvas.winfo_height()
+        state = copy_dialog(app)
+        assert cast(ttk.Button, state["apply_print"]).winfo_manager()
+        cast(ttk.Button, state["apply_previous"]).invoke()
+        assert copy_dialog(app)["item"] is current
+        previous = cast(ttk.Button, copy_dialog(app)["apply_previous"])
+        assert previous.instate(["disabled"])
+
+
+def test_popup_removal_keeps_remaining_choices_and_opens_next_card() -> None:
+    first, following = cards = _virtual_items(2)
+    printing = cast(Item, first["selected"])
+    first.update(quantity=2, candidates=[printing, dict(printing, id="alternate")])
+    with preview(cards) as app:
+        open_editions(first)
+        state = copy_dialog(app)
+        choice = cast(EditionPicker, cast(list[Item], state["rows"])[0]["choice"])
+        choice.current(1)
+        choice.event_generate("<<ComboboxSelected>>")
+        label = "Retirer de l’impression…"
+        with patch.object(gui.simpledialog, "askinteger", return_value=None):
+            finish_dialog(state, label)
+        assert first["quantity"] == 2 and copy_dialog(app) is state
+        with patch.object(gui.simpledialog, "askinteger", return_value=1) as confirm:
+            finish_dialog(state, label)
+        assert confirm.call_args.kwargs["parent"] is state["window"]
+        assert first["copy_printing_ids"] == ["alternate"]
+        assert len(cast(list[Item], copy_dialog(app)["rows"])) == 1
+        with patch.object(gui.messagebox, "askyesno", return_value=True):
+            finish_dialog(copy_dialog(app), label)
+        assert first["quantity"] == 0
+        assert copy_dialog(app)["item"] is following
 
 
 def test_apply_next_keyboard_and_single_visible_card() -> None:
@@ -648,3 +680,59 @@ def test_apply_next_scrolls_horizontally_to_the_next_grid_card() -> None:
         )
         assert canvas.canvasx(inset) <= x
         assert canvas.canvasx(canvas.winfo_width() - inset) >= x + width
+
+
+@pytest.mark.parametrize("layout", ["Grille", "Liste"])
+def test_dpi_capsule_follows_printed_faces_and_theme(layout: str) -> None:
+    card = _virtual_items(1)[0]
+    printing = cast(Item, card["selected"])
+    printing.pop("image_uris")
+    front, back = "https://images.example/front.png", "https://images.example/back.png"
+    printing["card_faces"] = [{"image_uris": {"png": uri}} for uri in (front, back)]
+    with preview([card]) as app:
+        view_button(app, layout).invoke()
+        _sync_virtual_tiles_now(app)
+        capsule = cast(Canvas, card["dpi_capsule"])
+        paint = cast(
+            Callable[[Item], None], dynamic_attribute(app, "_refresh_dpi_capsule")
+        )
+        dpis = cast(dict[str, float | None], dynamic_attribute(app, "image_dpis"))
+
+        item_option = cast(
+            Callable[[int, str], str], dynamic_attribute(capsule, "itemcget")
+        )
+
+        def badge_text() -> str:
+            return item_option(capsule.find_all()[-1], "text")
+
+        assert badge_text() == "… DPI"
+        dpis.update({front: 315, back: 150})
+        paint(card)
+        assert badge_text() == "150 DPI !"
+        card["face_mode"] = "face1"
+        paint(card)
+        assert badge_text() == "315 DPI"
+        background = capsule.cget("background")
+        app.theme_button.invoke()
+        assert capsule.cget("background") != background
+        dpis[front] = None
+        paint(card)
+        assert badge_text() == "DPI ?"
+        assert "scryfall_button" not in card
+
+
+@pytest.mark.parametrize("columns", [6, 7, 8])
+def test_long_grid_edition_fits_and_preserves_full_name(columns: int) -> None:
+    card = _virtual_items(1)[0]
+    printing = cast(Item, card["selected"])
+    printing["set_name"] = "Commander Legends: Battle for Baldur's Gate" * 2
+    with preview([card], geometry="800x620") as app:
+        for button in app.preview_column_segments.winfo_children():
+            if isinstance(button, ttk.Radiobutton):
+                if button.cget("text") == str(columns):
+                    button.invoke()
+        app.root.update()
+        caption = cast(ttk.Label, card["grid_edition_label"])
+        shown = str(caption.cget("text"))
+        assert shown.endswith("…")
+        assert "Baldur" in str(dynamic_attribute(caption, "action_hint_text"))

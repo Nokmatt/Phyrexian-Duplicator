@@ -384,3 +384,24 @@ def test_startup_prompt_is_skipped_without_work_or_for_unreadable_files(
 
         ask.assert_not_called()
         error.assert_not_called()
+
+
+def test_generation_log_is_compact_and_expands_on_failure() -> None:
+    with _hidden_app() as app:
+        assert int(app.log.cget("height")) == 4
+        app.log_toggle.invoke()
+        assert int(app.log.cget("height")) == 14
+        app.continue_button.invoke()
+        assert app.log_expanded
+        app.log_toggle.invoke()
+        append = cast(Callable[[str], None], dynamic_attribute(app, "_append_log"))
+        append("A compact log entry")
+        assert "A compact log entry" in app.log.get("1.0", "end")
+        assert not app.log_expanded
+        events = dynamic_attribute(app, "events")
+        put = cast(Callable[[tuple[str, str]], None], dynamic_attribute(events, "put"))
+        put(("error", "generator unavailable"))
+        poll = cast(Callable[[], None], dynamic_attribute(app, "_poll_events"))
+        poll()
+        assert app.log_expanded
+        assert "generator unavailable" in app.log.get("1.0", "end")

@@ -26,7 +26,7 @@ import unicodedata
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 from typing import NamedTuple
 from urllib.parse import urlencode
 from weakref import WeakKeyDictionary
@@ -60,6 +60,7 @@ PREVIEW_WORKERS = 4
 PREPARATION_WORKERS = 6
 SCRYFALL_GROUP_SIZE = 8
 BASIC_LAND_NAMES = frozenset({"plains", "island", "swamp", "mountain", "forest", "wastes"})
+DECKLIST_EXAMPLE = "Commander: Atraxa, Praetors' Voice\n1 Sol Ring\n4 Island"
 PREVIEW_IMAGE_LOCKS = 64
 PREVIEW_TILE_OVERSCAN_ROWS = 2
 PREVIEW_ROW_ESTIMATE = 420
@@ -200,10 +201,9 @@ PREVIEW_TYPE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("battle", ("Battle", "Bataille")),
     ("instant", ("Instant", "Éphémère", "Ephemere")),
     ("sorcery", ("Sorcery", "Rituel")),
-    ("kindred", ("Kindred", "Parenté", "Parente")),
     ("plane", ("Plane", "Plan")),
     ("phenomenon", ("Phenomenon", "Phénomène", "Phenomene")),
-    ("scheme", ("Scheme", "Stratagème", "Stratageme")),
+    ("scheme", ("Scheme", "Machination", "Stratagème", "Stratageme")),
     ("conspiracy", ("Conspiracy", "Conspiration")),
     ("dungeon", ("Dungeon", "Donjon")),
     ("vanguard", ("Vanguard", "Avant-garde")),
@@ -219,10 +219,9 @@ PREVIEW_SECTION_LABELS = {
     "artifact": "Artefacts",
     "enchantment": "Enchantements",
     "land": "Terrains",
-    "kindred": "Parenté",
     "plane": "Plans",
     "phenomenon": "Phénomènes",
-    "scheme": "Stratagèmes",
+    "scheme": "Machinations",
     "conspiracy": "Conspirations",
     "dungeon": "Donjons",
     "vanguard": "Avant-garde",
@@ -232,7 +231,7 @@ PREVIEW_SECTION_LABELS = {
 
 PREVIEW_SECTION_ORDER = (
     "commander", "creature", "planeswalker", "battle", "instant", "sorcery",
-    "artifact", "enchantment", "land", "kindred", "plane", "phenomenon",
+    "artifact", "enchantment", "land", "plane", "phenomenon",
     "scheme", "conspiracy", "dungeon", "vanguard", "other", "tokens",
 )
 
@@ -257,8 +256,6 @@ PREVIEW_TYPE_ICONS = {
                          (5, 14), (2, 11), (2, 7), (4, 4), (7, 2)),
                         ((8, 5), (8, 11)), ((5, 8), (11, 8))),
         "land": (((1, 13), (6, 4), (9, 9), (11, 6), (15, 13), (1, 13)), ((4, 8), (8, 8))),
-        "kindred": (((6, 6), (7, 5), (8, 2), (12, 2), (14, 4), (14, 7), (11, 9), (9, 9)),
-                    ((10, 10), (9, 11), (8, 14), (4, 14), (2, 12), (2, 9), (5, 7), (7, 7))),
         "plane": (((5, 3), (11, 3), (13, 5), (13, 10), (10, 13), (5, 13), (3, 10), (3, 6), (5, 3)),
                   ((1, 10), (2, 12), (7, 11), (13, 7), (15, 4), (14, 3))),
         "phenomenon": (((8, 1), (8, 4)), ((8, 12), (8, 15)), ((1, 8), (4, 8)), ((12, 8), (15, 8)),
@@ -482,7 +479,7 @@ def missing_card_image() -> Image.Image:
 
 
 def preview_card_type(card: dict[str, object] | None) -> str:
-    """Prioritize Creature, then use the first other recognized printed type."""
+    """Prioritize Planeswalker, then Creature, then the first recognized type."""
     if not card:
         return "other"
     type_line = ""
@@ -529,6 +526,36 @@ def preview_card_type(card: dict[str, object] | None) -> str:
             if match:
                 matches.append((match.start(), section))
     return min(matches)[1] if matches else "other"
+
+
+def has_token_type(printing: dict[str, object]) -> bool:
+    """Read type metadata, including both faces of double-faced prints."""
+    faces = printing.get("card_faces")
+    for face in (printing, *(faces if isinstance(faces, list) else ()),
+                 printing.get("compositeCard")):
+        if not isinstance(face, dict):
+            continue
+        for field in ("type_line", "printed_type_line", "instanceTypeLine",
+                      "oracleTypeLine", "typeLine"):
+            line = face.get(field)
+            if isinstance(line, str) and re.search(r"\bToken\b", line, re.IGNORECASE):
+                return True
+    return False
+
+
+def classify_resolved_token(item: dict) -> bool:
+    selected = item.get("selected") or {}
+    if not has_token_type(selected):
+        return False
+    item.update(kind="token", board="token",
+                search_name=selected.get("oracleName") or selected.get("name") or item["name"],
+                oracle_id=selected.get("oracle_id") or generator.norm(item["name"]))
+    return True
+
+
+def matching_prepared_token(tokens: list[dict], item: dict) -> dict | None:
+    key = generator.token_selection_key(item)
+    return next((token for token in tokens if generator.token_selection_key(token) == key), None)
 
 
 def preview_quantity_visible(item: dict[str, object]) -> bool:
@@ -996,6 +1023,11 @@ class DeckPrintApp:
         self.prepared_include_tokens: bool = False
         self.prepared_languages: frozenset[str] = frozenset({"fr", "en"})
         self.preview_columns = tk.IntVar(value=6)
+        self.grid_caption_fonts = {
+            size: tkfont.Font(self.root, family="Segoe UI", size=size)
+            for size in (9, 8, 7)
+        }
+        self.grid_caption_fit = lru_cache(maxsize=512)(self._measure_grid_caption)
         self.preview_layout = tk.StringVar(value="grid")
         self.preview_list_min_width = PREVIEW_LIST_MIN_WIDTH
         self.preview_type_buttons: dict[str, ttk.Button] = {}
@@ -1502,6 +1534,8 @@ class DeckPrintApp:
         self.theme_button.configure(text=self._theme_button_text())
         self._set_action_icon(self.theme_button, self._theme_button_icon())
         self.palette_button.configure(text=self._palette_button_text())
+        for item in self.preview_active_tiles.values():
+            self._refresh_dpi_capsule(item)
 
     def _theme_button_text(self) -> str:
         return "Mode clair" if self.dark_mode else "Mode sombre"
@@ -1514,7 +1548,7 @@ class DeckPrintApp:
 
     def _schedule_action_hint(self, event: tk.Event) -> None:
         self._hide_action_hint()
-        if isinstance(event.widget, ttk.Button):
+        if isinstance(event.widget, ttk.Button) or hasattr(event.widget, "action_hint_text"):
             self.action_hint_button = event.widget
             self.action_hint_job = self.root.after(400, self._show_action_hint)
 
@@ -1540,7 +1574,13 @@ class DeckPrintApp:
         hint.overrideredirect(True)
         frame = ttk.Frame(hint, padding=(7, 4), style="Section.TFrame")
         frame.pack()
-        ttk.Label(frame, text=button.cget("text"), style="Surface.TLabel").pack()
+        hint_text = getattr(button, "action_hint_text", None)
+        if hint_text is None:
+            hint_text = button.cget("text")
+        if not hint_text:
+            self._hide_action_hint()
+            return
+        ttk.Label(frame, text=hint_text, style="Surface.TLabel").pack()
         hint.update_idletasks()
         left, top, right, bottom = monitor_work_area(parent)
         x = max(left, min(button.winfo_rootx(), right - hint.winfo_reqwidth()))
@@ -1794,6 +1834,13 @@ class DeckPrintApp:
             highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
         )
         self.deck_text.grid(row=1, column=0, sticky="ew")
+        self.decklist_example = ttk.Label(
+            self.deck_text, text=DECKLIST_EXAMPLE, justify="left",
+            style="SurfaceMuted.TLabel", font=("Consolas", 10),
+        )
+        self.decklist_example.bind("<Button-1>", self._focus_decklist)
+        self.deck_text.bind("<<Modified>>", self._update_decklist_example)
+        self._update_decklist_example()
         self.url_entry = ttk.Entry(source_fields, textvariable=self.moxfield_url)
         self.url_entry.grid(row=1, column=0, sticky="ew")
         self.url_entry.grid_remove()
@@ -2343,11 +2390,7 @@ class DeckPrintApp:
         else:
             summary = f"{total_entries} visuels chargés"
         self.preview_search_result.set(summary)
-        if self.copy_popup_state and (button := self.copy_popup_state.get("apply_next")):
-            button.configure(
-                state="normal" if self._next_visible_edition_item(self.copy_popup_state["item"])
-                else "disabled"
-            )
+        self._update_copy_navigation()
         self._schedule_virtual_tile_sync()
         self._update_sticky_preview_heading()
 
@@ -2508,7 +2551,7 @@ class DeckPrintApp:
             "choice_widget", "name_entry", "quantity_var", "quantity_plus", "quantity_minus",
             "copy_choice_button", "remove_button", "image_widgets", "edition_bar",
             "face_container", "tile",
-            "scryfall_button", "face_mode_widget", "canvas_window",
+            "dpi_capsule", "face_mode_widget", "canvas_window",
             "list_title", "grid_edition_label", "mana_label", "rendered_rect",
         ):
             item.pop(field, None)
@@ -2752,7 +2795,6 @@ class DeckPrintApp:
 
     def _build_pdf_tab(self):
         self.pdf_tab.columnconfigure(0, weight=1)
-        self.pdf_tab.rowconfigure(3, weight=1)
         ttk.Label(self.pdf_tab, text="2. Génération du PDF", style="Heading.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 10))
         output = ttk.LabelFrame(
@@ -2811,7 +2853,7 @@ class DeckPrintApp:
             self.pdf_tab, text="Journal de génération", padding=10, style="TLabelframe"
         )
         log_frame.grid(row=3, column=0, sticky="nsew")
-        log_frame.rowconfigure(0, weight=1)
+        log_frame.rowconfigure(1, weight=1)
         log_frame.columnconfigure(0, weight=1)
         self.log = tk.Text(
             log_frame, height=14, wrap="word", state="disabled", font=("Consolas", 9),
@@ -2821,10 +2863,26 @@ class DeckPrintApp:
             highlightthickness=1, highlightbackground=self.ui_colors["border"],
             highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
         )
+        self.log_expanded = False
+        self.log_toggle = self._icon_button(
+            log_frame, "down", text="Agrandir le journal", compound="left",
+            style="Quiet.TButton",
+            command=lambda: self._set_log_expanded(not self.log_expanded),
+        )
+        self.log_toggle.grid(row=0, column=0, sticky="e", pady=(0, 4))
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scrollbar.set)
-        self.log.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.log.grid(row=1, column=0, sticky="nsew")
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        self._set_log_expanded(False)
+
+    def _set_log_expanded(self, expanded: bool) -> None:
+        self.log_expanded = expanded
+        self.pdf_tab.rowconfigure(3, weight=int(expanded))
+        self.log.configure(height=14 if expanded else 4)
+        self.log_toggle.configure(text="Réduire le journal" if expanded else "Agrandir le journal")
+        self._set_action_icon(self.log_toggle, "up" if expanded else "down")
+        self.log.see("end")
 
     def _set_settings_expanded(self, expanded: bool) -> None:
         if expanded:
@@ -2835,6 +2893,18 @@ class DeckPrintApp:
             self.settings_content.grid_remove()
             self.settings_toggle_button.configure(text="Afficher les paramètres")
             self._set_action_icon(self.settings_toggle_button, "down")
+
+    def _focus_decklist(self, _event=None) -> str:
+        self.deck_text.focus_set()
+        return "break"
+
+    def _update_decklist_example(self, _event=None) -> None:
+        if self.deck_text.edit_modified():
+            self.deck_text.edit_modified(False)
+        if self.deck_text.compare("1.0", "==", "end-1c"):
+            self.decklist_example.place(x=11, y=9)
+        else:
+            self.decklist_example.place_forget()
 
     def _switch_source(self):
         if self.mode.get() == "decklist":
@@ -3298,7 +3368,7 @@ class DeckPrintApp:
             if stopped():
                 return
             rows, related = generator.split_token_rows(parsed)
-            if not rows and not (append and include_tokens and related):
+            if not rows and not related:
                 raise ValueError("Aucune carte n'a été reconnue dans la decklist.")
             catalog = (self.prepared_catalog if append else None) or generator.GathererCatalog(
                 CACHE_DIR, self.api_logger
@@ -3367,18 +3437,21 @@ class DeckPrintApp:
                         self.api_logger.write(f"[AVERTISSEMENT] Cache Scryfall ignoré : {exc}")
                 item = self._prepare_card(catalog, row, index, printings, gatherer_error,
                                           allowed_languages)
-                if not append:
+                is_token = classify_resolved_token(item)
+                if not append and not is_token:
                     emit(("prepared_item", dict(item)))
                 refs = generator.related_token_refs(
                     catalog, item["selected"] or {"name": name}, item["candidates"]
-                ) if include_tokens else {}
+                ) if include_tokens and not is_token else {}
                 with progress_lock:
                     cards_done += 1
                     report_cards()
                 return item, refs
 
-            report_cards()
+            if rows:
+                report_cards()
             cards = []
+            card_rows = []
             tokens = []
             with (
                 ThreadPoolExecutor(max_workers=PREPARATION_WORKERS,
@@ -3405,12 +3478,19 @@ class DeckPrintApp:
                     item, refs = card_jobs[index].result()
                     if stopped():
                         return
-                    cards.append(item)
+                    if item.get("kind") == "token":
+                        if existing := matching_prepared_token(tokens, item):
+                            existing["quantity"] = max(existing["quantity"], item["quantity"])
+                        else:
+                            tokens.append(item)
+                    else:
+                        cards.append(item)
+                        card_rows.append(rows[index])
                     related.extend(refs.values())
                 with progress_lock:
                     checking_cards = False
 
-                if include_tokens:
+                if related:
                     exact_ids = dict.fromkeys(ref["scryfall_id"] for ref in related if ref.get("scryfall_id"))
                     exact_total = len(exact_ids)
                     emit(("prepare_progress", (
@@ -3454,11 +3534,15 @@ class DeckPrintApp:
                     for token in pool.map(prepare_token, token_refs):
                         if stopped():
                             return
-                        tokens.append(token)
-                        if not append:
-                            emit(("prepared_item", dict(token)))
+                        if existing := matching_prepared_token(tokens, token):
+                            existing["quantity"] = max(existing["quantity"], token["quantity"])
+                        else:
+                            tokens.append(token)
+            if not append:
+                for token in tokens:
+                    emit(("prepared_item", dict(token)))
             emit(("prepare_progress", (92, "Mise en place des aperçus…")))
-            result = {"rows": rows, "cards": cards, "tokens": tokens,
+            result = {"rows": card_rows, "cards": cards, "tokens": tokens,
                       "include_tokens": include_tokens, "languages": sorted(allowed_languages),
                       "source": source, "is_url": is_url, "catalog": catalog}
             emit(("cards_added" if append else "prepared", result))
@@ -3649,6 +3733,19 @@ class DeckPrintApp:
             self._clear_preview()
             self.card_items = result["cards"]
             self.token_items = result["tokens"]
+        if restored:
+            rows, cards = [], []
+            for row, item in zip(result["rows"], self.card_items, strict=True):
+                if classify_resolved_token(item):
+                    if existing := matching_prepared_token(self.token_items, item):
+                        existing["quantity"] = max(existing["quantity"], item["quantity"])
+                    else:
+                        self.token_items.append(item)
+                else:
+                    rows.append(row)
+                    cards.append(item)
+            self.card_items = cards
+            result = {**result, "rows": rows}
         self.prepared_catalog = result.get("catalog")
         self.rows = result["rows"]
         self._update_pdf_name()
@@ -3736,6 +3833,7 @@ class DeckPrintApp:
             self.preparation_layout_job = self.root.after(40, self._refresh_prepared_sections)
 
     def _queue_item_quality(self, item: dict) -> None:
+        self._refresh_dpi_capsule(item)
         if not self.quality_enabled:
             return
         for card in selected_printings(item):
@@ -4005,8 +4103,10 @@ class DeckPrintApp:
             )
             list_title.pack(side="left")
             list_title.bindtags(("DeckPreviewZoom", *list_title.bindtags()))
-            mana_label = ttk.Label(tile, style="Card.TLabel")
-            mana_label.grid(row=0, column=2, padx=(6, 8))
+            stats = ttk.Frame(tile, style="ListRow.TFrame")
+            stats.grid(row=0, column=2, padx=(6, 8))
+            mana_label = ttk.Label(stats, style="Card.TLabel")
+            mana_label.pack(side="left", padx=(0, 4))
         else:
             header = ttk.Frame(tile, style="ListRow.TFrame")
             header.pack(fill="x", pady=(0, 3))
@@ -4021,6 +4121,12 @@ class DeckPrintApp:
                 tile, width=1, anchor="w", style="GridEdition.TLabel",
             )
             grid_edition_label.pack(fill="x", padx=4, pady=(0, 3))
+            grid_edition_label.edition_text = ""
+            grid_edition_label.action_hint_text = ""
+            grid_edition_label.bindtags(("DeckAction", *grid_edition_label.bindtags()))
+            grid_edition_label.bind(
+                "<Configure>", lambda event: self._update_grid_caption(event.widget, event.width)
+            )
 
         face_container = ttk.Frame(
             tile, style="ListRow.TFrame",
@@ -4114,12 +4220,16 @@ class DeckPrintApp:
         )
         remove_button.grid(row=0, column=7 if in_list else 5, sticky="e",
                            padx=(8 if in_list else 4, 0))
-        scryfall_button = None
-        if not in_list:
-            scryfall_button = self._icon_button(
-                tile, "search", text="Chercher sur Scryfall", style=action_style,
-                command=lambda t=tile: self._search_tile_scryfall(t),
-            )
+        dpi_capsule = tk.Canvas(
+            stats if in_list else actions, width=1, height=1,
+            highlightthickness=0, borderwidth=0,
+        )
+        dpi_capsule.action_hint_text = ""
+        dpi_capsule.bindtags(("DeckAction", *dpi_capsule.bindtags()))
+        if in_list:
+            dpi_capsule.pack(side="left")
+        else:
+            dpi_capsule.grid(row=0, column=4, sticky="w", padx=(3, 0))
         if in_list:
             self._tag_preview_row_widget(tile)
         return {
@@ -4138,7 +4248,7 @@ class DeckPrintApp:
             "actions": actions,
             "copy_choice_button": copy_button,
             "remove_button": remove_button,
-            "scryfall_button": scryfall_button,
+            "dpi_capsule": dpi_capsule,
             "face_mode_widget": None,
         }
 
@@ -4229,7 +4339,7 @@ class DeckPrintApp:
         item["canvas_window"] = window_id
         item["copy_choice_button"] = state["copy_choice_button"]
         item["remove_button"] = state["remove_button"]
-        item["scryfall_button"] = state["scryfall_button"]
+        item["dpi_capsule"] = state["dpi_capsule"]
         item["face_mode_widget"] = state.get("face_mode_widget")
 
         for field in ("quantity_var", "quantity_minus", "quantity_plus"):
@@ -4255,6 +4365,27 @@ class DeckPrintApp:
                     self._queue_preview(kind, grid_index, options[selected_index], face_index)
             self._maybe_search_placeholder_editions(kind, grid_index, selected)
 
+    def _measure_grid_caption(self, text: str, width: int) -> tuple[str, int]:
+        for size, font in self.grid_caption_fonts.items():
+            if font.measure(text) <= width:
+                return text, size
+        font = self.grid_caption_fonts[7]
+        end = bisect_right(
+            range(len(text)), width,
+            key=lambda index: font.measure(text[:index] + "…"),
+        )
+        return text[:max(0, end - 1)].rstrip() + "…", 7
+
+    def _update_grid_caption(self, label: ttk.Label, width: int) -> None:
+        text = label.edition_text
+        caption, size = self.grid_caption_fit(text, width - 2) if width > 2 else (text, 9)
+        result = caption, size, text
+        if getattr(label, "edition_fit", None) == result:
+            return
+        label.edition_fit = result
+        label.action_hint_text = text if caption != text else ""
+        label.configure(text=caption, font=self.grid_caption_fonts[size])
+
     def _refresh_tile_printing(self, item: dict) -> None:
         mana = item.get("mana_label")
         if mana is None:
@@ -4266,8 +4397,9 @@ class DeckPrintApp:
             title.configure(text=f"{name} — {edition}" if edition else name)
         else:
             caption = item["grid_edition_label"]
-            if caption.cget("text") != edition:
-                caption.configure(text=edition)
+            if caption.edition_text != edition:
+                caption.edition_text = edition
+                self._update_grid_caption(caption, caption.winfo_width())
             entry = item["name_entry"]
             if entry.get() != name:
                 entry.configure(state="normal")
@@ -4344,41 +4476,58 @@ class DeckPrintApp:
         kind, index = key
         item = self._item_for(kind, index)
         self._commit_preview_quantity(item)
+        if removed := self._confirm_removed_copies(
+            item, self.root, all_copies=self.preview_layout.get() == "list"
+        ):
+            self._remove_copies(item, removed)
+
+    @staticmethod
+    def _confirm_removed_copies(
+        item: dict, parent: tk.Misc, *, all_copies=False,
+    ) -> int | None:
         quantity = int(item["quantity"])
         if quantity <= 0:
-            return
+            return None
         name = item["name"]
-        if quantity == 1 or self.preview_layout.get() == "list":
-            if not messagebox.askyesno(
+        if quantity == 1 or all_copies:
+            return quantity if messagebox.askyesno(
                 "Retirer de l’impression", f"Retirer « {name} » de l’impression ?",
-                parent=self.root,
-            ):
-                return
-            removed = quantity
-        else:
-            removed = simpledialog.askinteger(
-                "Retirer des exemplaires",
-                f"Combien d’exemplaires de « {name} » retirer (1 à {quantity}) ?\n"
-                "Les derniers exemplaires sont retirés en premier.",
-                parent=self.root, initialvalue=1, minvalue=1, maxvalue=quantity,
-            )
-            if removed is None:
-                return
+                parent=parent,
+            ) else None
+        return simpledialog.askinteger(
+            "Retirer des exemplaires",
+            f"Combien d’exemplaires de « {name} » retirer (1 à {quantity}) ?\n"
+            "Les derniers exemplaires sont retirés en premier.",
+            parent=parent, initialvalue=1, minvalue=1, maxvalue=quantity,
+        )
 
-        remaining = quantity - removed
-        self._set_preview_quantity(item, remaining)
-        self._append_log(f"[PRÉPARATION] {removed} exemplaire(s) de « {name} » retiré(s).")
+    def _remove_copies(self, item: dict, removed: int) -> None:
+        self._set_preview_quantity(item, item["quantity"] - removed)
+        self._append_log(
+            f"[PRÉPARATION] {removed} exemplaire(s) de « {item['name']} » retiré(s)."
+        )
 
+    def _remove_copy_popup_copies(self) -> None:
+        state = self.copy_popup_state
+        if not state:
+            return
+        item = state["item"]
+        removed = self._confirm_removed_copies(item, state["window"])
+        if removed is None:
+            return
+        target = item
+        if removed == item["quantity"]:
+            target = (self._adjacent_visible_edition_item(item)
+                      or self._adjacent_visible_edition_item(item, previous=True))
+        self._close_copy_popup(True)
+        self._remove_copies(item, removed)
+        if target is not None:
+            self._show_edition_item(target)
 
     def _face_mode_for_tile(self, tile: ttk.Frame) -> None:
         key = self._tile_key(tile)
         if key is not None:
             self._face_mode_changed(*key)
-
-    def _search_tile_scryfall(self, tile: ttk.Frame) -> None:
-        key = self._tile_key(tile)
-        if key is not None:
-            self._search_scryfall(*key)
 
     def _item_for(self, kind: str, grid_index: int) -> dict:
         items = self.card_items if kind == "card" else self.token_items
@@ -4444,7 +4593,7 @@ class DeckPrintApp:
         item["scryfall_check_started"] = False
         item["low_res_followup_started"] = False
         item["resolution_message"] = ""
-        item["scryfall_button_visible"] = False
+        item["show_scryfall_link"] = False
         self._refresh_tile_resolution(item)
         face_count = len(list(generator.image_candidates(item["selected"])))
         if choice is not None and len(item["image_widgets"]) != max(1, face_count):
@@ -4556,6 +4705,7 @@ class DeckPrintApp:
         can_export = self.prepared and not self.adding_cards and self._has_printable_items()
         self.add_cards_button.configure(state="normal" if self._can_add_cards() else "disabled")
         self.continue_button.configure(state="normal" if can_export else "disabled")
+        self._update_copy_navigation()
         self.generate_button.configure(
             state="normal" if can_export and self.process is None else "disabled"
         )
@@ -4732,24 +4882,53 @@ class DeckPrintApp:
         state.pop("zoom_photo", None)
 
 
-    def _next_visible_edition_item(self, current: dict) -> dict | None:
+    def _adjacent_visible_edition_item(self, current: dict, *, previous=False) -> dict | None:
+        sections = self.preview_layout_sections
         found = False
-        for section in self.preview_layout_sections:
-            for _, item in section["matching"]:
-                if found and item.get("candidates") and item["quantity"] > 0:
+        for section in reversed(sections) if previous else sections:
+            entries = section["matching"]
+            for _, item in reversed(entries) if previous else entries:
+                if found and preview_can_choose_edition(item):
                     return item
                 if item is current:
                     found = True
         return None
 
-    def _apply_copy_and_next(self, _event=None) -> str:
+    def _update_copy_navigation(self) -> None:
         state = self.copy_popup_state
-        if not state:
-            return "break"
-        target = self._next_visible_edition_item(state["item"])
-        if target is None:
-            return "break"
-        self._close_copy_popup(True)
+        if not state or "apply_next" not in state:
+            return
+        item = state["item"]
+        following = self._adjacent_visible_edition_item(item)
+        previous = self._adjacent_visible_edition_item(item, previous=True)
+        state["apply_next"].configure(state="normal" if following else "disabled")
+        state["apply_previous"].configure(state="normal" if previous else "disabled")
+        printing = state["apply_print"]
+        if following is None:
+            printing.grid()
+            printing.state(["disabled"] if self.continue_button.instate(["disabled"])
+                           else ["!disabled"])
+        else:
+            printing.grid_remove()
+
+    def _apply_copy_and_next(self, _event=None) -> str:
+        return self._apply_copy_and_move()
+
+    def _apply_copy_and_move(self, *, previous=False) -> str:
+        state = self.copy_popup_state
+        if state and (target := self._adjacent_visible_edition_item(
+            state["item"], previous=previous
+        )):
+            self._close_copy_popup(True)
+            self._show_edition_item(target)
+        return "break"
+
+    def _apply_copy_and_print(self) -> None:
+        if self.continue_button.instate(["!disabled"]):
+            self._close_copy_popup(True)
+            self.continue_button.invoke()
+
+    def _show_edition_item(self, target: dict) -> None:
         x, y, width, height = target["virtual_rect"]
         inset = sum(
             self.preview_canvas.winfo_pixels(self.preview_canvas.cget(option))
@@ -4770,7 +4949,6 @@ class DeckPrintApp:
             self.preview_canvas.yview_moveto(max(0, y - heading) / self.preview_content_height)
         self._open_copy_editions(target["kind"], target["grid_index"])
         self._schedule_virtual_tile_sync()
-        return "break"
 
     def _open_copy_editions(self, kind: str, grid_index: int):
         self._hide_list_zoom()
@@ -4949,21 +5127,37 @@ class DeckPrintApp:
             popup.bind("<Configure>", lambda event: self._schedule_copy_resize(event, state))
 
         buttons = ttk.Frame(outer)
-        # Reserve the actions' height before the expanding card preview.
+        # Keep the action groups visible even at the minimum window width.
         buttons.pack(side="bottom", before=body, fill="x", pady=(8, 0))
+        buttons.columnconfigure(2, weight=1)
         self._icon_button(
             buttons, "close", text="Annuler", command=lambda: self._close_copy_popup(False)
-        ).pack(side="right", padx=(6, 0))
+        ).grid(row=1, column=4, sticky="e", padx=(6, 0))
         self._icon_button(
             buttons, "check", text="Appliquer", style="Accent.TButton",
             command=lambda: self._close_copy_popup(True)
-        ).pack(side="right")
+        ).grid(row=1, column=3, sticky="e")
+        state["apply_previous"] = self._icon_button(
+            buttons, "back", text="Carte précédente", compound="left", style="Quiet.TButton",
+            command=lambda: self._apply_copy_and_move(previous=True),
+        )
+        state["apply_previous"].action_hint_text = "Appliquer et revenir à la carte précédente"
+        state["apply_previous"].grid(row=0, column=0, sticky="w")
+        self._icon_button(
+            buttons, "remove", text="Retirer de l’impression…",
+            style="TileRemove.TButton", command=self._remove_copy_popup_copies,
+        ).grid(row=1, column=0, sticky="w")
         state["apply_next"] = self._icon_button(
             buttons, "next", text="Appliquer et passer à la carte suivante",
             command=self._apply_copy_and_next, compound="left", style="Quiet.TButton",
-            state="normal" if self._next_visible_edition_item(item) else "disabled",
         )
-        state["apply_next"].pack(side="right", padx=(0, 6))
+        state["apply_next"].grid(row=0, column=2, sticky="e", padx=(6, 0))
+        state["apply_print"] = self._icon_button(
+            buttons, "pdf", text="Passer à l’impression",
+            command=self._apply_copy_and_print, compound="left", style="Quiet.TButton",
+        )
+        state["apply_print"].grid(row=0, column=3, columnspan=2, padx=(6, 0))
+        self._update_copy_navigation()
         for sequence in ("<Control-Return>", "<Control-KP_Enter>"):
             popup.bind(sequence, self._apply_copy_and_next)
         popup.protocol("WM_DELETE_WINDOW", lambda: self._close_copy_popup(False))
@@ -5029,7 +5223,7 @@ class DeckPrintApp:
         else:
             label.pack_forget()
         link = state["details_link"]
-        if item.get("scryfall_button_visible"):
+        if item.get("show_scryfall_link"):
             link.pack(side="right")
         else:
             link.pack_forget()
@@ -5157,15 +5351,46 @@ class DeckPrintApp:
             self._refresh_copy_popup_details(self.copy_popup_state["item"])
 
     def _refresh_tile_resolution(self, item: dict) -> None:
-        if (scryfall := item.get("scryfall_button")) is not None:
-            visible = bool(item.get("scryfall_button_visible"))
-            if visible != bool(scryfall.winfo_manager()):
-                if visible:
-                    scryfall.pack(anchor="e", pady=(2, 0))
-                else:
-                    scryfall.pack_forget()
-                self._schedule_preview_tile_fit()
+        self._refresh_dpi_capsule(item)
         self._refresh_copy_popup_details(item)
+
+    def _refresh_dpi_capsule(self, item: dict) -> None:
+        capsule = item.get("dpi_capsule")
+        if capsule is None:
+            return
+        dpi, unavailable, pending = self._item_print_quality(item)
+        item["effective_dpi"] = dpi
+        colors = self.ui_colors
+        fill, foreground = colors["surface_alt"], colors["muted"]
+        hint = ""
+        if unavailable:
+            text = "DPI ?"
+            hint = "Résolution indisponible pour au moins un visuel à imprimer."
+        elif pending or dpi is None:
+            text = "… DPI"
+        elif dpi < generator.LOW_RESOLUTION_DPI:
+            text = f"{dpi:.0f} DPI !"
+            foreground = colors["warning"]
+            hint = "Résolution inférieure au seuil de 200 DPI."
+        else:
+            text = f"{dpi:.0f} DPI"
+            fill, foreground = colors["accent_soft"], colors["accent_pressed"]
+        key = text, fill, foreground, colors["surface"]
+        if getattr(capsule, "dpi_style", None) == key:
+            return
+        capsule.dpi_style = key
+        capsule.action_hint_text = hint
+        capsule.delete("all")
+        caption = capsule.create_text(0, 0, text=text, fill=foreground, font=("Segoe UI", 8))
+        left, top, right, bottom = capsule.bbox(caption)
+        width, height = right - left + 10, bottom - top + 2
+        capsule.configure(width=width, height=height, background=colors["surface"])
+        radius = height / 2
+        background = capsule.create_line(
+            radius, radius, width - radius, radius, fill=fill, width=height, capstyle="round",
+        )
+        capsule.tag_lower(background)
+        capsule.coords(caption, width / 2, height / 2)
 
     @staticmethod
     def _printing_notes(item: dict) -> list[str]:
@@ -5412,22 +5637,26 @@ class DeckPrintApp:
         self._refresh_candidate_labels(item)
         self._queue_next_candidate_dpi(item, scan_token)
 
+    def _item_print_quality(self, item: dict) -> tuple[float | None, bool, bool]:
+        cards = selected_printings(item)
+        if not cards:
+            return None, True, False
+        mode = item.get("face_mode", "both")
+        uris = {uri for card in cards for uri in print_face_uris(card, mode)}
+        known = [self.image_dpis[uri] for uri in uris if uri in self.image_dpis]
+        dpi = min((score for score in known if score is not None), default=None)
+        unavailable = not uris or None in uris or None in known
+        pending = any(uri and uri not in self.image_dpis for uri in uris)
+        return dpi, unavailable, pending
+
     def _quality_findings(self) -> tuple[list[tuple[dict, float | None, bool]], int]:
         findings = []
         pending = 0
         for item in (*self.card_items, *self.token_items):
-            cards = selected_printings(item)
-            if not cards:
-                if item.get("quantity", 0) > 0:
-                    findings.append((item, None, True))
+            if item.get("quantity", 0) <= 0:
                 continue
-            mode = item.get("face_mode", "both")
-            uris = {uri for card in cards for uri in print_face_uris(card, mode)}
-            known = [self.image_dpis[uri] for uri in uris if uri in self.image_dpis]
-            scores = [dpi for dpi in known if dpi is not None]
-            dpi = min(scores, default=None)
-            unavailable = None in uris or None in known
-            pending += int(any(uri and uri not in self.image_dpis for uri in uris))
+            dpi, unavailable, measuring = self._item_print_quality(item)
+            pending += int(measuring)
             if unavailable or (dpi is not None and dpi < generator.LOW_RESOLUTION_DPI):
                 findings.append((item, dpi, unavailable))
         return findings, pending
@@ -5466,6 +5695,8 @@ class DeckPrintApp:
             self.root.after_cancel(self.quality_job)
             self.quality_job = None
         findings, pending = self._quality_findings()
+        for item in self.preview_active_tiles.values():
+            self._refresh_dpi_capsule(item)
         low = sum(dpi is not None and dpi < generator.LOW_RESOLUTION_DPI for _, dpi, _ in findings)
         unavailable = sum(failed for _, _, failed in findings)
         parts = []
@@ -5891,14 +6122,13 @@ class DeckPrintApp:
         self._paint_preview_face(item, face_index)
         if len(item.get("preview_faces_ready", set())) >= face_count:
             face_dpis = item.get("preview_face_dpi", {}).values()
-            item["effective_dpi"] = min(face_dpis) if face_dpis else None
-            if item["effective_dpi"] is not None and item["effective_dpi"] < generator.LOW_RESOLUTION_DPI:
-                dpi = item["effective_dpi"]
+            dpi = min(face_dpis) if face_dpis else None
+            if dpi is not None and dpi < generator.LOW_RESOLUTION_DPI:
                 provider = "Scryfall" if current.get("scryfall_uri") else "Gatherer"
                 item["resolution_message"] = (
                     f"Résolution {provider} : {dpi:.0f} dpi · recherche de toutes les impressions FR/EN"
                 )
-                item["scryfall_button_visible"] = True
+                item["show_scryfall_link"] = True
                 self._refresh_tile_resolution(item)
                 item["virtual_height"] = max(
                     int(item.get("virtual_height", 0)), self._estimated_tile_height(item)
@@ -5906,6 +6136,7 @@ class DeckPrintApp:
                 if not item.get("low_res_followup_started"):
                     item["low_res_followup_started"] = True
                     self._append_log(f"[QUALITÉ] {item['name']} : {dpi:.1f} DPI depuis {provider}.")
+            self._refresh_dpi_capsule(item)
 
     def _paint_preview_face(self, item: dict, face_index: int) -> None:
         """Attach an existing thumbnail to a visible face without reprocessing its DPI."""
@@ -6231,7 +6462,7 @@ class DeckPrintApp:
                    "--pdf-path", str(pdf_path),
                    "--prepared-deck", str(prepared_path), "--selections", str(selection_path),
                    "--languages", ",".join(sorted(self.prepared_languages))]
-        if self.prepared_include_tokens:
+        if active_tokens or self.prepared_include_tokens:
             command.append("--include-tokens")
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -6459,6 +6690,7 @@ class DeckPrintApp:
                     elif cancelled:
                         self._end_progress("Génération arrêtée.", success=False)
                     else:
+                        self._set_log_expanded(True)
                         self._end_progress(
                             "Aucun PDF produit. Consulte le journal." if code == 0 else
                             f"Échec de génération (code {code}). Consulte le journal.", success=False
@@ -6471,6 +6703,7 @@ class DeckPrintApp:
                     self.process = None
                     self.last_pdf = None
                     self.prepare_button.configure(state="normal")
+                    self._set_log_expanded(True)
                     self._end_progress("Impossible de lancer le générateur. Consulte le journal.", success=False)
                     self._update_export_buttons()
                     self._append_log("ERREUR : " + value)
