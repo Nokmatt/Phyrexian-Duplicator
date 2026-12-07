@@ -18,6 +18,7 @@ import pytest
 from PIL import Image, ImageTk
 
 import gui
+from edition_gallery import EditionGallery
 from edition_picker import (
     MENU_OPACITY,
     EditionPicker,
@@ -114,17 +115,36 @@ class LocalDeck:
 
 
 def finish_dialog(state: dict[str, object], label: str) -> None:
-    window = cast(tk.Toplevel, state["window"])
-    footer = window.winfo_children()[0].winfo_children()[-1]
-    for button in footer.winfo_children():
-        if isinstance(button, ttk.Button) and button.cget("text") == label:
-            button.invoke()
+    """Cliquer le bouton qui porte ce libellé, où qu’il soit dans la fenêtre."""
+    pending: list[tk.Misc] = [cast(tk.Toplevel, state["window"])]
+    while pending:
+        widget = pending.pop()
+        if isinstance(widget, ttk.Button) and widget.cget("text") == label:
+            widget.invoke()
             return
+        pending.extend(widget.winfo_children())
     raise AssertionError(f"Bouton absent : {label}")
+
+
+def choose_edition(app: gui.DeckPrintApp, copy_index: int, index: int) -> None:
+    """Choisir l’impression ``index`` d’un exemplaire, comme un clic dans la liste."""
+    select = cast(
+        Callable[[int, int], None], dynamic_attribute(app, "_select_copy_edition")
+    )
+    select(copy_index, index)
 
 
 def popup_rows(state: dict[str, object]) -> list[dict[str, object]]:
     return cast(list[dict[str, object]], state["rows"])
+
+
+def shown(label: ttk.Label) -> str:
+    """Nom de l’image affichée par un libellé ttk."""
+    value: object = label.cget("image")
+    if isinstance(value, tuple):
+        names = cast(tuple[object, ...], value)
+        return str(names[0]) if names else ""
+    return str(value)
 
 
 def photo_size(value: object) -> tuple[int, int]:
@@ -142,7 +162,13 @@ def test_edit_dialog_uses_main_windows_monitor(tmp_path: Path) -> None:
     ):
         deck.open_dialog(app)
         work.assert_called_once_with(app.root)
-        assert geometry.call_args.args[1] == "860x700+-1230+140"
+        # Agrandie (environ 80 % de la fenêtre principale), centrée dans cet écran.
+        size, x, y = str(geometry.call_args.args[1]).replace("+-", "+ -").split("+")
+        width, height = map(int, size.split("x"))
+        assert (width, height) >= gui.DIALOG_MIN_SIZE
+        assert width <= 1200 - 24 and height <= 860 - 40
+        assert int(x) - (-1400) == (1200 - width) // 2
+        assert int(y) - 60 == (860 - height) // 2
 
 
 def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
@@ -152,10 +178,18 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
         window = cast(tk.Toplevel, state["window"])
         row = popup_rows(state)[0]
         wait_for(app.root, lambda: row.get("photo") is not None)
+        # La carte et la liste côte à côte demandent plus que l’ancien 640 × 420.
+        assert window.minsize() == gui.DIALOG_MIN_SIZE
         window.geometry("640x420")
         window.update()
-        footer = window.winfo_children()[0].winfo_children()[-1]
-        buttons = footer.winfo_children()
+        assert (window.winfo_width(), window.winfo_height()) == gui.DIALOG_MIN_SIZE
+        pending: list[tk.Misc] = [cast(ttk.Frame, state["footer"])]
+        buttons: list[ttk.Button] = []
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, ttk.Button):
+                buttons.append(widget)
+            pending.extend(widget.winfo_children())
         assert {button.cget("text") for button in buttons} == {
             "Annuler", "Appliquer", "Appliquer et passer à la carte suivante",
             "Carte précédente", "Passer à l’impression", "Retirer de l’impression…",
@@ -199,93 +233,86 @@ def test_popup_measures_both_faces_before_opening_grid_and_resizes(
         width, height = photo_size(row["photo"])
         assert height > 400 and abs(width / height - 5 / 7) < 0.01
         window = cast(tk.Toplevel, state["window"])
-        window.geometry("700x450")
+        window.geometry("800x540")
         wait_for(app.root, lambda: photo_size(row["photo"])[1] < height - 100)
         assert deck.item["candidate_dpi_errors"] == {2}
 
-        picker = cast(EditionPicker, row["choice"])
-        picker.event_generate("<ButtonPress-1>")
-        assert [r.dpi for r in picker.entries] == [
-            "300 dpi",
-            "200 dpi",
-            "DPI indisponibles",
+        # Les pastilles de la liste reprennent les états et couleurs des tuiles.
+        gallery = cast(EditionGallery, state["gallery"])
+        wait_for(app.root, lambda: gallery.entries[1].capsule.text != "… DPI")
+        assert [entry.capsule.text for entry in gallery.entries][::2] == [
+            "300 DPI",
+            "DPI ?",
         ]
-        assert picker.canvas.coords("dpi0")[1] > picker.canvas.coords("title0")[1]
-        assert picker.title_font.cget("size") - picker.dpi_font.cget("size") == 2
-        assert picker.title_font.cget("weight") == "bold"
-        fill = cast(
-            Callable[[str, str], str], dynamic_attribute(picker.canvas, "itemcget")
-        )
-        assert fill("bg0", "fill") == ("#4A3826" if dark else "#F6E9D2")
-        assert picker.canvas.cget("background") == app.ui_colors["surface"]
-        assert fill("title0", "fill") == app.ui_colors["text"]
+        assert gallery.entries[0].capsule.fill == "accent_soft"
+        assert gallery.canvas.cget("background") == app.ui_colors["surface"]
+        gallery.canvas.focus_force()
         app.root.update()
-        picker.canvas.event_generate("<Down>")
-        picker.canvas.event_generate("<Return>")
+        gallery.canvas.event_generate("<Right>")
         wait_for(app.root, lambda: row["selected_id"] == "two")
         grab = cast(Callable[[], tk.Misc], dynamic_attribute(window, "grab_current"))
         assert grab() is window
         finish_dialog(state, "Annuler")
         assert deck.item["selected"] is deck.cards[0]
-        state = deck.open_dialog(app)
-        reopened = cast(EditionPicker, popup_rows(state)[0]["choice"])
         with patch.object(dynamic_attribute(app, "preview_jobs"), "put") as worker:
-            reopened.focus_force()
+            state = deck.open_dialog(app)
             app.root.update()
-            reopened.event_generate("<F4>")
-            assert reopened.entries[1].dpi == "200 dpi"
-            worker.assert_not_called()
-            reopened.dismiss()
+            reopened = cast(EditionGallery, state["gallery"])
+            assert reopened.entries[0].capsule.text == "300 DPI"
+            # Les résolutions déjà mesurées ne relancent aucune mesure.
+            assert not [
+                call for call in worker.call_args_list
+                if call.args[0][0] == "candidate_dpi"
+            ]
         finish_dialog(state, "Annuler")
 
 
 @pytest.mark.parametrize("token", [False, True], ids=["carte", "jeton"])
-def test_zoom_tracks_hover_toggle_and_applied_copy(tmp_path: Path, token: bool) -> None:
-    """Le zoom suit le survol et applique le choix à l’exemplaire concerné."""
+def test_hover_previews_in_the_card_pane_and_choice_goes_to_the_copy(
+    tmp_path: Path, token: bool
+) -> None:
+    """Le survol d’une édition l’affiche en grand ; le choix va à l’exemplaire actif.
+
+    Remplace le zoom ×3 au survol : la grande image le rend inutile ici.
+    """
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path, token=token) as app:
         state = deck.open_dialog(app)
         assert state["single"] is False
         a, b = popup_rows(state)
-        wait_for(app.root, lambda: all(r.get("photo") for r in (a, b)))
-        label = cast(ttk.Label, b["preview"])
-        label.event_generate("<Enter>")
-
-        def zoom_matches_thumbnail() -> bool:
-            # Un redimensionnement peut remplacer la miniature : le zoom suit alors.
-            return "zoom_photo" in state and photo_size(state["zoom_photo"])[0] == (
-                photo_size(b["photo"])[0] * 3
-            )
-
-        wait_for(app.root, zoom_matches_thumbnail)
-        width, height = photo_size(b["photo"])
-        zoom_width, zoom_height = photo_size(state["zoom_photo"])
-        # Le respect des proportions de la source peut arrondir la hauteur d’un pixel.
-        assert zoom_width == width * 3
-        assert abs(zoom_height - height * 3) <= 1
-        label.event_generate("<Leave>")
-        assert "zoom_window" not in state
-
-        window = cast(tk.Toplevel, state["window"])
-        outer = window.winfo_children()[0]
-        toggle = next(
-            w for w in outer.winfo_children() if isinstance(w, ttk.Checkbutton)
+        wait_for(app.root, lambda: a.get("photo") is not None)
+        image = cast(ttk.Label, state["image"])
+        assert shown(image) == str(a["photo"])
+        hover = cast(
+            Callable[[int | None], None], dynamic_attribute(app, "_hover_copy_edition")
         )
-        label.event_generate("<Enter>")
-        assert toggle.cget("text") == "Agrandir au survol (×3)"
-        toggle.invoke()
-        assert "hover_index" not in state
-        assert not app.hover_zoom_enabled.get()
-        label.event_generate("<Enter>")
-        assert "hover_index" not in state
+        hover(1)
+        wait_for(app.root, lambda: state.get("hover_photo") is not None)
+        assert shown(image) == str(state["hover_photo"])
+        assert a["selected_id"] == "front"
+        hover(None)
+        assert shown(image) == str(a["photo"])
+        window = cast(tk.Toplevel, state["window"])
+        texts: list[str] = []
+        pending: list[tk.Misc] = [window]
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, ttk.Checkbutton):
+                texts.append(str(widget.cget("text")))
+            pending.extend(widget.winfo_children())
+        assert "Agrandir au survol (×3)" not in texts
 
-        picker = cast(EditionPicker, b["choice"])
-        picker.current(1)
-        picker.event_generate("<<ComboboxSelected>>")
+        activate = cast(Callable[[int], None], dynamic_attribute(app, "_activate_copy"))
+        activate(1)
+        assert state["active_copy"] == 1
+        gallery = cast(EditionGallery, state["gallery"])
+        gallery.choose(1)
+        assert [a["selected_id"], b["selected_id"]] == ["front", "two"]
+        wait_for(app.root, lambda: b.get("photo") is not None)
+        assert shown(image) == str(b["photo"])
         finish_dialog(state, "Appliquer")
         assert deck.item["copy_printing_ids"] == ["front", "two"]
         second = deck.open_dialog(app)
-        assert not app.hover_zoom_enabled.get()
         assert popup_rows(second)[1]["selected_id"] == "two"
         finish_dialog(second, "Annuler")
 
@@ -300,18 +327,22 @@ def test_arrows_browse_only_the_current_copy_and_follow_the_picker(
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
         rows = popup_rows(state)
-        row = rows[-1]
-        previous = cast(ttk.Button, row["previous_edition"])
-        following = cast(ttk.Button, row["next_edition"])
-        picker = cast(EditionPicker, row["choice"])
+        last = len(rows) - 1
+        activate = cast(Callable[[int], None], dynamic_attribute(app, "_activate_copy"))
+        activate(last)
+        row = rows[last]
+        previous = cast(ttk.Button, state["previous_edition"])
+        following = cast(ttk.Button, state["next_edition"])
+        choice = cast(gui.CopyChoice, row["choice"])
         wait_for(app.root, lambda: row.get("photo") is not None)
         assert previous.winfo_viewable() and following.winfo_viewable()
         assert previous.instate(["disabled"])
         assert following.instate(["!disabled"])
 
         following.invoke()
-        assert picker.current() == 1
+        assert choice.current() == 1
         assert row["selected_id"] == "two"
+        assert cast(EditionGallery, state["gallery"]).selected == 1
         assert following.instate(["disabled"])
         assert previous.instate(["!disabled"])
         wait_for(app.root, lambda: row.get("photo") is not None)
@@ -319,8 +350,7 @@ def test_arrows_browse_only_the_current_copy_and_follow_the_picker(
         if quantity == 2:
             assert rows[0]["selected_id"] == "front"
 
-        picker.current(0)
-        picker.event_generate("<<ComboboxSelected>>")
+        choose_edition(app, last, 0)
         assert previous.instate(["disabled"])
         assert following.instate(["!disabled"])
         following.invoke()
@@ -332,8 +362,8 @@ def test_arrows_browse_only_the_current_copy_and_follow_the_picker(
         assert deck.item["copy_printing_ids"] == ["front"] * (quantity - 1) + ["two"]
 
 
-def test_scrolled_token_menu_keeps_position_as_measurements_arrive(tmp_path: Path):
-    """Une liste ouverte conserve son défilement et son choix durant les mesures."""
+def test_scrolled_edition_list_keeps_position_as_measurements_arrive(tmp_path: Path):
+    """La liste défilée conserve sa position et le choix durant les mesures."""
     deck = LocalDeck(tmp_path, 2)
     # Réutiliser l'image locale de la première édition pour quinze autres éditions.
     deck.cards.extend(dict(deck.cards[0], id=f"other-{i}") for i in range(15))
@@ -342,18 +372,18 @@ def test_scrolled_token_menu_keeps_position_as_measurements_arrive(tmp_path: Pat
         patch.object(app, "_queue_next_candidate_dpi"),
     ):
         state = deck.open_dialog(app)
-        picker = cast(EditionPicker, popup_rows(state)[1]["choice"])
-        app.root.update_idletasks()
-        picker.event_generate("<ButtonPress-1>")
+        gallery = cast(EditionGallery, state["gallery"])
         app.root.update()
-        picker.canvas.event_generate("<MouseWheel>", delta=-480)
+        gallery.canvas.event_generate("<MouseWheel>", delta=-480)
+        app.root.update()
         scroll_position = cast(
-            Callable[[], tuple[float, float]], dynamic_attribute(picker.canvas, "yview")
+            Callable[[], tuple[float, float]],
+            dynamic_attribute(gallery.canvas, "yview"),
         )
         scrolled = scroll_position()[0]
         assert scrolled > 0
         # Injecter un résultat après le scroll, indépendamment de la vitesse du disque.
-        assert picker.entries[-1].dpi == "Mesure en cours…"
+        assert gallery.entries[-1].capsule.text == "… DPI"
         events = cast(queue.Queue[tuple[str, object]], dynamic_attribute(app, "events"))
         events.put(
             (
@@ -368,17 +398,9 @@ def test_scrolled_token_menu_keeps_position_as_measurements_arrive(tmp_path: Pat
                 ),
             )
         )
-        wait_for(app.root, lambda: picker.entries[-1].dpi == "300 dpi")
+        wait_for(app.root, lambda: gallery.entries[-1].capsule.text == "300 DPI")
         assert scroll_position()[0] == scrolled
-        assert picker.current() == 0
-        # Les lignes sorties de la fenêtre sont libérées pendant le défilement.
-        visible_row = int(picker.canvas.canvasy(0) // picker.row_height)
-        assert (
-            picker.canvas.coords(f"dpi{visible_row}")[0]
-            > picker.canvas.coords(f"title{visible_row}")[0]
-        )
-        picker.canvas.event_generate("<Escape>")
-        assert picker.menu is None
+        assert cast(gui.CopyChoice, popup_rows(state)[1]["choice"]).current() == 0
         finish_dialog(state, "Annuler")
 
 
@@ -395,60 +417,48 @@ def test_popup_geometry_uses_the_fields_monitor_and_available_height() -> None:
 
 
 def test_edition_menu_stays_above_owner_until_mouse_selection(tmp_path: Path) -> None:
-    """Une liste visible reçoit un clic complet et rend le grab à son propriétaire."""
+    """Le menu d’une tuile reçoit un clic complet et ne garde pas la saisie."""
     deck = LocalDeck(tmp_path, 2)
     deck.cards.extend(dict(deck.cards[0], id=f"copy-{i}") for i in range(497))
     with deck.visible(tmp_path) as app:
-        state = deck.open_dialog(app)
-        row = popup_rows(state)[0]
-        dialog_picker = cast(EditionPicker, row["choice"])
-        owner = cast(tk.Toplevel, state["window"])
-
-        def select_with_mouse(picker: EditionPicker) -> None:
-            app.root.update()
-            picker.event_generate("<ButtonPress-1>", x=12, y=8)
-            picker.event_generate("<ButtonRelease-1>", x=12, y=8)
-            app.root.update()
-            menu = picker.menu
-            assert menu is not None and menu.winfo_viewable()
-            assert (
-                str(
-                    app.root.tk.call(
-                        "wm",
-                        "stackorder",
-                        str(menu),
-                        "isabove",
-                        str(picker.winfo_toplevel()),
-                    )
+        picker = cast(EditionPicker, deck.item["choice_widget"])
+        app.root.update()
+        picker.event_generate("<ButtonPress-1>", x=12, y=8)
+        picker.event_generate("<ButtonRelease-1>", x=12, y=8)
+        app.root.update()
+        menu = picker.menu
+        assert menu is not None and menu.winfo_viewable()
+        assert (
+            str(
+                app.root.tk.call(
+                    "wm",
+                    "stackorder",
+                    str(menu),
+                    "isabove",
+                    str(picker.winfo_toplevel()),
                 )
-                == "1"
             )
-            # Une seule page de huit lignes est rendue, même avec 500 éditions.
-            assert picker.canvas.coords("title1")
-            assert not picker.canvas.coords("title499")
-            y = picker.row_height + 10
-            picker.canvas.event_generate("<ButtonPress-1>", x=10, y=y)
-            picker.canvas.event_generate("<ButtonRelease-1>", x=10, y=y)
-            assert picker.menu is None
-            assert picker.current() == 1
-
-        select_with_mouse(dialog_picker)
-        assert row["selected_id"] == "two"
+            == "1"
+        )
+        # Une seule page de huit lignes est rendue, même avec 500 éditions.
+        assert picker.canvas.coords("title1")
+        assert not picker.canvas.coords("title499")
+        y = picker.row_height + 10
+        picker.canvas.event_generate("<ButtonPress-1>", x=10, y=y)
+        picker.canvas.event_generate("<ButtonRelease-1>", x=10, y=y)
+        assert picker.menu is None
+        assert picker.current() == 1
         grab = cast(
             Callable[[], tk.Misc | None], dynamic_attribute(app.root, "grab_current")
         )
-        assert grab() is owner
-        finish_dialog(state, "Appliquer")
         assert grab() is None
-        assert deck.item["selected"] is deck.cards[1]
+        wait_for(app.root, lambda: deck.item["selected"] is deck.cards[1])
 
 
 def test_edition_menu_releases_input_if_opening_fails(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
-        state = deck.open_dialog(app)
-        owner = cast(tk.Toplevel, state["window"])
-        picker = cast(EditionPicker, popup_rows(state)[0]["choice"])
+        picker = cast(EditionPicker, deck.item["choice_widget"])
         app.root.update()
         with (
             patch.object(picker, "on_open", side_effect=tk.TclError("Test")),
@@ -459,16 +469,15 @@ def test_edition_menu_releases_input_if_opening_fails(tmp_path: Path) -> None:
         grab = cast(
             Callable[[], tk.Misc | None], dynamic_attribute(app.root, "grab_current")
         )
-        assert grab() is owner
+        assert grab() is None
         assert app.open_variant_choice is None
         assert picker.post() == "break"
         picker.dismiss()
-        finish_dialog(state, "Annuler")
 
 
 def open_picker(app: gui.DeckPrintApp, deck: LocalDeck) -> EditionPicker:
-    """Ouvrir la liste dans la fenêtre de choix de l’édition."""
-    picker = cast(EditionPicker, popup_rows(deck.open_dialog(app))[0]["choice"])
+    """Ouvrir la liste d’éditions d’une tuile (la fenêtre a sa propre galerie)."""
+    picker = cast(EditionPicker, deck.item["choice_widget"])
     app.root.update()
     picker.event_generate("<ButtonPress-1>")
     app.root.update()
@@ -636,6 +645,24 @@ def test_filtered_menu_and_preparation_arrows_use_original_indices(
         assert tile_selection.neighbor(1) is None
 
 
+def checkbuttons(state: dict[str, object]) -> dict[str, ttk.Checkbutton]:
+    """Cases à cocher de la fenêtre, par libellé, où qu’elles soient."""
+    found: dict[str, ttk.Checkbutton] = {}
+    pending: list[tk.Misc] = [cast(tk.Toplevel, state["window"])]
+    while pending:
+        widget = pending.pop()
+        if isinstance(widget, ttk.Checkbutton):
+            found[str(widget.cget("text"))] = widget
+        pending.extend(widget.winfo_children())
+    return found
+
+
+def gallery_ids(state: dict[str, object], deck: LocalDeck) -> list[str]:
+    """Impressions que la liste de la fenêtre affiche, dans l’ordre."""
+    gallery = cast(EditionGallery, state["gallery"])
+    return [str(deck.cards[entry.candidate]["id"]) for entry in gallery.entries]
+
+
 @pytest.mark.parametrize("quantity", [1, 2])
 def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> None:
     deck = LocalDeck(tmp_path, quantity)
@@ -643,15 +670,7 @@ def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> 
     deck.cards[2]["finishes"] = ["foil"]
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
-        window = cast(tk.Toplevel, state["window"])
-        outer = window.winfo_children()[0]
-        controls = {
-            button.cget("text"): button
-            for frame in outer.winfo_children()
-            for button in frame.winfo_children()
-            if isinstance(button, ttk.Checkbutton)
-        }
-        picker = cast(EditionPicker, popup_rows(state)[0]["choice"])
+        controls = checkbuttons(state)
         deck.item["candidate_dpis"] = {0: 199, 1: 200}
         for label, expected in (
             ("Foil", ["broken"]),
@@ -662,7 +681,10 @@ def test_popup_filter_union_and_inclusive_dpi(tmp_path: Path, quantity: int) -> 
             ("200 DPI ou plus", ["front", "two", "broken"]),
         ):
             controls[label].invoke()
-            assert [row.printing_id for row in picker.filtered_rows()] == expected
+            assert gallery_ids(state, deck) == expected
+            count = cast(ttk.Label, state["count"]).cget("text")
+            plural = "1 édition" if len(expected) == 1 else f"{len(expected)} éditions"
+            assert count == plural
 
 
 @pytest.mark.parametrize("quantity", [1, 2])
@@ -673,14 +695,7 @@ def test_language_choices_filter_grid_arrows_and_dialog(
     with deck.visible(tmp_path) as app:
         grid_picker = cast(EditionPicker, deck.item["choice_widget"])
         state = deck.open_dialog(app)
-        popup_picker = cast(EditionPicker, popup_rows(state)[0]["choice"])
-        outer = cast(tk.Toplevel, state["window"]).winfo_children()[0]
-        controls = {
-            button.cget("text"): button
-            for frame in outer.winfo_children()
-            for button in frame.winfo_children()
-            if isinstance(button, ttk.Checkbutton)
-        }
+        controls = checkbuttons(state)
         for label, expected in (
             ("EN", ["front"]),
             ("FR", ["front", "two", "broken"]),
@@ -688,60 +703,53 @@ def test_language_choices_filter_grid_arrows_and_dialog(
             ("FR", ["front", "two", "broken"]),
         ):
             controls[label].invoke()
-            for picker in (grid_picker, popup_picker):
-                visible = [entry.printing_id for entry in picker.filtered_rows()]
-                assert visible == expected
-                assert picker.current() == 0
+            rows = grid_picker.filtered_rows()
+            assert [entry.printing_id for entry in rows] == expected
+            assert grid_picker.current() == 0
+            assert gallery_ids(state, deck) == expected
+            assert all(
+                cast(gui.CopyChoice, row["choice"]).current() == 0
+                for row in popup_rows(state)
+            )
         assert deck.item["selected"] is deck.cards[0]
         assert app.language_fr.get() and app.language_en.get()
 
 
-def test_multi_resize_stable_preview_and_replacing_detail(tmp_path: Path) -> None:
+def test_large_image_follows_resize_and_the_copy_being_edited(tmp_path: Path) -> None:
+    """La grande carte suit la taille du panneau et l’exemplaire choisi."""
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
         first, second = popup_rows(state)
-        wait_for(app.root, lambda: all(row.get("photo") for row in (first, second)))
+        wait_for(app.root, lambda: first.get("photo") is not None)
+        assert second.get("photo") is None  # Seul l’exemplaire affiché est rendu.
         window = cast(tk.Toplevel, state["window"])
-        window.geometry("1100x850")
-        wait_for(app.root, lambda: photo_size(second["photo"])[0] > 115)
-        label = cast(ttk.Label, second["preview"])
-        height = label.winfo_height()
-        previous = cast(ttk.Button, second["next_edition"])
-        previous.invoke()
-        assert second["photo"] is not None
-        assert label.winfo_height() == height
-        label.event_generate("<Button-1>")
-        wait_for(app.root, lambda: state.get("detail_photo") is not None)
-        assert state["detail_index"] == 1
-        panel = cast(tk.Canvas, state["detail_canvas"])
-        old_photo = state["detail_photo"]
-        cast(ttk.Label, first["preview"]).event_generate("<Button-1>")
-        wait_for(
-            app.root,
-            lambda: (
-                state.get("detail_photo") is not None
-                and state["detail_photo"] is not old_photo
-            ),
-        )
-        assert state["detail_canvas"] is panel
-        assert state["detail_index"] == 0
-        width, height = photo_size(state["detail_photo"])
-        assert photo_size(first["photo"])[0] < width <= panel.winfo_width()
-        assert height <= panel.winfo_height()
+        image = cast(ttk.Label, state["image"])
+        window.geometry("1400x950")
+        wait_for(app.root, lambda: photo_size(first["photo"])[1] > 600)
+        width, height = photo_size(first["photo"])
+        assert width <= image.winfo_width() and height <= image.winfo_height()
         assert abs(width / height - 5 / 7) < 0.01
-        assert panel.master.winfo_children() == [panel]
 
-        window.geometry("760x480")
+        activate = cast(Callable[[int], None], dynamic_attribute(app, "_activate_copy"))
+        activate(1)
+        cast(ttk.Button, state["next_edition"]).invoke()
+        assert [first["selected_id"], second["selected_id"]] == ["front", "two"]
+        wait_for(app.root, lambda: second.get("photo") is not None)
+        assert shown(image) == str(second["photo"])
+        assert photo_size(second["photo"])[0] > photo_size(second["photo"])[1]
+
+        window.geometry(f"{gui.DIALOG_MIN_SIZE[0]}x{gui.DIALOG_MIN_SIZE[1]}")
         wait_for(
             app.root,
             lambda: (
-                state.get("detail_photo") is not None
-                and photo_size(state["detail_photo"])[1] < height
-                and photo_size(state["detail_photo"])[0] <= panel.winfo_width() - 16
-                and photo_size(state["detail_photo"])[1] <= panel.winfo_height() - 16
+                second.get("photo") is not None
+                and photo_size(second["photo"])[0] <= image.winfo_width()
+                and photo_size(second["photo"])[1] <= image.winfo_height()
+                and shown(image) == str(second["photo"])
             ),
         )
+        finish_dialog(state, "Annuler")
 
 
 @pytest.mark.parametrize("quantity", [1, 2])
@@ -829,9 +837,7 @@ def test_choose_edition_window_shows_both_faces(tmp_path: Path) -> None:
         width, height = photo_size(row["photo"])
         assert width < height  # Une seule face pour l’édition « front ».
 
-        picker = cast(EditionPicker, row["choice"])
-        picker.current(1)
-        picker.event_generate("<<ComboboxSelected>>")
+        choose_edition(app, 0, 1)
         wait_for(
             app.root,
             lambda: (
