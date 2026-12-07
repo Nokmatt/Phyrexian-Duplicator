@@ -5022,6 +5022,21 @@ class DeckPrintApp:
                 self._queue_copy_popup_preview(0)
         state["resize_job"] = self.root.after(80, resize)
 
+    def _copy_popup_indices(self) -> list[int]:
+        """Candidate indices the open edition window offers with its filters."""
+        state = self.copy_popup_state
+        if state is None:
+            return []
+        return self._extension_indices(state["item"], state["extension"])
+
+    def _select_copy_edition(self, copy_index: int, index: int) -> None:
+        """Choose the printing ``index`` for one copy in the open edition window."""
+        state = self.copy_popup_state
+        if state is None or not 0 <= copy_index < len(state["rows"]):
+            return
+        state["rows"][copy_index]["choice"].current(index)
+        self._queue_copy_popup_preview(copy_index)
+
     def _step_copy_popup_edition(self, row_index: int, delta: int) -> None:
         state = self.copy_popup_state
         if state is None:
