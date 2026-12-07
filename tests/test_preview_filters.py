@@ -170,45 +170,62 @@ def test_preparation_and_pdf_durations_remain_visible() -> None:
         assert app.progress_clock.get() == "Préparation 1 min 17 s · PDF 0 min 08 s"
 
 
-def test_search_panel_can_fold_without_resetting_the_filters() -> None:
+def test_filter_panel_can_fold_without_resetting_the_filters() -> None:
+    """Le panneau de filtres se replie sans perdre les filtres actifs.
+
+    En-tête compact : la recherche reste toujours visible dans la barre d’outils,
+    seuls les filtres secondaires se replient (ils se repliaient avec elle avant).
+    """
     with _hidden_app() as app:
         cards = _virtual_items(2)
         _make_card(cards[1], "Artefact de test", "Artifact")
         _install_virtual_items(app, cards)
+        app.filters_toggle_button.invoke()
+        assert app.preview_filter_panel.winfo_manager() == "grid"
         app.preview_type_buttons["Artefacts"].invoke()
         _search(app, "Artefact")
         assert _visible_items(app) == {id(cards[1])}
 
-        app.preview_search_toggle.invoke()
-        assert not app.preview_search_bar.winfo_manager()
-        assert (
-            app.preview_search_toggle.cget("text")
-            == "Afficher la recherche et les filtres"
-        )
+        app.filters_toggle_button.invoke()
+        assert not app.preview_filter_panel.winfo_manager()
+        assert app.preview_search_entry.winfo_manager() == "grid"
         assert _visible_items(app) == {id(cards[1])}
 
-        app.preview_search_toggle.invoke()
-        assert app.preview_search_bar.winfo_manager() == "grid"
+        app.filters_toggle_button.invoke()
+        assert app.preview_filter_panel.winfo_manager() == "grid"
         assert app.preview_search_text.get() == "Artefact"
         assert app.preview_type_buttons["Artefacts"].instate(["selected"])
         assert _visible_items(app) == {id(cards[1])}
 
 
-def test_action_icon_changes_with_the_search_panel() -> None:
-    """L’icône et son libellé d’infobulle suivent le repli du bloc."""
+def test_filters_button_icon_badge_and_folded_summary() -> None:
+    """L’icône, le badge et le résumé suivent les filtres, panneau replié ou non."""
     with _hidden_app() as app:
-        action = app.preview_search_toggle
-        assert str(action.cget("compound")) == "image"
+        _install_virtual_items(app, _virtual_items(2))
+        action = app.filters_toggle_button
         assert "DeckAction" in action.bindtags()
-        expanded = str(action.cget("image"))
-        assert expanded
+        assert not app.filters_expanded and not app.preview_filter_panel.winfo_manager()
+        assert action.cget("text") == "Filtres"
+        folded = str(action.cget("image"))
+
+        app.edition_filters[1].set(True)
+        app.edition_languages["en"].set(False)
+        assert action.cget("text") == "Filtres (2)"
+        assert app.filters_summary.cget("text") == "Foil · Éditions FR"
+        assert dynamic_attribute(action, "action_hint_text") == (
+            "Afficher les filtres · Foil · Éditions FR"
+        )
 
         action.invoke()
-        assert str(action.cget("image")) != expanded
-        assert action.cget("text") == "Afficher la recherche et les filtres"
-        action.invoke()
-        assert str(action.cget("image")) == expanded
-        assert action.cget("text") == "Masquer la recherche et les filtres"
+        assert app.filters_expanded and str(action.cget("image")) != folded
+        assert app.filters_summary.cget("text") == ""
+        app.preview_type_buttons["Créatures"].invoke()
+        assert action.cget("text") == "Filtres (3)"
+
+        app.preview_all_types.invoke()
+        app.edition_filters[1].set(False)
+        app.edition_languages["en"].set(True)
+        assert action.cget("text") == "Filtres"
 
 
 def test_preview_starts_with_six_columns_and_switches_using_the_segments() -> None:
@@ -281,7 +298,9 @@ def test_preview_summary_stays_visible_and_counts_printable_copies() -> None:
         tokens = _virtual_items(1, kind="token")
         tokens[0]["quantity"] = 3
         _install_virtual_items(app, cards, tokens)
-        assert app.preview_summary.winfo_manager() == "grid"
+        # Les statistiques sont désormais dans le titre du cadre d’aperçu
+        # (en-tête compact) : elles y restent visibles sans occuper une ligne.
+        assert app.preview_summary.winfo_manager() == "pack"
         assert app.preview_summary.cget("text") == (
             "5 cartes hors jetons · 8 avec jetons · 1 carte différente"
         )

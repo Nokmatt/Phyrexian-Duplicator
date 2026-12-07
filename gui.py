@@ -53,6 +53,9 @@ PREVIEW_DIR = CACHE_DIR / "previews"
 # Full-size card images the generator downloads for the PDF.
 IMAGES_DIR = CACHE_DIR.parent / "images"
 UI_EVENT_BUDGET_MS = 8.0
+SETTINGS_TITLE = "Paramètres de la prochaine préparation"
+# Longest active-filter summary shown beside « Filtres »; the hint keeps the rest.
+FILTERS_SUMMARY_CHARS = 48
 PREVIEW_TILE_BIND_BUDGET_MS = 6.0
 PREVIEW_PHOTO_CACHE_SIZE = 96
 PREVIEW_WHEEL_FRAME_MS = 12
@@ -461,6 +464,8 @@ ACTION_ICON_STROKES = {
     "card": (((4, 1), (12, 1), (12, 15), (4, 15), (4, 1)), ((6, 6), (10, 6)), ((6, 10), (10, 10))),
     # Phyrexian mana symbol: a circle crossed by a vertical bar.
     "phyrexian": (_circle_stroke(8, 8, 5), ((8, 1), (8, 15))),
+    "save": (((2, 2), (12, 2), (14, 4), (14, 14), (2, 14), (2, 2)),
+             ((5, 2), (5, 6), (11, 6), (11, 2)), ((5, 14), (5, 9), (11, 9), (11, 14))),
     # Light/dark switch: the sun offers the light mode, the crescent the dark one.
     "sun": (_circle_stroke(8, 8, 3, steps=12), ((8, 1), (8, 3)), ((8, 13), (8, 15)),
             ((1, 8), (3, 8)), ((13, 8), (15, 8)), ((3, 3), (4, 4)), ((12, 12), (13, 13)),
@@ -1049,6 +1054,9 @@ class DeckPrintApp:
         for event in ("<Leave>", "<FocusOut>", "<ButtonPress>", "<Unmap>", "<Destroy>"):
             self.root.bind_class("DeckAction", event, self._hide_action_hint)
 
+        # Folded until opened; the choice is kept for the rest of the session.
+        self.filters_expanded = False
+        self.preview_toolbar_wrapped = False
         self._build()
         for _ in range(PREVIEW_WORKERS):
             threading.Thread(target=self._preview_worker, daemon=True).start()
@@ -1211,6 +1219,10 @@ class DeckPrintApp:
         )
         style.configure(
             "TLabelframe.Label", background=colors["surface"],
+            foreground=colors["accent"], font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "PreviewTitle.TLabel", background=colors["surface"],
             foreground=colors["accent"], font=("Segoe UI", 10, "bold"),
         )
         style.configure(
@@ -1791,41 +1803,51 @@ class DeckPrintApp:
         source_section.columnconfigure(0, weight=1)
         source_heading = ttk.Frame(source_section, style="App.TFrame")
         source_heading.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        ttk.Label(
-            source_heading, text="Paramètres de la prochaine préparation", style="SectionTitle.TLabel"
-        ).pack(side="left")
+        source_heading.columnconfigure(0, weight=1)
+        # Expanded: section title. Folded: one-line summary of the next preparation.
+        self.settings_title = ttk.Label(
+            source_heading, text=SETTINGS_TITLE, style="SectionTitle.TLabel"
+        )
+        self.settings_title.grid(row=0, column=0, sticky="w")
+        settings_actions = ttk.Frame(source_heading, style="App.TFrame")
+        settings_actions.grid(row=0, column=1, sticky="e")
+        self.clear_cache_button = self._icon_button(
+            settings_actions, "remove", text="Supprimer le cache", command=self._clear_cache,
+            style="Quiet.TButton",
+        )
+        self.save_deck_button = self._icon_button(
+            settings_actions, "save", text="Enregistrer le deck", command=self._export_session,
+            style="Quiet.TButton",
+        )
+        self.open_deck_button = self._icon_button(
+            settings_actions, "folder-open", text="Ouvrir un deck", command=self._browse_session,
+            style="Quiet.TButton",
+        )
         self.settings_toggle_button = self._icon_button(
-            source_heading, "up",
+            settings_actions, "up",
             text="Masquer les paramètres",
             style="Quiet.TButton",
             command=lambda: self._set_settings_expanded(not self.settings_content.winfo_manager()),
         )
-        self.settings_toggle_button.pack(side="right")
-        ttk.Button(source_heading, text="Ouvrir un deck", command=self._browse_session).pack(
-            side="right", padx=(0, 6),
-        )
-        ttk.Button(source_heading, text="Enregistrer le deck", command=self._export_session).pack(
-            side="right", padx=(0, 6),
-        )
-        self.clear_cache_button = self._icon_button(
-            source_heading, "remove", text="Supprimer le cache", command=self._clear_cache,
-            style="Quiet.TButton", compound="left",
-        )
-        self.clear_cache_button.pack(side="right", padx=(0, 6))
+        for column, button in enumerate((
+            self.clear_cache_button, self.save_deck_button, self.open_deck_button,
+            self.settings_toggle_button,
+        )):
+            button.grid(row=0, column=column, padx=(0 if column == 0 else 4, 0))
         self.settings_content = ttk.Frame(source_section, style="App.TFrame")
         self.settings_content.grid(row=1, column=0, sticky="ew")
         self.settings_content.columnconfigure(0, weight=1)
-        source_fields = ttk.Frame(self.settings_content, padding=12, style="Section.TFrame")
-        source_fields.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        source_fields = ttk.Frame(self.settings_content, padding=(10, 8), style="Section.TFrame")
+        source_fields.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         source_fields.columnconfigure(0, weight=1)
         choices = ttk.Frame(source_fields, style="Surface.TFrame")
-        choices.grid(row=0, column=0, sticky="w", pady=(0, 6))
+        choices.grid(row=0, column=0, sticky="w", pady=(0, 4))
         ttk.Radiobutton(choices, text="Decklist à coller", value="decklist", variable=self.mode,
                         command=self._switch_source).pack(side="left", padx=(0, 18))
         ttk.Radiobutton(choices, text="URL Moxfield publique", value="moxfield", variable=self.mode,
                         command=self._switch_source).pack(side="left")
         self.deck_text = tk.Text(
-            source_fields, height=6, wrap="none", undo=True, font=("Consolas", 10),
+            source_fields, height=5, wrap="none", undo=True, font=("Consolas", 10),
             background=self.ui_colors["surface"], foreground=self.ui_colors["text"],
             insertbackground=self.ui_colors["accent"],
             selectbackground=self.ui_colors["accent_soft"],
@@ -1846,7 +1868,7 @@ class DeckPrintApp:
         self.url_entry.grid_remove()
 
         options = ttk.Frame(self.settings_content, style="Options.TFrame")
-        options.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        options.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         ttk.Checkbutton(
             options, text="Prévisualiser et inclure les tokens associés",
             variable=self.include_tokens,
@@ -1865,54 +1887,81 @@ class DeckPrintApp:
             style="Compact.Accent.TButton", compound="left",
         )
         self.prepare_button.pack(side="right")
+        for variable in (self.mode, self.include_tokens, self.language_fr, self.language_en):
+            variable.trace_add("write", lambda *_args: self._refresh_settings_title())
 
-        preview_frame = ttk.LabelFrame(
-            self.prep_tab, text="Aperçu des cartes et des impressions",
-            padding=8, style="TLabelframe",
-        )
+        preview_frame = ttk.LabelFrame(self.prep_tab, padding=(6, 2, 6, 6), style="TLabelframe")
         preview_frame.grid(row=1, column=0, sticky="nsew")
         preview_frame.rowconfigure(2, weight=1)
         preview_frame.columnconfigure(0, weight=1)
-        preview_toolbar = ttk.Frame(preview_frame, style="Surface.TFrame")
-        preview_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        # The frame's title line also carries the deck statistics and the
+        # background edition activity, instead of two rows of their own.
+        preview_heading = ttk.Frame(preview_frame, style="Surface.TFrame")
+        ttk.Label(
+            preview_heading, text="Aperçu des cartes et des impressions",
+            style="PreviewTitle.TLabel",
+        ).pack(side="left")
         self.preview_summary = ttk.Label(
-            preview_toolbar, text="Aucun deck préparé.", style="SurfaceMuted.TLabel"
+            preview_heading, text="Aucun deck préparé.", style="SurfaceMuted.TLabel"
         )
-        self.preview_summary.grid(row=1, column=0, columnspan=4, sticky="w", pady=(5, 0))
-        self.preview_search_toggle = self._icon_button(
-            preview_toolbar, "filters-open", text="Masquer la recherche et les filtres", style="Quiet.TButton",
-            command=lambda: self._set_preview_search_expanded(
-                not self.preview_search_bar.winfo_manager()
-            ),
-        )
-        self.preview_search_toggle.grid(row=0, column=0, sticky="w")
+        self.preview_summary.pack(side="left", padx=(12, 0))
+        self.edition_activity = tk.StringVar(value="")
+        ttk.Label(
+            preview_heading, textvariable=self.edition_activity, style="SurfaceMuted.TLabel"
+        ).pack(side="left", padx=(12, 0))
+        preview_frame.configure(labelwidget=preview_heading)
+
+        self.preview_toolbar = preview_toolbar = ttk.Frame(preview_frame, style="Surface.TFrame")
+        preview_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(2, 6))
         preview_toolbar.columnconfigure(2, weight=1)
         self.add_cards_button = self._icon_button(
             preview_toolbar, "plus", text="Ajouter des cartes", style="Quiet.TButton",
             command=self._open_add_cards, state="disabled", compound="left",
         )
-        self.add_cards_button.grid(row=0, column=2, sticky="w", padx=(8, 0))
-        self.preview_search_bar = search_bar = ttk.Frame(preview_frame, style="Surface.TFrame")
-        search_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.add_cards_button.grid(row=0, column=0, sticky="w")
+        self.preview_review_exit = self._icon_button(
+            preview_toolbar, "back", text="Quitter la vue qualité",
+            command=self._leave_preview_review, style="Quiet.TButton",
+        )
+        self.preview_review_exit.grid(row=0, column=1, sticky="w", padx=(6, 0))
+        self.preview_review_exit.grid_remove()
+        search_bar = ttk.Frame(preview_toolbar, style="Surface.TFrame")
+        search_bar.grid(row=0, column=2, sticky="ew", padx=(10, 0))
         search_bar.columnconfigure(1, weight=1)
-        ttk.Label(
-            search_bar, text="Rechercher parmi les visuels :", style="SurfaceMuted.TLabel"
-        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(search_bar, text="Rechercher :", style="SurfaceMuted.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 6)
+        )
         self.preview_search_entry = ttk.Entry(
-            search_bar, textvariable=self.preview_search_text
+            search_bar, textvariable=self.preview_search_text, width=16
         )
         self.preview_search_entry.grid(row=0, column=1, sticky="ew")
         self.preview_search_result = tk.StringVar(value="Aucun visuel chargé")
         ttk.Label(
             search_bar, textvariable=self.preview_search_result, style="SurfaceMuted.TLabel"
-        ).grid(row=0, column=2, sticky="e", padx=(10, 8))
+        ).grid(row=0, column=2, sticky="e", padx=(8, 4))
         self.preview_search_clear = self._icon_button(
-            search_bar, "close", text="Effacer", style="Quiet.TButton",
+            search_bar, "close", text="Effacer la recherche", style="Quiet.TButton",
             command=lambda: self.preview_search_text.set(""),
         )
         self.preview_search_clear.grid(row=0, column=3, sticky="e")
-        display_controls = ttk.Frame(preview_toolbar, style="Surface.TFrame")
-        display_controls.grid(row=0, column=3, sticky="e")
+        filters_control = ttk.Frame(preview_toolbar, style="Surface.TFrame")
+        filters_control.grid(row=0, column=3, sticky="w", padx=(10, 0))
+        self.filters_toggle_button = self._icon_button(
+            filters_control, "filters-closed", text="Filtres", style="Quiet.TButton",
+            compound="left", command=lambda: self._set_filters_expanded(
+                not self.preview_filter_panel.winfo_manager()
+            ),
+        )
+        self.filters_toggle_button.pack(side="left")
+        # Active filters stay readable when the panel is folded.
+        self.filters_summary = ttk.Label(
+            filters_control, text="", style="SurfaceMuted.TLabel"
+        )
+        self.filters_summary.pack(side="left", padx=(6, 0))
+        self.preview_display_controls = display_controls = ttk.Frame(
+            preview_toolbar, style="Surface.TFrame"
+        )
+        display_controls.grid(row=0, column=4, sticky="e", padx=(10, 0))
         ttk.Label(display_controls, text="Affichage :", style="SurfaceMuted.TLabel").pack(
             side="left", padx=(0, 7)
         )
@@ -1943,16 +1992,14 @@ class DeckPrintApp:
             display_controls, text="Agrandir au survol", variable=self.hover_zoom_enabled,
             command=self._hide_list_zoom,
         )
-        format_bar = ttk.Frame(search_bar, style="Surface.TFrame")
-        format_bar.grid(row=2, column=0, columnspan=5, sticky="w")
-        self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
-        self.edition_languages = {
-            lang: tk.BooleanVar(master=self.root, value=True) for lang in ("fr", "en")
-        }
-        self._add_edition_filters(format_bar)
-        self.extension_picker = self._extension_picker(format_bar, self._apply_deck_extension)
-        self.preview_filters = ttk.Frame(search_bar, style="Preview.TFrame", padding=(7, 4))
-        self.preview_filters.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(5, 0))
+        preview_toolbar.bind("<Configure>", self._layout_preview_toolbar)
+
+        # Secondary filters: folded by default, opened with « Filtres ».
+        self.preview_filter_panel = filter_panel = ttk.Frame(preview_frame, style="Surface.TFrame")
+        filter_panel.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        filter_panel.columnconfigure(0, weight=1)
+        self.preview_filters = ttk.Frame(filter_panel, style="Preview.TFrame", padding=(7, 4))
+        self.preview_filters.grid(row=0, column=0, sticky="ew")
         self.preview_filters.columnconfigure(1, weight=1)
         ttk.Label(
             self.preview_filters, text="Types de carte", style="PreviewFilter.TLabel",
@@ -1971,16 +2018,21 @@ class DeckPrintApp:
             style="PreviewFilter.TLabel",
         )
         self.preview_type_hint.grid(row=0, column=0, sticky="w", pady=4)
-        self.preview_review_exit = self._icon_button(
-            preview_toolbar, "back", text="Quitter la vue qualité",
-            command=self._leave_preview_review, style="Quiet.TButton",
+        format_bar = ttk.Frame(filter_panel, style="Surface.TFrame")
+        format_bar.grid(row=1, column=0, sticky="w", pady=(5, 0))
+        self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
+        self.edition_languages = {
+            lang: tk.BooleanVar(master=self.root, value=True) for lang in ("fr", "en")
+        }
+        self._add_edition_filters(format_bar)
+        self.extension_picker = self._extension_picker(format_bar, self._apply_deck_extension)
+        self.extension_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: self._update_filters_badge(), add="+"
         )
-        self.preview_review_exit.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        self.preview_review_exit.grid_remove()
-        self.edition_activity = tk.StringVar(value="")
-        ttk.Label(
-            search_bar, textvariable=self.edition_activity, style="SurfaceMuted.TLabel"
-        ).grid(row=3, column=0, columnspan=5, sticky="w")
+        for variable in (*self.edition_filters, *self.edition_languages.values()):
+            variable.trace_add("write", lambda *_args: self._update_filters_badge())
+        self._bind_escape_to_close_filters(filter_panel)
+        self._set_filters_expanded(self.filters_expanded)
         self.preview_canvas_host = ttk.Frame(preview_frame, style="App.TFrame")
         self.preview_canvas_host.grid(row=2, column=0, sticky="nsew")
         self.preview_canvas_host.rowconfigure(0, weight=1)
@@ -2143,6 +2195,7 @@ class DeckPrintApp:
             self.preview_review_exit.grid_remove()
         else:
             self.preview_review_exit.grid()
+        self._update_filters_badge()
 
     def _layout_preview_type_tags(self, _event=None) -> None:
         if not self.preview_type_buttons:
@@ -2200,15 +2253,84 @@ class DeckPrintApp:
         self.preview_search_text.set(query)
         self._apply_preview_search()
 
-    def _set_preview_search_expanded(self, expanded: bool) -> None:
+    def _set_filters_expanded(self, expanded: bool) -> None:
+        self.filters_expanded = expanded
         if expanded:
-            self.preview_search_bar.grid()
-            self.preview_search_toggle.configure(text="Masquer la recherche et les filtres")
-            self._set_action_icon(self.preview_search_toggle, "filters-open")
+            self.preview_filter_panel.grid()
+            self._set_action_icon(self.filters_toggle_button, "filters-open")
         else:
-            self.preview_search_bar.grid_remove()
-            self.preview_search_toggle.configure(text="Afficher la recherche et les filtres")
-            self._set_action_icon(self.preview_search_toggle, "filters-closed")
+            self.preview_filter_panel.grid_remove()
+            self._set_action_icon(self.filters_toggle_button, "filters-closed")
+        self._update_filters_badge()
+
+    def _active_filter_labels(self) -> list[str]:
+        """Readable list of the filters narrowing the grid or the edition menus."""
+        labels: list[str] = []
+        if self.active_preview_types:
+            labels.append(", ".join(sorted(self.active_preview_types)))
+        for label, variable in zip(
+            ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
+        ):
+            if variable.get():
+                labels.append(label)
+        languages = [code.upper() for code, variable in self.edition_languages.items() if variable.get()]
+        if len(languages) < len(self.edition_languages):
+            labels.append("Éditions " + (" + ".join(languages) or "sans langue"))
+        extension = self.extension_picker.get()
+        if extension and extension != "Toutes les extensions":
+            labels.append(extension)
+        return labels
+
+    def _update_filters_badge(self) -> None:
+        if not hasattr(self, "filters_summary"):
+            return
+        labels = self._active_filter_labels()
+        count = len(labels)
+        self.filters_toggle_button.configure(text=f"Filtres ({count})" if count else "Filtres")
+        summary = " · ".join(labels)
+        action = "Masquer les filtres" if self.filters_expanded else "Afficher les filtres"
+        self.filters_toggle_button.action_hint_text = (
+            f"{action} · {summary}" if summary else action
+        )
+        if self.filters_expanded or not summary:
+            self.filters_summary.configure(text="")
+        elif len(summary) > FILTERS_SUMMARY_CHARS:
+            self.filters_summary.configure(text=summary[:FILTERS_SUMMARY_CHARS - 1].rstrip() + "…")
+        else:
+            self.filters_summary.configure(text=summary)
+        self._layout_preview_toolbar()
+
+    def _bind_escape_to_close_filters(self, panel: ttk.Frame) -> None:
+        def close(_event: tk.Event) -> str | None:
+            focus = self.root.focus_get()
+            if not self.filters_expanded or focus is None or not str(focus).startswith(str(panel)):
+                return None
+            self._set_filters_expanded(False)
+            self.filters_toggle_button.focus_set()
+            return "break"
+
+        self.root.bind_all("<Escape>", close, add="+")
+
+    def _layout_preview_toolbar(self, _event: tk.Event | None = None) -> None:
+        """Move the display settings under the tools when one line is too narrow."""
+        toolbar = self.preview_toolbar
+        width = toolbar.winfo_width()
+        if width <= 1:
+            return
+        display = self.preview_display_controls
+        needed = display.winfo_reqwidth() + sum(
+            child.winfo_reqwidth() + 10
+            for child in toolbar.grid_slaves(row=0)
+            if child is not display
+        ) + 10
+        wrap = width < needed
+        if wrap == self.preview_toolbar_wrapped:
+            return
+        self.preview_toolbar_wrapped = wrap
+        if wrap:
+            display.grid_configure(row=1, column=0, columnspan=5, sticky="w", padx=0, pady=(6, 0))
+        else:
+            display.grid_configure(row=0, column=4, columnspan=1, sticky="e", padx=(10, 0), pady=0)
 
     def _preview_layout_changed(self) -> None:
         self._cancel_preview_wheel()
@@ -2893,6 +3015,27 @@ class DeckPrintApp:
             self.settings_content.grid_remove()
             self.settings_toggle_button.configure(text="Afficher les paramètres")
             self._set_action_icon(self.settings_toggle_button, "down")
+        self._refresh_settings_title()
+
+    def _settings_summary(self) -> str:
+        if self.mode.get() == "moxfield":
+            source = "URL Moxfield"
+        else:
+            lines = sum(1 for line in self.deck_text.get("1.0", "end-1c").splitlines() if line.strip())
+            source = f"Decklist · {lines} ligne{'s' if lines > 1 else ''}" if lines else "Decklist vide"
+        languages = " + ".join(
+            code for code, variable in (("FR", self.language_fr), ("EN", self.language_en))
+            if variable.get()
+        )
+        tokens = "tokens inclus" if self.include_tokens.get() else "sans tokens"
+        return f"Prochaine préparation : {source} · {languages} · {tokens}"
+
+    def _refresh_settings_title(self) -> None:
+        """Show the section title when open, and what will be prepared when folded."""
+        if not hasattr(self, "settings_title"):
+            return
+        expanded = bool(self.settings_content.winfo_manager())
+        self.settings_title.configure(text=SETTINGS_TITLE if expanded else self._settings_summary())
 
     def _focus_decklist(self, _event=None) -> str:
         self.deck_text.focus_set()
@@ -2905,6 +3048,7 @@ class DeckPrintApp:
             self.decklist_example.place(x=11, y=9)
         else:
             self.decklist_example.place_forget()
+        self._refresh_settings_title()
 
     def _switch_source(self):
         if self.mode.get() == "decklist":
