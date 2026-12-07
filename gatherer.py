@@ -1831,18 +1831,19 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
     page_w, page_h = A4
     grid_w, grid_h = 3 * CARD_W + 2 * CARD_GAP, 3 * CARD_H + 2 * CARD_GAP
     x0, y0 = (page_w - grid_w) / 2, (page_h - grid_h) / 2
+    # Each distinct file is decoded and compressed once by worker threads, in
+    # drawing order; the page loop registers each result before its first use.
+    # The pool starts no thread before its first task, inside the try below.
+    pool = ThreadPoolExecutor(max_workers=PDF_IMAGE_WORKERS, thread_name_prefix="pdf-image")
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{output.stem}-", suffix=".tmp", dir=output.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
-    # Each distinct file is decoded and compressed once by worker threads, in
-    # drawing order; the page loop registers each result before its first use.
-    pool = ThreadPoolExecutor(max_workers=PDF_IMAGE_WORKERS, thread_name_prefix="pdf-image")
-    prepared = {
-        filename: pool.submit(_prepare_pdf_image, str(image_dir / filename))
-        for filename in dict.fromkeys(filename for _, filename in cards)
-    }
     try:
+        prepared = {
+            filename: pool.submit(_prepare_pdf_image, str(image_dir / filename))
+            for filename in dict.fromkeys(filename for _, filename in cards)
+        }
         pdf = canvas.Canvas(str(temporary), pagesize=A4, pageCompression=1, pdfVersion=(1, 6))
         pdf.setTitle("Phyrexian Duplicator")
         pdf.setViewerPreference("PrintScaling", "None")
