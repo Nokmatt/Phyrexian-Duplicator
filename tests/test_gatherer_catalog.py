@@ -353,3 +353,72 @@ def test_a_long_retry_after_stops_instead_of_retrying_early(tmp_path: Path) -> N
             raise AssertionError("HTTP 429 attendu")
     assert get.call_count == 1
     assert all(call.args[0] < 60 for call in sleep.call_args_list)
+
+
+class _Ok:
+    status_code = 200
+    content = b"ok"
+    text = "ok"
+    headers: dict[str, str] = {}
+
+    def raise_for_status(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def test_giving_up_on_a_long_retry_after_does_not_freeze_other_lookups(
+    tmp_path: Path,
+) -> None:
+    """Retry-After: 3600 sur une carte : les suivantes attendent au plus 60 s."""
+    catalog = gatherer.GathererCatalog(tmp_path)
+    session = requests.Session()
+    clock = [1000.0]
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock[0] += seconds
+
+    with (
+        patch.object(catalog, "_request_session", return_value=session),
+        patch.object(session, "get", side_effect=[_RateLimited("3600"), _Ok()]),
+        patch("gatherer.time.sleep", side_effect=sleep),
+        patch("gatherer.time.monotonic", side_effect=lambda: clock[0]),
+    ):
+        fetch = cast(Callable[[str], str], dynamic_attribute(catalog, "_get"))
+        try:
+            fetch("https://gatherer.wizards.com/search?a")
+        except requests.HTTPError:
+            pass
+        assert fetch("https://gatherer.wizards.com/search?b") == "ok"
+    assert waits and max(waits) <= 60
+
+
+def test_an_empty_french_prints_page_keeps_the_search_out_of_the_cache(
+    tmp_path: Path,
+) -> None:
+    catalog = gatherer.GathererCatalog(tmp_path)
+    english = _gatherer_printing("en-1", "Birthing Pod")
+    french = _gatherer_printing(
+        "fr-1", "Cosse de gestation", language="fr", slug="cosse-de-gestation"
+    )
+    state = {"maintenance": True}
+
+    def fake_get(url: str) -> str:
+        if "/search?" in url:
+            return _rsc_page([english])
+        if "/prints/" in url:
+            return (
+                "<html>Maintenance</html>"
+                if state["maintenance"]
+                else _rsc_page([french])
+            )
+        return _rsc_page([english])
+
+    with patch.object(catalog, "_get", side_effect=fake_get):
+        assert [card["id"] for card in _search(catalog)("Birthing Pod")] == ["en-1"]
+        state["maintenance"] = False
+        found = {card["id"] for card in _search(catalog)("Birthing Pod")}
+    assert found == {"en-1", "fr-1"}

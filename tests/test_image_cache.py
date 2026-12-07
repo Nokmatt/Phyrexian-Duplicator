@@ -466,3 +466,50 @@ def test_a_corrupt_png_part_is_dropped_and_downloaded_again(tmp_path: Path) -> N
     assert error is None
     assert destination.read_bytes() == image_bytes
     assert not partial.exists()
+
+
+def test_an_unusable_complete_body_is_not_kept_as_a_partial(tmp_path: Path) -> None:
+    destination = tmp_path / "card.png"
+    session = requests.Session()
+    with (
+        patch.object(
+            session,
+            "get",
+            side_effect=[
+                FakeImageResponse(b"<html>erreur</html>"),
+                FakeImageResponse(_png_bytes()),
+            ],
+        ) as http_get,
+        patch("gatherer.time.sleep"),
+    ):
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+    assert error is None
+    assert http_get.call_args_list[1].kwargs["headers"] == {}
+
+
+def test_a_partial_response_without_content_range_restarts_cleanly(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "card.png"
+    partial = destination.with_suffix(".png.part")
+    image_bytes = _png_bytes()
+    partial.write_bytes(image_bytes[:100])
+    session = requests.Session()
+    with (
+        patch.object(
+            session,
+            "get",
+            side_effect=[
+                FakeImageResponse(image_bytes[100:], status_code=206),
+                FakeImageResponse(image_bytes),
+            ],
+        ),
+        patch("gatherer.time.sleep"),
+    ):
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+    assert error is None
+    assert destination.read_bytes() == image_bytes

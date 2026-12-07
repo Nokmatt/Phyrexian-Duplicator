@@ -601,8 +601,10 @@ class GathererCatalog:
                                 + ("abandon après cette tentative" if final_attempt else f"nouvelle tentative dans {wait:g}s")),
                     )
                     with self._request_gate:
+                        # Capped: the other lookups must not freeze for an hour.
                         self._requests_blocked_until = max(
-                            self._requests_blocked_until, time.monotonic() + wait
+                            self._requests_blocked_until,
+                            time.monotonic() + min(wait, MAX_IMAGE_RETRY_WAIT),
                         )
                     if final_attempt:
                         give_up = True
@@ -684,7 +686,9 @@ class GathererCatalog:
             if str(card.get("languageCode") or (card.get("language") or {}).get("isoLanguageCode")
                    or "").lower() == language
         ]
-        if complete and raw_cards:
+        # An empty page may be a maintenance page: the search is not complete.
+        complete = complete and bool(raw_cards)
+        if complete:
             self._cache_write(prints_key, cards)
         return cards, complete
 
@@ -728,6 +732,7 @@ class GathererCatalog:
                     detail = _card_objects(self._get(route))
                     # An empty page (maintenance, challenge) is not a final answer.
                     cache_detail = bool(detail)
+                    complete = complete and cache_detail
                 except requests.HTTPError as exc:
                     # Search results can contain a printing whose detail route
                     # returns 404. The result itself is still usable; skip only
@@ -1648,7 +1653,7 @@ def download_image(uri: str, dest: Path, session: requests.Session, logger: ApiL
             response.raise_for_status()
             if offset and response.status_code != 206:
                 offset = 0
-            elif offset and not response.headers.get("Content-Range", "").startswith(
+            elif offset and not response.headers.get("Content-Range", "").lower().startswith(
                 f"bytes {offset}-"
             ):
                 # The server sent another range: never splice it onto the partial.
@@ -1864,7 +1869,9 @@ def main():
         else:
             parsed_rows = (parse_moxfield(args.source, session, logger)
                            if args.source.startswith(("http://", "https://")) else parse_list(Path(args.source)))
-            parsed_rows = printable_rows(parsed_rows)
+            if not args.selections:
+                # Selections are keyed by line number: keep their numbering.
+                parsed_rows = printable_rows(parsed_rows)
             rows, explicit_tokens = split_token_rows(parsed_rows)
         selections = json.loads(Path(args.selections).read_text(encoding="utf-8")) if args.selections else {}
         catalog = GathererCatalog(cache, logger)
