@@ -2,6 +2,10 @@
 """Two-step desktop interface for preparing and printing an MTG deck."""
 from __future__ import annotations
 
+# Python 3.15+ loads these on first use (PEP 810), off the startup path;
+# older versions ignore the list.
+__lazy_modules__ = ["concurrent.futures", "glob", "requests", "webbrowser"]
+
 from bisect import bisect_left, bisect_right
 import glob
 import hashlib
@@ -965,6 +969,12 @@ class PreviewJobs:
                 timeout = min(self._delayed[0][0] - now, 60.0) if self._delayed else None
                 self._condition.wait(timeout)
             return None
+
+    def wait_for_work(self) -> None:
+        """Block until a job is queued (or the queue is closed), without taking it."""
+        with self._condition:
+            while not (self._closed or self._jobs or self._delayed):
+                self._condition.wait()
 
     def qsize(self) -> int:
         with self._condition:
@@ -6581,6 +6591,10 @@ class DeckPrintApp:
             return current is not None
 
     def _preview_worker(self):
+        # The first job, not the start-up, loads requests (lazily imported).
+        self.preview_jobs.wait_for_work()
+        if self.preview_jobs.closed:
+            return
         session = requests.Session()
         session.headers.update(generator.HEADERS)
         try:

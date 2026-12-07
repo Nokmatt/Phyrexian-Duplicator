@@ -5,6 +5,10 @@ their embedded page data, then downloads images from Gatherer's own image host.
 """
 from __future__ import annotations
 
+# Python 3.15+ loads these on first use (PEP 810), which keeps them off the
+# application's startup path; older versions ignore the list.
+__lazy_modules__ = ["concurrent.futures", "requests", "reportlab", "reportlab.lib.pagesizes", "reportlab.pdfgen"]
+
 import argparse
 import csv
 import filecmp
@@ -2281,6 +2285,12 @@ def run_cli() -> int:
         return main()
     finally:
         rl_config.useA85 = previous
+
+
+# ``from gatherer import *`` (generator.py) would load the lazily imported
+# modules at once: they are left out here and generator.py imports them itself.
+_LAZY_NAMES = frozenset({"ThreadPoolExecutor", "as_completed", "requests", "rl_config", "A4", "canvas"})
+__all__ = [name for name in globals() if not name.startswith("_") and name not in _LAZY_NAMES]
 
 
 if __name__ == "__main__":
