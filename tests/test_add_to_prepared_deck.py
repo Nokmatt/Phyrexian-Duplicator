@@ -266,3 +266,42 @@ def test_preparation_installs_commander_cards_and_tokens(moxfield: bool) -> None
             "Commandant (1)", "Cr\N{LATIN SMALL LETTER E WITH ACUTE}atures (2)",
             "Tokens (1)",
         ]
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_resolved_token_stays_a_token_when_associated_tokens_are_off(
+    append: bool,
+) -> None:
+    token = _virtual_items(1)[0]
+    printing = cast(Item, token["selected"])
+    printing["type_line"] = "Token Artifact"
+    token.update(name="Treasure", quantity=3)
+    with _hidden_app() as app:
+        catalog = Mock()
+        catalog.iter_printings.return_value = [("Treasure", [], None)]
+        worker = cast(Callable[..., None], dynamic_attribute(app, "_prepare_worker"))
+        with (
+            patch.object(gui.generator, "GathererCatalog", return_value=catalog),
+            patch.object(app, "_prepare_card", return_value=token),
+        ):
+            worker("3 Treasure", False, False, {"en"}, append=append)
+        queue = cast(Queue[tuple[str, object]], dynamic_attribute(app, "events"))
+        events: list[tuple[str, object]] = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        kind, payload = events[-1]
+        assert kind == ("cards_added" if append else "prepared")
+        result = cast(Item, payload)
+        assert result["rows"] == result["cards"] == []
+        assert result["tokens"] == [token]
+    assert (token["kind"], token["board"], token["quantity"]) == ("token", "token", 3)
+    catalog.related_token_refs.assert_not_called()
+
+
+def test_token_detection_uses_type_metadata_on_every_face() -> None:
+    assert gui.has_token_type({"card_faces": [{}, {"type_line": "toKEN Creature"}]})
+    assert gui.has_token_type({"compositeCard": {"instanceTypeLine": "Token Artifact"}})
+    assert not gui.has_token_type(
+        {"name": "Token", "oracle_text": "Create a token.", "type_line": "Creature"}
+    )
+    assert not gui.has_token_type({"type_line": "Tokenized Creature"})

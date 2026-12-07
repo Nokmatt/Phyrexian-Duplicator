@@ -527,6 +527,36 @@ def preview_card_type(card: dict[str, object] | None) -> str:
     return min(matches)[1] if matches else "other"
 
 
+def has_token_type(printing: dict[str, object]) -> bool:
+    """Read type metadata, including both faces of double-faced prints."""
+    faces = printing.get("card_faces")
+    for face in (printing, *(faces if isinstance(faces, list) else ()),
+                 printing.get("compositeCard")):
+        if not isinstance(face, dict):
+            continue
+        for field in ("type_line", "printed_type_line", "instanceTypeLine",
+                      "oracleTypeLine", "typeLine"):
+            line = face.get(field)
+            if isinstance(line, str) and re.search(r"\bToken\b", line, re.IGNORECASE):
+                return True
+    return False
+
+
+def classify_resolved_token(item: dict) -> bool:
+    selected = item.get("selected") or {}
+    if not has_token_type(selected):
+        return False
+    item.update(kind="token", board="token",
+                search_name=selected.get("oracleName") or selected.get("name") or item["name"],
+                oracle_id=selected.get("oracle_id") or generator.norm(item["name"]))
+    return True
+
+
+def matching_prepared_token(tokens: list[dict], item: dict) -> dict | None:
+    key = generator.token_selection_key(item)
+    return next((token for token in tokens if generator.token_selection_key(token) == key), None)
+
+
 def preview_quantity_visible(item: dict[str, object]) -> bool:
     return int(str(item.get("quantity", 1))) > 0 or bool(item.get("show_zero_quantity"))
 
@@ -3294,7 +3324,7 @@ class DeckPrintApp:
             if stopped():
                 return
             rows, related = generator.split_token_rows(parsed)
-            if not rows and not (append and include_tokens and related):
+            if not rows and not related:
                 raise ValueError("Aucune carte n'a été reconnue dans la decklist.")
             catalog = (self.prepared_catalog if append else None) or generator.GathererCatalog(
                 CACHE_DIR, self.api_logger
@@ -3363,18 +3393,21 @@ class DeckPrintApp:
                         self.api_logger.write(f"[AVERTISSEMENT] Cache Scryfall ignoré : {exc}")
                 item = self._prepare_card(catalog, row, index, printings, gatherer_error,
                                           allowed_languages)
-                if not append:
+                is_token = classify_resolved_token(item)
+                if not append and not is_token:
                     emit(("prepared_item", dict(item)))
                 refs = generator.related_token_refs(
                     catalog, item["selected"] or {"name": name}, item["candidates"]
-                ) if include_tokens else {}
+                ) if include_tokens and not is_token else {}
                 with progress_lock:
                     cards_done += 1
                     report_cards()
                 return item, refs
 
-            report_cards()
+            if rows:
+                report_cards()
             cards = []
+            card_rows = []
             tokens = []
             with (
                 ThreadPoolExecutor(max_workers=PREPARATION_WORKERS,
@@ -3401,12 +3434,19 @@ class DeckPrintApp:
                     item, refs = card_jobs[index].result()
                     if stopped():
                         return
-                    cards.append(item)
+                    if item.get("kind") == "token":
+                        if existing := matching_prepared_token(tokens, item):
+                            existing["quantity"] = max(existing["quantity"], item["quantity"])
+                        else:
+                            tokens.append(item)
+                    else:
+                        cards.append(item)
+                        card_rows.append(rows[index])
                     related.extend(refs.values())
                 with progress_lock:
                     checking_cards = False
 
-                if include_tokens:
+                if related:
                     exact_ids = dict.fromkeys(ref["scryfall_id"] for ref in related if ref.get("scryfall_id"))
                     exact_total = len(exact_ids)
                     emit(("prepare_progress", (
@@ -3450,11 +3490,15 @@ class DeckPrintApp:
                     for token in pool.map(prepare_token, token_refs):
                         if stopped():
                             return
-                        tokens.append(token)
-                        if not append:
-                            emit(("prepared_item", dict(token)))
+                        if existing := matching_prepared_token(tokens, token):
+                            existing["quantity"] = max(existing["quantity"], token["quantity"])
+                        else:
+                            tokens.append(token)
+            if not append:
+                for token in tokens:
+                    emit(("prepared_item", dict(token)))
             emit(("prepare_progress", (92, "Mise en place des aperçus…")))
-            result = {"rows": rows, "cards": cards, "tokens": tokens,
+            result = {"rows": card_rows, "cards": cards, "tokens": tokens,
                       "include_tokens": include_tokens, "languages": sorted(allowed_languages),
                       "source": source, "is_url": is_url, "catalog": catalog}
             emit(("cards_added" if append else "prepared", result))
@@ -3645,6 +3689,19 @@ class DeckPrintApp:
             self._clear_preview()
             self.card_items = result["cards"]
             self.token_items = result["tokens"]
+        if restored:
+            rows, cards = [], []
+            for row, item in zip(result["rows"], self.card_items, strict=True):
+                if classify_resolved_token(item):
+                    if existing := matching_prepared_token(self.token_items, item):
+                        existing["quantity"] = max(existing["quantity"], item["quantity"])
+                    else:
+                        self.token_items.append(item)
+                else:
+                    rows.append(row)
+                    cards.append(item)
+            self.card_items = cards
+            result = {**result, "rows": rows}
         self.prepared_catalog = result.get("catalog")
         self.rows = result["rows"]
         self._update_pdf_name()
@@ -6227,7 +6284,7 @@ class DeckPrintApp:
                    "--pdf-path", str(pdf_path),
                    "--prepared-deck", str(prepared_path), "--selections", str(selection_path),
                    "--languages", ",".join(sorted(self.prepared_languages))]
-        if self.prepared_include_tokens:
+        if active_tokens or self.prepared_include_tokens:
             command.append("--include-tokens")
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
