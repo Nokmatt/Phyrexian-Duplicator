@@ -938,6 +938,7 @@ class DeckPrintApp:
         self.preparation_cancel = None
         self.export_cancel = None
         self.resume_dialog_buttons: dict[str, ttk.Button] = {}
+        self.closed = False
         self.clearing_cache = False
         self.session_path = session_path
         self.pending_preparation = None
@@ -3101,11 +3102,19 @@ class DeckPrintApp:
             parent=self.root, title="Charger une decklist", initialdir=str(Path.home() if FROZEN else BASE_DIR),
             filetypes=(("Listes de deck", "*.txt *.dek *.dec *.csv"), ("Tous les fichiers", "*.*")))
         if path:
+            try:
+                text = Path(path).read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                # Keep the typed decklist when the file cannot be read.
+                detail = "le fichier n’est pas encodé en UTF-8." if isinstance(
+                    exc, UnicodeDecodeError) else str(exc)
+                messagebox.showerror("Chargement impossible", detail, parent=self.root)
+                return
             self._set_settings_expanded(True)
             self.mode.set("decklist")
             self._switch_source()
             self.deck_text.delete("1.0", "end")
-            self.deck_text.insert("1.0", Path(path).read_text(encoding="utf-8-sig"))
+            self.deck_text.insert("1.0", text)
 
     def _browse_output(self):
         path = filedialog.askdirectory(
@@ -3207,6 +3216,11 @@ class DeckPrintApp:
             self._commit_preview_quantity(item)
         cards = [deck_session.snapshot_item(item) for item in self.card_items]
         tokens = [deck_session.snapshot_item(item) for item in self.token_items]
+        partial_cards, partial_tokens = cards, tokens
+        if self.resume_items is not None:
+            # Saved choices of cards that have not arrived again yet.
+            partial_cards = [*cards, *self.resume_items[0]]
+            partial_tokens = [*tokens, *self.resume_items[1]]
         return {
             "source": self.deck_text.get("1.0", "end-1c"),
             "url": self.moxfield_url.get(),
@@ -3217,8 +3231,8 @@ class DeckPrintApp:
             "pdf_name": self.pdf_name.get(),
             "auto_pdf_name": self.auto_pdf_name,
             "pending": self.pending_preparation,
-            "partial_cards": cards if self.preparation_loading else [],
-            "partial_tokens": tokens if self.preparation_loading else [],
+            "partial_cards": partial_cards if self.preparation_loading else [],
+            "partial_tokens": partial_tokens if self.preparation_loading else [],
             "deck": {
                 "rows": self.rows, "cards": cards, "tokens": tokens,
                 "include_tokens": self.prepared_include_tokens,
@@ -3272,12 +3286,21 @@ class DeckPrintApp:
             data = deck_session.load_session(path)
             saved_at = datetime.fromtimestamp(path.stat().st_mtime)
         except (OSError, ValueError) as exc:
-            self._append_log(f"[SAUVEGARDE] Dernier deck illisible, ignoré : {exc}")
+            # Set the file aside: the next close would otherwise overwrite it.
+            kept = path.with_name(f"{path.stem}.illisible{path.suffix}")
+            try:
+                path.replace(kept)
+            except OSError:
+                kept = path
+            self._append_log(f"[SAUVEGARDE] Dernier deck illisible, conservé dans {kept} : {exc}")
             return
         summary = deck_session.describe_session(data)
         if summary is None:
             return
-        if self._ask_resume_session(summary, saved_at.strftime("%d/%m/%Y à %H:%M")):
+        resume = self._ask_resume_session(summary, saved_at.strftime("%d/%m/%Y à %H:%M"))
+        if self.closed:
+            return  # The main window was closed while the prompt was open.
+        if resume:
             self._apply_session(data)
         else:
             self.status.set("Nouveau deck.")
@@ -3328,6 +3351,8 @@ class DeckPrintApp:
         resume_button.focus_set()
         self.root.wait_window(dialog)
         self.resume_dialog_buttons = {}
+        if self.closed:
+            return False
         return resume.get()
 
     def _restore_session_file(self, path: Path) -> None:
@@ -3368,6 +3393,10 @@ class DeckPrintApp:
             self._start_preparation(
                 pending["source"], pending["is_url"], pending["include_tokens"], set(pending["languages"]),
             )
+
+    @staticmethod
+    def _partial_card_key(item: dict) -> tuple[object, object]:
+        return item.get("index"), item.get("name")
 
     @staticmethod
     def _restore_partial_editions(items, saved_items, key) -> None:
@@ -3883,11 +3912,13 @@ class DeckPrintApp:
     def _install_preparation(self, result: dict, *, restored: bool = False):
         self.pending_preparation = None
         if self.resume_items is not None:
+            # Cards shown while loading already got their saved choices.
             saved_cards, saved_tokens = self.resume_items
             self.resume_items = None
-            self._restore_partial_editions(result["cards"], saved_cards, lambda item: (item["index"], item["name"]))
-            self._restore_partial_editions(result["tokens"], saved_tokens, generator.token_selection_key)
-            self._clear_preview()
+            if not self.preparation_loading:
+                self._restore_partial_editions(result["cards"], saved_cards, self._partial_card_key)
+                self._restore_partial_editions(result["tokens"], saved_tokens, generator.token_selection_key)
+                self._clear_preview()
             self.quality_enabled = True
         if self.preparation_loading:
             self.preparation_loading = False
@@ -3993,7 +4024,17 @@ class DeckPrintApp:
     def _append_prepared_item(self, item: dict) -> None:
         if not self.preparation_loading:
             return
-        items = self.token_items if item["kind"] == "token" else self.card_items
+        token = item["kind"] == "token"
+        if self.resume_items is not None:
+            # Apply the interrupted session's choices as soon as the card is shown,
+            # so that new changes and a new interruption both keep them.
+            saved = self.resume_items[1 if token else 0]
+            key = generator.token_selection_key if token else self._partial_card_key
+            matches = [entry for entry in saved if key(entry) == key(item)]
+            self._restore_partial_editions([item], matches[:1], key)
+            if matches:
+                saved.remove(matches[0])
+        items = self.token_items if token else self.card_items
         items.append(item)
         if self.preparation_layout_job is None:
             self.preparation_layout_job = self.root.after(40, self._refresh_prepared_sections)
@@ -6909,6 +6950,8 @@ class DeckPrintApp:
             os.startfile(str(path))
 
     def close(self):
+        if self.closed:
+            return
         self._cancel_preview_wheel()
         self._hide_list_zoom()
         if self.process and self.process.poll() is None:
@@ -6918,7 +6961,8 @@ class DeckPrintApp:
             ):
                 return
             self.process.terminate()
-        if self.session_path is not None:
+        # While the resume prompt is open, the saved deck is still the one offered.
+        if self.session_path is not None and not self.resume_dialog_buttons:
             try:
                 deck_session.save_session(self.session_path, self._session_data())
             except (OSError, ValueError, TypeError) as exc:
@@ -6932,6 +6976,7 @@ class DeckPrintApp:
             self.export_cancel.set()
         if self.preparation_cancel is not None:
             self.preparation_cancel.set()
+        self.closed = True
         self._hide_action_hint()
         if self.toolbar_layout_job is not None:
             self.root.after_cancel(self.toolbar_layout_job)

@@ -17,7 +17,8 @@ from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivat
 
 @pytest.mark.parametrize("frozen", [False, True])
 def test_deck_dialogs_default_to_decks_next_to_project_or_executable(
-    tmp_path: Path, frozen: bool,
+    tmp_path: Path,
+    frozen: bool,
 ) -> None:
     project, install = tmp_path / "source", tmp_path / "installed"
     project.mkdir()
@@ -405,3 +406,140 @@ def test_generation_log_is_compact_and_expands_on_failure() -> None:
         poll()
         assert app.log_expanded
         assert "generator unavailable" in app.log.get("1.0", "end")
+
+
+def test_resumed_preparation_keeps_saved_and_new_choices(tmp_path: Path) -> None:
+    """Reprise : les choix enregistrés s’appliquent dès l’arrivée de la carte."""
+    saved = cast(list[dict[str, object]], _prepared_result()["cards"])[0]
+    path = tmp_path / "last-deck.json"
+    pending = {
+        "source": "3 Llanowar Elves",
+        "is_url": False,
+        "include_tokens": False,
+        "languages": ["en", "fr"],
+        "append": False,
+    }
+    deck_session.save_session(
+        path,
+        _session_payload(pending=pending, partial_cards=[saved], partial_tokens=[]),
+    )
+    with (
+        patch.object(gui.DeckPrintApp, "_prepare_worker"),
+        patch.object(gui.DeckPrintApp, "_queue_preview"),
+        patch.object(gui.DeckPrintApp, "_maybe_search_placeholder_editions"),
+        patch.object(gui.DeckPrintApp, "_schedule_quality_refresh"),
+        _hidden_app() as app,
+    ):
+        restore = cast(
+            Callable[[Path], None], dynamic_attribute(app, "_restore_session_file")
+        )
+        restore(path)
+        arrived = cast(list[dict[str, object]], _prepared_result()["cards"])[0]
+        first = cast(list[dict[str, object]], arrived["candidates"])[0]
+        arrived.update(selected=first, quantity=1, copy_printing_ids=None)
+        append = cast(
+            Callable[[dict[str, object]], None],
+            dynamic_attribute(app, "_append_prepared_item"),
+        )
+        append(arrived)
+        assert cast(dict[str, object], arrived["selected"])["id"] == "elf-b"
+        assert arrived["quantity"] == 3
+
+        # Closed again before the end: the choices are still saved.
+        session_data = cast(
+            Callable[[], dict[str, object]], dynamic_attribute(app, "_session_data")
+        )
+        partial = cast(list[dict[str, object]], session_data()["partial_cards"])
+        assert [
+            cast(dict[str, object], item["selected"])["id"] for item in partial
+        ] == ["elf-b"]
+
+        arrived["quantity"] = 5
+        result = _prepared_result()
+        cast(list[dict[str, object]], result["cards"])[0].update(
+            selected=first, quantity=1
+        )
+        _install(app, result)
+        items = cast(list[dict[str, object]], dynamic_attribute(app, "card_items"))
+        assert items[0] is arrived
+        assert items[0]["quantity"] == 5
+        assert cast(dict[str, object], items[0]["selected"])["id"] == "elf-b"
+
+
+def test_closing_during_the_resume_prompt_keeps_the_saved_deck(tmp_path: Path) -> None:
+    """Fermer la fenêtre principale pendant l’invite n’écrase pas le dernier deck."""
+    path = tmp_path / "last-deck.json"
+    deck_session.save_session(
+        path, _session_payload(source="3 Llanowar Elves", deck=_prepared_result())
+    )
+    before = path.read_bytes()
+    with _hidden_app() as app:
+        app.session_path = path
+        app.root.after(50, app.close)
+        offer = cast(
+            Callable[[Path], None], dynamic_attribute(app, "_offer_session_resume")
+        )
+        offer(path)
+        assert dynamic_attribute(app, "closed")
+    assert path.read_bytes() == before
+
+
+def test_unreadable_last_deck_is_set_aside_before_the_next_close(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "last-deck.json"
+    path.write_text("{", encoding="utf-8")
+    with _hidden_app() as app:
+        app.session_path = path
+        offer = cast(
+            Callable[[Path], None], dynamic_attribute(app, "_offer_session_resume")
+        )
+        offer(path)
+    assert (tmp_path / "last-deck.illisible.json").read_text(encoding="utf-8") == "{"
+    assert deck_session.load_session(path)["version"] == deck_session.VERSION
+
+
+_INVALID_SETTINGS: list[dict[str, object]] = [
+    {"include_tokens": None},
+    {"is_url": "abc"},
+    {"languages": 5},
+    {"partial_cards": [{"name": "x", "quantity": 1, "candidates": []}]},
+    {"partial_tokens": [{"name": "x", "quantity": 1, "candidates": [], "kind": 3}]},
+]
+
+
+@pytest.mark.parametrize("changes", _INVALID_SETTINGS)
+def test_load_rejects_invalid_settings_before_touching_the_app(
+    tmp_path: Path, changes: dict[str, object]
+) -> None:
+    """Un réglage invalide est refusé : rien n’est appliqué à moitié."""
+    path = tmp_path / "deck.json"
+    path.write_text(
+        json.dumps({**_session_payload(**changes), "version": 1}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError):
+        deck_session.load_session(path)
+    with _hidden_app() as app:
+        app.deck_text.insert("1.0", "1 Forest")
+        with patch.object(gui.messagebox, "showerror") as error:
+            restore = cast(
+                Callable[[Path], None], dynamic_attribute(app, "_restore_session_file")
+            )
+            restore(path)
+        error.assert_called_once()
+        assert app.deck_text.get("1.0", "end-1c") == "1 Forest"
+
+
+def test_unreadable_decklist_file_keeps_the_typed_list(tmp_path: Path) -> None:
+    deck = tmp_path / "deck.txt"
+    deck.write_bytes("1 Forêt\n".encode("cp1252"))
+    with _hidden_app() as app:
+        app.deck_text.insert("1.0", "2 Island")
+        with (
+            patch.object(gui.filedialog, "askopenfilename", return_value=str(deck)),
+            patch.object(gui.messagebox, "showerror") as error,
+        ):
+            load = cast(Callable[[], None], dynamic_attribute(app, "_load_deck_file"))
+            load()
+        error.assert_called_once()
+        assert app.deck_text.get("1.0", "end-1c") == "2 Island"

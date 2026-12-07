@@ -82,6 +82,7 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
             # ses propres patches (time.sleep…) et toucherait Tcl en parallèle.
             for thread in set(threading.enumerate()) - existing_threads:
                 thread.join(timeout=10)
+                assert not thread.is_alive(), f"Thread encore actif : {thread.name}"
     finally:
         gc.collect()
         if collecting:

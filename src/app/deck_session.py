@@ -1,6 +1,7 @@
 """Versioned JSON files for prepared decks and interrupted preparations."""
 
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -49,6 +50,10 @@ def save_session(path: Path, data: Mapping[str, object]) -> None:
         ) as stream:
             temporary = Path(stream.name)
             json.dump({"version": VERSION, **data}, stream, ensure_ascii=False)
+            # Reach the disk before the rename, so a power cut keeps one of the
+            # two files whole.
+            stream.flush()
+            os.fsync(stream.fileno())
         temporary.replace(path)
     finally:
         if temporary is not None:
@@ -69,11 +74,15 @@ def _valid_row(value: object) -> bool:
     return row is not None and isinstance(row.get("input_name"), str)
 
 
-def _valid_item(value: object) -> bool:
+def _valid_item(value: object, *, indexed: bool = False) -> bool:
     item = _mapping(value)
     if item is None or not isinstance(item.get("name"), str):
         return False
     if type(item.get("quantity")) is not int:
+        return False
+    if "kind" in item and not isinstance(item["kind"], str):
+        return False
+    if (indexed or "index" in item) and type(item.get("index")) is not int:
         return False
     candidates = _sequence(item.get("candidates"))
     if candidates is None:
@@ -115,9 +124,11 @@ def _valid_pending(value: object) -> bool:
     )
 
 
-def _valid_partial(value: object) -> bool:
+def _valid_partial(value: object, *, indexed: bool) -> bool:
     items = _sequence(value)
-    return items is not None and all(_valid_item(item) for item in items)
+    return items is not None and all(
+        _valid_item(item, indexed=indexed) for item in items
+    )
 
 
 def load_session(path: Path) -> dict[str, object]:
@@ -133,8 +144,14 @@ def load_session(path: Path) -> dict[str, object]:
     pending = payload.get("pending")
     if pending is not None and not _valid_pending(pending):
         raise ValueError("La préparation enregistrée est invalide.")
-    for key in ("partial_cards", "partial_tokens"):
-        if key in payload and not _valid_partial(payload[key]):
+    for key in ("is_url", "include_tokens"):
+        if key in payload and not isinstance(payload[key], bool):
+            raise ValueError("Les paramètres du deck enregistré sont invalides.")
+    if "languages" in payload and payload["languages"] not in _LANGUAGES:
+        raise ValueError("Les paramètres du deck enregistré sont invalides.")
+    # Interrupted cards are matched back by their decklist line.
+    for key, indexed in (("partial_cards", True), ("partial_tokens", False)):
+        if key in payload and not _valid_partial(payload[key], indexed=indexed):
             raise ValueError("La préparation enregistrée est invalide.")
     return payload
 
