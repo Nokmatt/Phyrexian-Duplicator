@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import queue
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
@@ -104,6 +105,8 @@ def test_placeholder_worker_searches_both_languages_and_sources() -> None:
     events: queue.Queue[object] = queue.Queue()
     app.events = events
     app.api_logger = Mock()
+    app.fallback_catalog = None
+    app.fallback_catalog_lock = threading.Lock()
     catalog = Mock()
     catalog.session = object()
     gatherer_printings = [_printing("g-fr", "fr"), _printing("g-en", "en")]

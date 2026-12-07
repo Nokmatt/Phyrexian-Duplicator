@@ -193,7 +193,7 @@ def test_moxfield_parser_reports_empty_decks_and_http_failures() -> None:
 
 def test_decklist_parser_recognizes_inline_and_section_commanders() -> None:
     """Les déclarations inline et les sections //Commander marquent les cartes."""
-    source = '''commander : "Savra, Queen of the Golgari"
+    source = """commander : "Savra, Queen of the Golgari"
 COMMANDER: Yawgmoth, Thran Physician
 // Commander
 1 Atraxa, Praetors' Voice
@@ -204,7 +204,7 @@ COMMANDER: Yawgmoth, Thran Physician
 1 Forest
 //Commander
 1 Thrasios, Triton Hero
-'''
+"""
     warnings = io.StringIO()
     with redirect_stderr(warnings):
         rows = parse_text(source)
@@ -229,13 +229,19 @@ def test_moxfield_imports_top_level_tokens_by_printing_id() -> None:
             {"name": "Foretell", "layout": "token", "scryfall_id": "foretell"},
             {"name": "Bird", "layout": "token", "scryfall_id": "blue-bird"},
             {"name": "Bird", "layout": "token", "scryfall_id": "white-bird"},
-            {"name": "Experience", "layout": "normal", "set_type": "token",
-             "scryfall_id": "experience"},
+            {
+                "name": "Experience",
+                "layout": "normal",
+                "set_type": "token",
+                "scryfall_id": "experience",
+            },
             {"name": "Vega", "layout": "normal", "scryfall_id": "vega"},
         ],
         "tokenMappings": {
             "duplicate": {
-                "name": "Foretell", "layout": "token", "scryfall_id": "foretell",
+                "name": "Foretell",
+                "layout": "token",
+                "scryfall_id": "foretell",
             },
         },
     }
@@ -245,5 +251,31 @@ def test_moxfield_imports_top_level_tokens_by_printing_id() -> None:
     )
     assert len(rows) == 5
     assert [row.get("scryfall_id") for row in rows if row["board"] == "tokens"] == [
-        "foretell", "blue-bird", "white-bird", "experience",
+        "foretell",
+        "blue-bird",
+        "white-bird",
+        "experience",
     ]
+
+
+def test_moxfield_foil_and_etched_marks_are_not_part_of_the_name() -> None:
+    rows = parse_text(
+        "1 Sol Ring (CMM) 464 *F*\n"
+        "1 Arcane Signet (CMM) 1 *E*\n"
+        "Commander: Atraxa (ONE) 196 *F*"
+    )
+    assert [row["input_name"] for row in rows] == [
+        "Sol Ring",
+        "Arcane Signet",
+        "Atraxa",
+    ]
+
+
+def test_command_line_export_skips_zero_quantity_lines() -> None:
+    """Sans ce filtre, « 0 Island » faisait refuser tout le PDF."""
+    printable = cast(
+        Callable[[list[DeckRow]], list[DeckRow]],
+        dynamic_attribute(gatherer, "printable_rows"),
+    )
+    rows = printable(parse_text("0 Island\n2 Forest\n"))
+    assert [row["input_name"] for row in rows] == ["Forest"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+import glob
 import hashlib
 from heapq import heappop, heappush
 import io
@@ -53,6 +54,9 @@ PREVIEW_DIR = CACHE_DIR / "previews"
 # Full-size card images the generator downloads for the PDF.
 IMAGES_DIR = CACHE_DIR.parent / "images"
 UI_EVENT_BUDGET_MS = 8.0
+SETTINGS_TITLE = "Paramètres de la prochaine préparation"
+# Longest active-filter summary shown beside « Filtres »; the hint keeps the rest.
+FILTERS_SUMMARY_CHARS = 48
 PREVIEW_TILE_BIND_BUDGET_MS = 6.0
 PREVIEW_PHOTO_CACHE_SIZE = 96
 PREVIEW_WHEEL_FRAME_MS = 12
@@ -80,6 +84,40 @@ def safe_pdf_name(value: str, default: str) -> str:
     if re.fullmatch(r"(?i)CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", stem.split(".")[0]):
         stem = "_" + stem
     return stem + ".pdf"
+
+
+def terminate_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop the generator and the processes it started.
+
+    The standalone executable is a launcher that runs the generator in a second
+    process: terminating the launcher alone would leave the generator running.
+    """
+    if sys.platform == "win32":
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            pass  # Fall back to stopping the direct child.
+        else:
+            if result.returncode == 0 or process.poll() is not None:
+                return
+    try:
+        process.terminate()
+    except OSError:
+        pass  # Already gone.
+
+
+def remove_partial_pdfs(pdf_path: Path) -> None:
+    """Delete the temporary file an interrupted PDF export leaves next to it."""
+    # mkstemp adds 8 random characters; brackets in the name are not patterns.
+    for temporary in pdf_path.parent.glob(f".{glob.escape(pdf_path.stem)}-{'?' * 8}.tmp"):
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
 
 
 def pdf_path_from_log(line: str) -> Path | None:
@@ -461,6 +499,8 @@ ACTION_ICON_STROKES = {
     "card": (((4, 1), (12, 1), (12, 15), (4, 15), (4, 1)), ((6, 6), (10, 6)), ((6, 10), (10, 10))),
     # Phyrexian mana symbol: a circle crossed by a vertical bar.
     "phyrexian": (_circle_stroke(8, 8, 5), ((8, 1), (8, 15))),
+    "save": (((2, 2), (12, 2), (14, 4), (14, 14), (2, 14), (2, 2)),
+             ((5, 2), (5, 6), (11, 6), (11, 2)), ((5, 14), (5, 9), (11, 9), (11, 14))),
     # Light/dark switch: the sun offers the light mode, the crescent the dark one.
     "sun": (_circle_stroke(8, 8, 3, steps=12), ((8, 1), (8, 3)), ((8, 13), (8, 15)),
             ((1, 8), (3, 8)), ((13, 8), (15, 8)), ((3, 3), (4, 4)), ((12, 12), (13, 13)),
@@ -908,7 +948,12 @@ class DeckPrintApp:
         if sys.platform == "win32":
             self.root.iconbitmap(default=str(icon.with_suffix(".ico")))
             relaunch = () if FROZEN else (str(BASE_DIR / "gui.py"),)
-            windows_shell.configure_window(self.root, icon.with_suffix(".ico"), relaunch)
+            # A one-file executable unpacks its assets to a temporary folder that
+            # disappears on exit: pinned shortcuts use the icon embedded in it.
+            relaunch_icon = f"{sys.executable},0" if FROZEN else None
+            windows_shell.configure_window(
+                self.root, icon.with_suffix(".ico"), relaunch, relaunch_icon
+            )
         else:
             self.root.iconphoto(True, tk.PhotoImage(master=root, file=icon.with_suffix(".png")))
         self.root.geometry("1100x820")
@@ -933,6 +978,8 @@ class DeckPrintApp:
         self.preparation_cancel = None
         self.export_cancel = None
         self.resume_dialog_buttons: dict[str, ttk.Button] = {}
+        self.closed = False
+        self.export_pdf_path: Path | None = None
         self.clearing_cache = False
         self.session_path = session_path
         self.pending_preparation = None
@@ -958,6 +1005,8 @@ class DeckPrintApp:
         self.preview_image_stamps: dict[str, tuple[int, int]] = {}
         self.quality_enabled = False
         self.edition_jobs: queue.Queue = queue.Queue()
+        self.fallback_catalog = None
+        self.fallback_catalog_lock = threading.Lock()
         self.candidate_label_jobs: dict[int, str] = {}
         self.quality_job: str | None = None
         self.quality_dialog: tk.Toplevel | None = None
@@ -1049,6 +1098,10 @@ class DeckPrintApp:
         for event in ("<Leave>", "<FocusOut>", "<ButtonPress>", "<Unmap>", "<Destroy>"):
             self.root.bind_class("DeckAction", event, self._hide_action_hint)
 
+        # Folded until opened; the choice is kept for the rest of the session.
+        self.filters_expanded = False
+        self.preview_toolbar_wrapped = False
+        self.toolbar_layout_job: str | None = None
         self._build()
         for _ in range(PREVIEW_WORKERS):
             threading.Thread(target=self._preview_worker, daemon=True).start()
@@ -1211,6 +1264,10 @@ class DeckPrintApp:
         )
         style.configure(
             "TLabelframe.Label", background=colors["surface"],
+            foreground=colors["accent"], font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "PreviewTitle.TLabel", background=colors["surface"],
             foreground=colors["accent"], font=("Segoe UI", 10, "bold"),
         )
         style.configure(
@@ -1791,41 +1848,51 @@ class DeckPrintApp:
         source_section.columnconfigure(0, weight=1)
         source_heading = ttk.Frame(source_section, style="App.TFrame")
         source_heading.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        ttk.Label(
-            source_heading, text="Paramètres de la prochaine préparation", style="SectionTitle.TLabel"
-        ).pack(side="left")
+        source_heading.columnconfigure(0, weight=1)
+        # Expanded: section title. Folded: one-line summary of the next preparation.
+        self.settings_title = ttk.Label(
+            source_heading, text=SETTINGS_TITLE, style="SectionTitle.TLabel"
+        )
+        self.settings_title.grid(row=0, column=0, sticky="w")
+        settings_actions = ttk.Frame(source_heading, style="App.TFrame")
+        settings_actions.grid(row=0, column=1, sticky="e")
+        self.clear_cache_button = self._icon_button(
+            settings_actions, "remove", text="Supprimer le cache", command=self._clear_cache,
+            style="Quiet.TButton",
+        )
+        self.save_deck_button = self._icon_button(
+            settings_actions, "save", text="Enregistrer le deck", command=self._export_session,
+            style="Quiet.TButton",
+        )
+        self.open_deck_button = self._icon_button(
+            settings_actions, "folder-open", text="Ouvrir un deck", command=self._browse_session,
+            style="Quiet.TButton",
+        )
         self.settings_toggle_button = self._icon_button(
-            source_heading, "up",
+            settings_actions, "up",
             text="Masquer les paramètres",
             style="Quiet.TButton",
             command=lambda: self._set_settings_expanded(not self.settings_content.winfo_manager()),
         )
-        self.settings_toggle_button.pack(side="right")
-        ttk.Button(source_heading, text="Ouvrir un deck", command=self._browse_session).pack(
-            side="right", padx=(0, 6),
-        )
-        ttk.Button(source_heading, text="Enregistrer le deck", command=self._export_session).pack(
-            side="right", padx=(0, 6),
-        )
-        self.clear_cache_button = self._icon_button(
-            source_heading, "remove", text="Supprimer le cache", command=self._clear_cache,
-            style="Quiet.TButton", compound="left",
-        )
-        self.clear_cache_button.pack(side="right", padx=(0, 6))
+        for column, button in enumerate((
+            self.clear_cache_button, self.save_deck_button, self.open_deck_button,
+            self.settings_toggle_button,
+        )):
+            button.grid(row=0, column=column, padx=(0 if column == 0 else 4, 0))
         self.settings_content = ttk.Frame(source_section, style="App.TFrame")
         self.settings_content.grid(row=1, column=0, sticky="ew")
         self.settings_content.columnconfigure(0, weight=1)
-        source_fields = ttk.Frame(self.settings_content, padding=12, style="Section.TFrame")
-        source_fields.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        source_fields = ttk.Frame(self.settings_content, padding=(10, 8), style="Section.TFrame")
+        source_fields.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         source_fields.columnconfigure(0, weight=1)
         choices = ttk.Frame(source_fields, style="Surface.TFrame")
-        choices.grid(row=0, column=0, sticky="w", pady=(0, 6))
+        choices.grid(row=0, column=0, sticky="w", pady=(0, 4))
         ttk.Radiobutton(choices, text="Decklist à coller", value="decklist", variable=self.mode,
                         command=self._switch_source).pack(side="left", padx=(0, 18))
         ttk.Radiobutton(choices, text="URL Moxfield publique", value="moxfield", variable=self.mode,
                         command=self._switch_source).pack(side="left")
         self.deck_text = tk.Text(
-            source_fields, height=6, wrap="none", undo=True, font=("Consolas", 10),
+            source_fields, height=5, wrap="none", undo=True, font=("Consolas", 10),
             background=self.ui_colors["surface"], foreground=self.ui_colors["text"],
             insertbackground=self.ui_colors["accent"],
             selectbackground=self.ui_colors["accent_soft"],
@@ -1846,7 +1913,7 @@ class DeckPrintApp:
         self.url_entry.grid_remove()
 
         options = ttk.Frame(self.settings_content, style="Options.TFrame")
-        options.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        options.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         ttk.Checkbutton(
             options, text="Prévisualiser et inclure les tokens associés",
             variable=self.include_tokens,
@@ -1865,54 +1932,85 @@ class DeckPrintApp:
             style="Compact.Accent.TButton", compound="left",
         )
         self.prepare_button.pack(side="right")
+        for variable in (self.mode, self.include_tokens, self.language_fr, self.language_en):
+            variable.trace_add("write", lambda *_args: self._refresh_settings_title())
 
-        preview_frame = ttk.LabelFrame(
-            self.prep_tab, text="Aperçu des cartes et des impressions",
-            padding=8, style="TLabelframe",
-        )
+        preview_frame = ttk.LabelFrame(self.prep_tab, padding=(6, 2, 6, 6), style="TLabelframe")
         preview_frame.grid(row=1, column=0, sticky="nsew")
         preview_frame.rowconfigure(2, weight=1)
         preview_frame.columnconfigure(0, weight=1)
-        preview_toolbar = ttk.Frame(preview_frame, style="Surface.TFrame")
-        preview_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        # The frame's title line also carries the deck statistics and the
+        # background edition activity, instead of two rows of their own.
+        preview_heading = ttk.Frame(preview_frame, style="Surface.TFrame")
+        ttk.Label(
+            preview_heading, text="Aperçu des cartes et des impressions",
+            style="PreviewTitle.TLabel",
+        ).pack(side="left")
         self.preview_summary = ttk.Label(
-            preview_toolbar, text="Aucun deck préparé.", style="SurfaceMuted.TLabel"
+            preview_heading, text="Aucun deck préparé.", style="SurfaceMuted.TLabel"
         )
-        self.preview_summary.grid(row=1, column=0, columnspan=4, sticky="w", pady=(5, 0))
-        self.preview_search_toggle = self._icon_button(
-            preview_toolbar, "filters-open", text="Masquer la recherche et les filtres", style="Quiet.TButton",
-            command=lambda: self._set_preview_search_expanded(
-                not self.preview_search_bar.winfo_manager()
-            ),
-        )
-        self.preview_search_toggle.grid(row=0, column=0, sticky="w")
+        self.preview_summary.pack(side="left", padx=(12, 0))
+        # A narrow window clips the title line: the hint gives the full text.
+        # None: the hint repeats whatever the summary currently says.
+        self.preview_summary.action_hint_text = None
+        self.preview_summary.bindtags(("DeckAction", *self.preview_summary.bindtags()))
+        self.edition_activity = tk.StringVar(value="")
+        ttk.Label(
+            preview_heading, textvariable=self.edition_activity, style="SurfaceMuted.TLabel"
+        ).pack(side="left", padx=(12, 0))
+        preview_frame.configure(labelwidget=preview_heading)
+
+        self.preview_toolbar = preview_toolbar = ttk.Frame(preview_frame, style="Surface.TFrame")
+        preview_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(2, 6))
         preview_toolbar.columnconfigure(2, weight=1)
         self.add_cards_button = self._icon_button(
             preview_toolbar, "plus", text="Ajouter des cartes", style="Quiet.TButton",
             command=self._open_add_cards, state="disabled", compound="left",
         )
-        self.add_cards_button.grid(row=0, column=2, sticky="w", padx=(8, 0))
-        self.preview_search_bar = search_bar = ttk.Frame(preview_frame, style="Surface.TFrame")
-        search_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.add_cards_button.grid(row=0, column=0, sticky="w")
+        self.preview_review_exit = self._icon_button(
+            preview_toolbar, "back", text="Quitter la vue qualité",
+            command=self._leave_preview_review, style="Quiet.TButton",
+        )
+        self.preview_review_exit.grid(row=0, column=1, sticky="w", padx=(6, 0))
+        self.preview_review_exit.grid_remove()
+        search_bar = ttk.Frame(preview_toolbar, style="Surface.TFrame")
+        search_bar.grid(row=0, column=2, sticky="ew", padx=(10, 0))
         search_bar.columnconfigure(1, weight=1)
-        ttk.Label(
-            search_bar, text="Rechercher parmi les visuels :", style="SurfaceMuted.TLabel"
-        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(search_bar, text="Rechercher :", style="SurfaceMuted.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 6)
+        )
         self.preview_search_entry = ttk.Entry(
-            search_bar, textvariable=self.preview_search_text
+            search_bar, textvariable=self.preview_search_text, width=16
         )
         self.preview_search_entry.grid(row=0, column=1, sticky="ew")
         self.preview_search_result = tk.StringVar(value="Aucun visuel chargé")
         ttk.Label(
             search_bar, textvariable=self.preview_search_result, style="SurfaceMuted.TLabel"
-        ).grid(row=0, column=2, sticky="e", padx=(10, 8))
+        ).grid(row=0, column=2, sticky="e", padx=(8, 4))
         self.preview_search_clear = self._icon_button(
-            search_bar, "close", text="Effacer", style="Quiet.TButton",
+            search_bar, "close", text="Effacer la recherche", style="Quiet.TButton",
             command=lambda: self.preview_search_text.set(""),
         )
         self.preview_search_clear.grid(row=0, column=3, sticky="e")
-        display_controls = ttk.Frame(preview_toolbar, style="Surface.TFrame")
-        display_controls.grid(row=0, column=3, sticky="e")
+        filters_control = ttk.Frame(preview_toolbar, style="Surface.TFrame")
+        filters_control.grid(row=0, column=3, sticky="w", padx=(10, 0))
+        self.filters_toggle_button = self._icon_button(
+            filters_control, "filters-closed", text="Filtres", style="Quiet.TButton",
+            compound="left", command=lambda: self._set_filters_expanded(
+                not self.preview_filter_panel.winfo_manager()
+            ),
+        )
+        self.filters_toggle_button.pack(side="left")
+        # Active filters stay readable when the panel is folded.
+        self.filters_summary = ttk.Label(
+            filters_control, text="", style="SurfaceMuted.TLabel"
+        )
+        self.filters_summary.pack(side="left", padx=(6, 0))
+        self.preview_display_controls = display_controls = ttk.Frame(
+            preview_toolbar, style="Surface.TFrame"
+        )
+        display_controls.grid(row=0, column=4, sticky="e", padx=(10, 0))
         ttk.Label(display_controls, text="Affichage :", style="SurfaceMuted.TLabel").pack(
             side="left", padx=(0, 7)
         )
@@ -1943,16 +2041,14 @@ class DeckPrintApp:
             display_controls, text="Agrandir au survol", variable=self.hover_zoom_enabled,
             command=self._hide_list_zoom,
         )
-        format_bar = ttk.Frame(search_bar, style="Surface.TFrame")
-        format_bar.grid(row=2, column=0, columnspan=5, sticky="w")
-        self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
-        self.edition_languages = {
-            lang: tk.BooleanVar(master=self.root, value=True) for lang in ("fr", "en")
-        }
-        self._add_edition_filters(format_bar)
-        self.extension_picker = self._extension_picker(format_bar, self._apply_deck_extension)
-        self.preview_filters = ttk.Frame(search_bar, style="Preview.TFrame", padding=(7, 4))
-        self.preview_filters.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(5, 0))
+        preview_toolbar.bind("<Configure>", self._layout_preview_toolbar)
+
+        # Secondary filters: folded by default, opened with « Filtres ».
+        self.preview_filter_panel = filter_panel = ttk.Frame(preview_frame, style="Surface.TFrame")
+        filter_panel.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        filter_panel.columnconfigure(0, weight=1)
+        self.preview_filters = ttk.Frame(filter_panel, style="Preview.TFrame", padding=(7, 4))
+        self.preview_filters.grid(row=0, column=0, sticky="ew")
         self.preview_filters.columnconfigure(1, weight=1)
         ttk.Label(
             self.preview_filters, text="Types de carte", style="PreviewFilter.TLabel",
@@ -1971,16 +2067,21 @@ class DeckPrintApp:
             style="PreviewFilter.TLabel",
         )
         self.preview_type_hint.grid(row=0, column=0, sticky="w", pady=4)
-        self.preview_review_exit = self._icon_button(
-            preview_toolbar, "back", text="Quitter la vue qualité",
-            command=self._leave_preview_review, style="Quiet.TButton",
+        format_bar = ttk.Frame(filter_panel, style="Surface.TFrame")
+        format_bar.grid(row=1, column=0, sticky="w", pady=(5, 0))
+        self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
+        self.edition_languages = {
+            lang: tk.BooleanVar(master=self.root, value=True) for lang in ("fr", "en")
+        }
+        self._add_edition_filters(format_bar)
+        self.extension_picker = self._extension_picker(format_bar, self._apply_deck_extension)
+        self.extension_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: self._update_filters_badge(), add="+"
         )
-        self.preview_review_exit.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        self.preview_review_exit.grid_remove()
-        self.edition_activity = tk.StringVar(value="")
-        ttk.Label(
-            search_bar, textvariable=self.edition_activity, style="SurfaceMuted.TLabel"
-        ).grid(row=3, column=0, columnspan=5, sticky="w")
+        for variable in (*self.edition_filters, *self.edition_languages.values()):
+            variable.trace_add("write", lambda *_args: self._update_filters_badge())
+        self._bind_escape_to_close_filters(filter_panel)
+        self._set_filters_expanded(self.filters_expanded)
         self.preview_canvas_host = ttk.Frame(preview_frame, style="App.TFrame")
         self.preview_canvas_host.grid(row=2, column=0, sticky="nsew")
         self.preview_canvas_host.rowconfigure(0, weight=1)
@@ -2143,6 +2244,7 @@ class DeckPrintApp:
             self.preview_review_exit.grid_remove()
         else:
             self.preview_review_exit.grid()
+        self._update_filters_badge()
 
     def _layout_preview_type_tags(self, _event=None) -> None:
         if not self.preview_type_buttons:
@@ -2200,15 +2302,101 @@ class DeckPrintApp:
         self.preview_search_text.set(query)
         self._apply_preview_search()
 
-    def _set_preview_search_expanded(self, expanded: bool) -> None:
+    def _set_filters_expanded(self, expanded: bool) -> None:
+        self.filters_expanded = expanded
         if expanded:
-            self.preview_search_bar.grid()
-            self.preview_search_toggle.configure(text="Masquer la recherche et les filtres")
-            self._set_action_icon(self.preview_search_toggle, "filters-open")
+            self.preview_filter_panel.grid()
+            self._set_action_icon(self.filters_toggle_button, "filters-open")
         else:
-            self.preview_search_bar.grid_remove()
-            self.preview_search_toggle.configure(text="Afficher la recherche et les filtres")
-            self._set_action_icon(self.preview_search_toggle, "filters-closed")
+            self.preview_filter_panel.grid_remove()
+            self._set_action_icon(self.filters_toggle_button, "filters-closed")
+        self._update_filters_badge()
+
+    def _active_filter_labels(self) -> list[str]:
+        """Readable list of the filters narrowing the grid or the edition menus."""
+        labels: list[str] = []
+        if self.active_preview_types:
+            labels.append(", ".join(sorted(self.active_preview_types)))
+        for label, variable in zip(
+            ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
+        ):
+            if variable.get():
+                labels.append(label)
+        languages = [code.upper() for code, variable in self.edition_languages.items() if variable.get()]
+        # No language ticked shows every edition, like all of them ticked.
+        if 0 < len(languages) < len(self.edition_languages):
+            labels.append("Éditions " + " + ".join(languages))
+        extension = self.extension_picker.get()
+        if extension and extension != "Toutes les extensions":
+            labels.append(extension)
+        return labels
+
+    def _update_filters_badge(self) -> None:
+        if not hasattr(self, "filters_summary"):
+            return
+        labels = self._active_filter_labels()
+        count = len(labels)
+        self.filters_toggle_button.configure(text=f"Filtres ({count})" if count else "Filtres")
+        summary = " · ".join(labels)
+        action = "Masquer les filtres" if self.filters_expanded else "Afficher les filtres"
+        self.filters_toggle_button.action_hint_text = (
+            f"{action} · {summary}" if summary else action
+        )
+        if self.filters_expanded or not summary:
+            self.filters_summary.configure(text="")
+        elif len(summary) > FILTERS_SUMMARY_CHARS:
+            self.filters_summary.configure(text=summary[:FILTERS_SUMMARY_CHARS - 1].rstrip() + "…")
+        else:
+            self.filters_summary.configure(text=summary)
+        self._schedule_toolbar_layout()
+
+    def _schedule_toolbar_layout(self) -> None:
+        """Lay the toolbar out once Tk has measured the labels that just changed."""
+        if self.toolbar_layout_job is None:
+            self.toolbar_layout_job = self.root.after_idle(self._run_toolbar_layout)
+
+    def _run_toolbar_layout(self) -> None:
+        self.toolbar_layout_job = None
+        self._layout_preview_toolbar()
+
+    def _bind_escape_to_close_filters(self, panel: ttk.Frame) -> None:
+        self.root.bind_all(
+            "<Escape>", lambda _event: self._close_filters_on_escape(panel), add="+",
+        )
+
+    def _close_filters_on_escape(self, panel: ttk.Frame) -> str | None:
+        """Fold the filters when Escape is pressed with the focus inside them."""
+        focus = self.root.focus_get()
+        if not self.filters_expanded or focus is None or not str(focus).startswith(str(panel)):
+            return None
+        self._set_filters_expanded(False)
+        self.filters_toggle_button.focus_set()
+        return "break"
+
+    def _preview_toolbar_needed_width(self) -> int:
+        """Width the tools and the display settings need on a single line."""
+        display = self.preview_display_controls
+        return display.winfo_reqwidth() + sum(
+            child.winfo_reqwidth() + 10
+            for child in self.preview_toolbar.grid_slaves(row=0)
+            if child is not display
+        ) + 10
+
+    def _layout_preview_toolbar(self, _event: tk.Event | None = None) -> None:
+        """Move the display settings under the tools when one line is too narrow."""
+        toolbar = self.preview_toolbar
+        width = toolbar.winfo_width()
+        if width <= 1:
+            return
+        display = self.preview_display_controls
+        wrap = width < self._preview_toolbar_needed_width()
+        if wrap == self.preview_toolbar_wrapped:
+            return
+        self.preview_toolbar_wrapped = wrap
+        if wrap:
+            display.grid_configure(row=1, column=0, columnspan=5, sticky="w", padx=0, pady=(6, 0))
+        else:
+            display.grid_configure(row=0, column=4, columnspan=1, sticky="e", padx=(10, 0), pady=0)
 
     def _preview_layout_changed(self) -> None:
         self._cancel_preview_wheel()
@@ -2390,6 +2578,7 @@ class DeckPrintApp:
         else:
             summary = f"{total_entries} visuels chargés"
         self.preview_search_result.set(summary)
+        self._schedule_toolbar_layout()
         self._update_copy_navigation()
         self._schedule_virtual_tile_sync()
         self._update_sticky_preview_heading()
@@ -2751,6 +2940,11 @@ class DeckPrintApp:
         grab = self.root.tk.call("grab", "current", str(self.root))
         if grab and self.root.tk.call("winfo", "class", grab) == "ComboboxPopdown":
             return
+        # A dialog above the preview (add cards, resume prompt, quality details)
+        # keeps its wheel: the hidden preview must not scroll behind it.
+        widget = getattr(event, "widget", None)
+        if isinstance(widget, tk.Misc) and widget.winfo_toplevel() is not self.root:
+            return
 
         if hasattr(event, "x_root") and hasattr(event, "y_root"):
             pointer_x, pointer_y = event.x_root, event.y_root
@@ -2893,6 +3087,27 @@ class DeckPrintApp:
             self.settings_content.grid_remove()
             self.settings_toggle_button.configure(text="Afficher les paramètres")
             self._set_action_icon(self.settings_toggle_button, "down")
+        self._refresh_settings_title()
+
+    def _settings_summary(self) -> str:
+        if self.mode.get() == "moxfield":
+            source = "URL Moxfield"
+        else:
+            lines = sum(1 for line in self.deck_text.get("1.0", "end-1c").splitlines() if line.strip())
+            source = f"Decklist · {lines} ligne{'s' if lines > 1 else ''}" if lines else "Decklist vide"
+        languages = " + ".join(
+            code for code, variable in (("FR", self.language_fr), ("EN", self.language_en))
+            if variable.get()
+        )
+        tokens = "tokens inclus" if self.include_tokens.get() else "sans tokens"
+        return f"Prochaine préparation : {source} · {languages} · {tokens}"
+
+    def _refresh_settings_title(self) -> None:
+        """Show the section title when open, and what will be prepared when folded."""
+        if not hasattr(self, "settings_title"):
+            return
+        expanded = bool(self.settings_content.winfo_manager())
+        self.settings_title.configure(text=SETTINGS_TITLE if expanded else self._settings_summary())
 
     def _focus_decklist(self, _event=None) -> str:
         self.deck_text.focus_set()
@@ -2905,6 +3120,7 @@ class DeckPrintApp:
             self.decklist_example.place(x=11, y=9)
         else:
             self.decklist_example.place_forget()
+        self._refresh_settings_title()
 
     def _switch_source(self):
         if self.mode.get() == "decklist":
@@ -2935,11 +3151,19 @@ class DeckPrintApp:
             parent=self.root, title="Charger une decklist", initialdir=str(Path.home() if FROZEN else BASE_DIR),
             filetypes=(("Listes de deck", "*.txt *.dek *.dec *.csv"), ("Tous les fichiers", "*.*")))
         if path:
+            try:
+                text = Path(path).read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                # Keep the typed decklist when the file cannot be read.
+                detail = "le fichier n’est pas encodé en UTF-8." if isinstance(
+                    exc, UnicodeDecodeError) else str(exc)
+                messagebox.showerror("Chargement impossible", detail, parent=self.root)
+                return
             self._set_settings_expanded(True)
             self.mode.set("decklist")
             self._switch_source()
             self.deck_text.delete("1.0", "end")
-            self.deck_text.insert("1.0", Path(path).read_text(encoding="utf-8-sig"))
+            self.deck_text.insert("1.0", text)
 
     def _browse_output(self):
         path = filedialog.askdirectory(
@@ -3017,16 +3241,29 @@ class DeckPrintApp:
         self.clear_cache_button.configure(state="disabled")
         self.status.set("Suppression du cache…")
         self.preview_image_stamps.clear()
-        threading.Thread(
-            target=lambda: self.events.put((
-                "cache_cleared", cache_cleanup.clear_directories((PREVIEW_DIR, IMAGES_DIR)),
-            )),
-            daemon=True,
-        ).start()
+        self._update_export_buttons()
 
-    def _cache_cleared(self, result: cache_cleanup.CleanupResult) -> None:
+        def clear() -> None:
+            # Always report back, or the button would stay disabled.
+            try:
+                result: cache_cleanup.CleanupResult | Exception = (
+                    cache_cleanup.clear_directories((PREVIEW_DIR, IMAGES_DIR))
+                )
+            except Exception as exc:
+                result = exc
+            self.events.put(("cache_cleared", result))
+
+        threading.Thread(target=clear, daemon=True).start()
+
+    def _cache_cleared(self, result: cache_cleanup.CleanupResult | Exception) -> None:
         self.clearing_cache = False
         self.clear_cache_button.configure(state="normal")
+        self._update_export_buttons()
+        if isinstance(result, Exception):
+            message = f"Suppression du cache interrompue : {result}"
+            self.status.set(message)
+            self._append_log(f"[CACHE] {message}")
+            return
         message = (
             f"Cache supprimé : {result.files} fichiers, "
             f"{cache_cleanup.format_size(result.freed_bytes)} libérés."
@@ -3041,6 +3278,11 @@ class DeckPrintApp:
             self._commit_preview_quantity(item)
         cards = [deck_session.snapshot_item(item) for item in self.card_items]
         tokens = [deck_session.snapshot_item(item) for item in self.token_items]
+        partial_cards, partial_tokens = cards, tokens
+        if self.resume_items is not None:
+            # Saved choices of cards that have not arrived again yet.
+            partial_cards = [*cards, *self.resume_items[0]]
+            partial_tokens = [*tokens, *self.resume_items[1]]
         return {
             "source": self.deck_text.get("1.0", "end-1c"),
             "url": self.moxfield_url.get(),
@@ -3051,8 +3293,8 @@ class DeckPrintApp:
             "pdf_name": self.pdf_name.get(),
             "auto_pdf_name": self.auto_pdf_name,
             "pending": self.pending_preparation,
-            "partial_cards": cards if self.preparation_loading else [],
-            "partial_tokens": tokens if self.preparation_loading else [],
+            "partial_cards": partial_cards if self.preparation_loading else [],
+            "partial_tokens": partial_tokens if self.preparation_loading else [],
             "deck": {
                 "rows": self.rows, "cards": cards, "tokens": tokens,
                 "include_tokens": self.prepared_include_tokens,
@@ -3089,6 +3331,8 @@ class DeckPrintApp:
             self.status.set("Deck enregistré.")
 
     def _browse_session(self) -> None:
+        if self._cache_is_clearing():
+            return
         if self.progress_started is not None:
             messagebox.showinfo("Traitement en cours", "Arrête le traitement avant d’ouvrir un deck.", parent=self.root)
             return
@@ -3106,12 +3350,26 @@ class DeckPrintApp:
             data = deck_session.load_session(path)
             saved_at = datetime.fromtimestamp(path.stat().st_mtime)
         except (OSError, ValueError) as exc:
-            self._append_log(f"[SAUVEGARDE] Dernier deck illisible, ignoré : {exc}")
+            # Set the file aside: the next close would otherwise overwrite it.
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            kept = path.with_name(f"{path.stem}.illisible-{stamp}{path.suffix}")
+            try:
+                path.replace(kept)
+            except OSError as move_error:
+                self._append_log(
+                    f"[SAUVEGARDE] Dernier deck illisible ({exc}) et impossible à mettre "
+                    f"de côté ({move_error}) : il sera remplacé à la fermeture."
+                )
+                return
+            self._append_log(f"[SAUVEGARDE] Dernier deck illisible, conservé dans {kept} : {exc}")
             return
         summary = deck_session.describe_session(data)
         if summary is None:
             return
-        if self._ask_resume_session(summary, saved_at.strftime("%d/%m/%Y à %H:%M")):
+        resume = self._ask_resume_session(summary, saved_at.strftime("%d/%m/%Y à %H:%M"))
+        if self.closed:
+            return  # The main window was closed while the prompt was open.
+        if resume:
             self._apply_session(data)
         else:
             self.status.set("Nouveau deck.")
@@ -3162,6 +3420,8 @@ class DeckPrintApp:
         resume_button.focus_set()
         self.root.wait_window(dialog)
         self.resume_dialog_buttons = {}
+        if self.closed:
+            return False
         return resume.get()
 
     def _restore_session_file(self, path: Path) -> None:
@@ -3204,6 +3464,10 @@ class DeckPrintApp:
             )
 
     @staticmethod
+    def _partial_card_key(item: dict) -> tuple[object, object]:
+        return item.get("index"), item.get("name")
+
+    @staticmethod
     def _restore_partial_editions(items, saved_items, key) -> None:
         by_key = {key(item): item for item in saved_items}
         for item in items:
@@ -3218,7 +3482,8 @@ class DeckPrintApp:
                     item[field] = saved[field]
 
     def _can_add_cards(self) -> bool:
-        return (self.prepared and not self.adding_cards and not self.checking_preparation
+        return (self.prepared and not self.adding_cards and not self.clearing_cache
+                and not self.checking_preparation
                 and not self.waiting_export_checks and self.progress_phase != "PDF"
                 and self.process is None)
 
@@ -3240,8 +3505,13 @@ class DeckPrintApp:
         )
         self.worker.start()
 
+    def _cache_is_clearing(self) -> bool:
+        if self.clearing_cache:
+            self.status.set("Attends la fin de la suppression du cache.")
+        return self.clearing_cache
+
     def prepare(self):
-        if self.adding_cards or (self.worker and self.worker.is_alive()):
+        if self.adding_cards or (self.worker and self.worker.is_alive()) or self._cache_is_clearing():
             return
         if self.mode.get() == "moxfield":
             source = self.moxfield_url.get().strip()
@@ -3295,13 +3565,18 @@ class DeckPrintApp:
             if self.export_cancel is not None:
                 self.export_cancel.set()
             if self.process is not None and self.process.poll() is None:
-                self.process.terminate()
+                self._terminate_process_async(self.process)
             self.stop_preparation_button.state(["disabled"])
             self.status.set("Arrêt de la génération…")
         elif self.prepared and (self.checking_preparation or self.waiting_export_checks):
             self._stop_visual_checks()
         else:
             self._stop_preparation()
+
+    @staticmethod
+    def _terminate_process_async(process: subprocess.Popen[str]) -> None:
+        # taskkill is a process of its own: keep the UI thread responsive.
+        threading.Thread(target=terminate_process_tree, args=(process,), daemon=True).start()
 
     def _stop_visual_checks(self):
         self.checking_preparation = False
@@ -3717,11 +3992,13 @@ class DeckPrintApp:
     def _install_preparation(self, result: dict, *, restored: bool = False):
         self.pending_preparation = None
         if self.resume_items is not None:
+            # Cards shown while loading already got their saved choices.
             saved_cards, saved_tokens = self.resume_items
             self.resume_items = None
-            self._restore_partial_editions(result["cards"], saved_cards, lambda item: (item["index"], item["name"]))
-            self._restore_partial_editions(result["tokens"], saved_tokens, generator.token_selection_key)
-            self._clear_preview()
+            if not self.preparation_loading:
+                self._restore_partial_editions(result["cards"], saved_cards, self._partial_card_key)
+                self._restore_partial_editions(result["tokens"], saved_tokens, generator.token_selection_key)
+                self._clear_preview()
             self.quality_enabled = True
         if self.preparation_loading:
             self.preparation_loading = False
@@ -3827,7 +4104,17 @@ class DeckPrintApp:
     def _append_prepared_item(self, item: dict) -> None:
         if not self.preparation_loading:
             return
-        items = self.token_items if item["kind"] == "token" else self.card_items
+        token = item["kind"] == "token"
+        if self.resume_items is not None:
+            # Apply the interrupted session's choices as soon as the card is shown,
+            # so that new changes and a new interruption both keep them.
+            saved = self.resume_items[1 if token else 0]
+            key = generator.token_selection_key if token else self._partial_card_key
+            matches = [entry for entry in saved if key(entry) == key(item)]
+            self._restore_partial_editions([item], matches[:1], key)
+            if matches:
+                saved.remove(matches[0])
+        items = self.token_items if token else self.card_items
         items.append(item)
         if self.preparation_layout_job is None:
             self.preparation_layout_job = self.root.after(40, self._refresh_prepared_sections)
@@ -4010,6 +4297,8 @@ class DeckPrintApp:
         previous = picker.get()
         picker.configure(values=values)
         picker.set(previous if previous in values else values[0])
+        if picker is self.extension_picker:
+            self._update_filters_badge()
 
     def _extension_matches(self, item, picker):
         key = picker.get().rsplit(" (", 1)[-1].casefold()
@@ -4050,10 +4339,12 @@ class DeckPrintApp:
         state = self.copy_popup_state
         matches = self._extension_matches(state["item"], picker)
         indices = self._extension_indices(state["item"], picker)
+        # Prefer the extension's printings that the edition filters keep.
+        allowed = [index for index in indices if index in matches] or matches
         for index, row in enumerate(state["rows"]):
             choice = row["choice"]
-            if matches and choice.current() not in matches:
-                choice.current(matches[0])
+            if allowed and choice.current() not in allowed:
+                choice.current(allowed[0])
                 self._queue_copy_popup_preview(index)
             self._update_copy_edition_arrows(row, indices)
 
@@ -4328,6 +4619,7 @@ class DeckPrintApp:
             image_widget.configure(
                 image=missing if not options else "",
                 text="" if not options
+                else "Aucun visuel disponible" if face_count == 0
                 else "!" if error and self.preview_layout.get() == "list"
                 else "Aperçu indisponible" if error
                 else "…" if self.preview_layout.get() == "list"
@@ -4514,6 +4806,11 @@ class DeckPrintApp:
         item = state["item"]
         removed = self._confirm_removed_copies(item, state["window"])
         if removed is None:
+            # The number dialog releases its grab without restoring the popup's:
+            # take it back, or the main window would accept clicks again.
+            window = state["window"]
+            if self.copy_popup_state is state and window.winfo_exists():
+                window.grab_set()
             return
         target = item
         if removed == item["quantity"]:
@@ -4681,7 +4978,8 @@ class DeckPrintApp:
         copies = sum(item["quantity"] for item in cards)
         tokens = sum(item["quantity"] for item in self.token_items)
         missing = sum(1 for item in cards if not item.get("selected"))
-        warning = f" · {missing} impression(s) introuvable(s)" if missing else ""
+        # Listed first so that a narrow window clips the counts, not the warning.
+        warning = f"{missing} impression(s) introuvable(s) · " if missing else ""
         names = set()
         for item in cards:
             selected = item.get("selected") or {}
@@ -4692,10 +4990,11 @@ class DeckPrintApp:
             names.add(generator.norm(name))
         copies_label = "carte" if copies == 1 else "cartes"
         distinct_label = "carte différente" if len(names) == 1 else "cartes différentes"
-        self.preview_summary.configure(
-            text=f"{copies} {copies_label} hors jetons · {copies + tokens} avec jetons "
-                 f"· {len(names)} {distinct_label}{warning}"
+        text = (
+            f"{warning}{copies} {copies_label} hors jetons · {copies + tokens} avec jetons "
+            f"· {len(names)} {distinct_label}"
         )
+        self.preview_summary.configure(text=text)
         return copies, tokens
 
     def _has_printable_items(self) -> bool:
@@ -4707,7 +5006,8 @@ class DeckPrintApp:
         self.continue_button.configure(state="normal" if can_export else "disabled")
         self._update_copy_navigation()
         self.generate_button.configure(
-            state="normal" if can_export and self.process is None else "disabled"
+            state="normal" if can_export and self.process is None and not self.clearing_cache
+            else "disabled"
         )
 
     def _schedule_single_preview(self):
@@ -4951,6 +5251,11 @@ class DeckPrintApp:
         self._schedule_virtual_tile_sync()
 
     def _open_copy_editions(self, kind: str, grid_index: int):
+        if (state := self.copy_popup_state) is not None:
+            # One edition window at a time: its state is shared.
+            state["window"].lift()
+            state["window"].focus_set()
+            return
         self._hide_list_zoom()
         item = self._item_for(kind, grid_index)
         quantity = int(item.get("quantity", 1))
@@ -5198,11 +5503,15 @@ class DeckPrintApp:
                      if str(card.get("id", "")) == selected_ids[0]),
                     -1,
                 )
-                if first >= 0:
+                current = str((item.get("selected") or {}).get("id", ""))
+                if first >= 0 and current != selected_ids[0]:
                     self._variant_changed(
                         state["kind"], state["grid_index"], reset_copy_choices=False,
                         selected_index=first,
                     )
+                else:
+                    # Same edition: keep its notes and previews, measure the copies.
+                    self._queue_item_quality(item)
                 self._update_copy_choice_button(item)
         window = state["window"]
         try:
@@ -5467,18 +5776,40 @@ class DeckPrintApp:
         scryfall_printings = []
         gatherer_error = ""
         scryfall_errors = []
-        session = requests.Session()
-        session.headers.update(generator.HEADERS)
+        session: requests.Session | None = None
+        own_session: requests.Session | None = None
         try:
-            catalog = getattr(self, "prepared_catalog", None)
-            if catalog is None:
-                catalog = generator.GathererCatalog(CACHE_DIR, self.api_logger)
+            catalog = getattr(self, "prepared_catalog", None) or self._fallback_catalog()
+            # The catalog owns this session and its request pacing.
             session = generator.metadata_session(catalog)
             gatherer_printings = generator.printings_for_name(catalog, name)
             gatherer_printings = [card for card in gatherer_printings
                                   if card.get("lang") in {"fr", "en"} and generator.has_printable_image(card)]
         except Exception as exc:
             gatherer_error = str(exc)
+        if session is None:
+            session = own_session = requests.Session()
+            session.headers.update(generator.HEADERS)
+        try:
+            scryfall_printings = self._placeholder_scryfall_printings(
+                session, kind, name, oracle_id, scryfall_errors)
+        finally:
+            if own_session is not None:
+                own_session.close()
+        self.events.put(("placeholder_editions_ready", (
+            kind, grid_index, generation, gatherer_printings, scryfall_printings,
+            gatherer_error, "; ".join(scryfall_errors))))
+
+    def _fallback_catalog(self):
+        """One shared catalog for a restored deck, so requests keep one pace."""
+        with self.fallback_catalog_lock:
+            if self.fallback_catalog is None:
+                self.fallback_catalog = generator.GathererCatalog(CACHE_DIR, self.api_logger)
+            return self.fallback_catalog
+
+    def _placeholder_scryfall_printings(self, session: requests.Session, kind: str, name: str,
+                                        oracle_id: str | None, errors: list[str]) -> list[dict]:
+        scryfall_printings: list[dict] = []
         for language in ("fr", "en"):
             try:
                 results = generator.scryfall_printings_for_name(
@@ -5490,10 +5821,8 @@ class DeckPrintApp:
                                 generator.is_scryfall_token_printing(card, oracle_id))]
                 scryfall_printings.extend(results)
             except Exception as exc:
-                scryfall_errors.append(f"{language.upper()}: {exc}")
-        self.events.put(("placeholder_editions_ready", (
-            kind, grid_index, generation, gatherer_printings, scryfall_printings,
-            gatherer_error, "; ".join(scryfall_errors))))
+                errors.append(f"{language.upper()}: {exc}")
+        return scryfall_printings
 
     def _add_placeholder_editions(self, kind: str, grid_index: int, generation: object,
                                   gatherer_printings: list[dict],
@@ -6353,6 +6682,8 @@ class DeckPrintApp:
         self.auto_pdf_name = default
 
     def generate(self):
+        if self._cache_is_clearing():
+            return
         if (not self.prepared or self.adding_cards or not self._has_printable_items()
                 or self.progress_phase == "PDF"
                 or (self.process and self.process.poll() is None)):
@@ -6371,6 +6702,10 @@ class DeckPrintApp:
             findings, pending = self._quality_findings()
             if pending:
                 if not self.checking_preparation and not self.waiting_export_checks:
+                    # Stopping the checks dropped their jobs: measure what is left.
+                    for item in (*self.card_items, *self.token_items):
+                        if item["quantity"] > 0:
+                            self._queue_item_quality(item)
                     self.waiting_export_checks = True
                     self._update_export_buttons()
                     self._start_progress("Mesure des visuels avant export…")
@@ -6480,11 +6815,15 @@ class DeckPrintApp:
         # The selected originals already passed preflight. Give the PDF worker
         # the disk and CPU while its input is packaged and compressed.
         self.preview_jobs.pause()
-        self.worker = threading.Thread(target=self._run_process, args=(command, env, inputs), daemon=True)
+        self.export_pdf_path = pdf_path
+        self.worker = threading.Thread(
+            target=self._run_process, args=(command, env, inputs),
+            kwargs={"output_pdf": pdf_path}, daemon=True,
+        )
         self.worker.start()
 
     def _run_process(self, command: list[str], env: dict[str, str],
-                     inputs: tuple[tuple[Path, str], ...] = ()):
+                     inputs: tuple[tuple[Path, str], ...] = (), output_pdf: Path | None = None):
         cancel = self.export_cancel
         try:
             for path, contents in inputs:
@@ -6499,7 +6838,7 @@ class DeckPrintApp:
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if cancel is not None and cancel.is_set() and self.process.poll() is None:
-                self.process.terminate()
+                terminate_process_tree(self.process)
             assert self.process.stdout is not None
             reported_pdf = None
             for line in self.process.stdout:
@@ -6509,7 +6848,10 @@ class DeckPrintApp:
                     reported_pdf = pdf_path
                 else:
                     self.events.put(("log", message))
-            self.events.put(("done", (self.process.wait(), reported_pdf)))
+            code = self.process.wait()
+            if output_pdf is not None and cancel is not None and cancel.is_set():
+                remove_partial_pdfs(output_pdf)
+            self.events.put(("done", (code, reported_pdf)))
         except Exception as exc:
             self.events.put(("error", str(exc)))
 
@@ -6738,16 +7080,18 @@ class DeckPrintApp:
             os.startfile(str(path))
 
     def close(self):
+        if self.closed:
+            return
         self._cancel_preview_wheel()
         self._hide_list_zoom()
-        if self.process and self.process.poll() is None:
-            if not messagebox.askyesno(
-                "Génération en cours", "Arrêter la génération et fermer l’application ?",
-                parent=self.root,
-            ):
-                return
-            self.process.terminate()
-        if self.session_path is not None:
+        running = self.process if self.process and self.process.poll() is None else None
+        if running is not None and not messagebox.askyesno(
+            "Génération en cours", "Arrêter la génération et fermer l’application ?",
+            parent=self.root,
+        ):
+            return
+        # While the resume prompt is open, the saved deck is still the one offered.
+        if self.session_path is not None and not self.resume_dialog_buttons:
             try:
                 deck_session.save_session(self.session_path, self._session_data())
             except (OSError, ValueError, TypeError) as exc:
@@ -6757,12 +7101,34 @@ class DeckPrintApp:
                     parent=self.root,
                 ):
                     return
+        # Stop the export only once closing is certain.
         if self.export_cancel is not None:
             self.export_cancel.set()
+        if running is not None:
+            terminate_process_tree(running)
+            # The export thread is a daemon that exits with the application:
+            # clean the partial PDF here.
+            try:
+                running.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            if self.export_pdf_path is not None:
+                remove_partial_pdfs(self.export_pdf_path)
         if self.preparation_cancel is not None:
             self.preparation_cancel.set()
+        self.closed = True
         self._hide_action_hint()
+        if self.toolbar_layout_job is not None:
+            self.root.after_cancel(self.toolbar_layout_job)
+            self.toolbar_layout_job = None
         self.preview_jobs.close()
+        # Queued edition searches would delay the workers' exit: drop them.
+        self.preview_generation = object()
+        while True:
+            try:
+                self.edition_jobs.get_nowait()
+            except queue.Empty:
+                break
         for _ in range(2):
             self.edition_jobs.put(None)
         self.root.destroy()

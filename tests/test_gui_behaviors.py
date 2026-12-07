@@ -82,6 +82,7 @@ def _hidden_app() -> Generator[gui.DeckPrintApp]:
             # ses propres patches (time.sleep…) et toucherait Tcl en parallèle.
             for thread in set(threading.enumerate()) - existing_threads:
                 thread.join(timeout=10)
+                assert not thread.is_alive(), f"Thread encore actif : {thread.name}"
     finally:
         gc.collect()
         if collecting:
@@ -1527,10 +1528,16 @@ def test_generate_builds_cli_command_from_current_prepared_choices(
             """Capturer la commande sans lancer de processus externe."""
 
             def __init__(
-                self, *, target: object, args: tuple[object, ...], daemon: bool
+                self,
+                *,
+                target: object,
+                args: tuple[object, ...],
+                daemon: bool,
+                kwargs: dict[str, object] | None = None,
             ) -> None:
                 self.target = target
                 self.args = args
+                self.kwargs = kwargs
                 self.daemon = daemon
 
             def start(self) -> None:
@@ -1671,9 +1678,8 @@ def test_copy_edition_popup_commits_independent_printings() -> None:
 
         assert item["copy_printing_ids"] == ["printing-fr", "printing-en"]
         assert choice.current() == 0
-        variant_changed.assert_called_once_with(
-            "card", 0, reset_copy_choices=False, selected_index=0
-        )
+        # The first copy keeps its edition: the card's notes and previews stay.
+        variant_changed.assert_not_called()
 
 
 def test_scroll_over_open_variant_menu_is_not_forwarded_to_preview() -> None:

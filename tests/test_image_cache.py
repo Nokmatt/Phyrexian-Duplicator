@@ -213,7 +213,11 @@ def test_download_resumes_partial_file_with_http_range(tmp_path: Path) -> None:
     image_bytes = _png_bytes()
     offset = len(image_bytes) // 2
     partial.write_bytes(image_bytes[:offset])
-    response = FakeImageResponse(image_bytes[offset:], status_code=206)
+    response = FakeImageResponse(
+        image_bytes[offset:],
+        status_code=206,
+        headers={"Content-Range": f"bytes {offset}-{len(image_bytes) - 1}/*"},
+    )
     session = requests.Session()
 
     with patch.object(session, "get", return_value=response) as http_get:
@@ -361,7 +365,6 @@ def test_download_card_does_not_return_a_partial_multiface_card(tmp_path: Path) 
     assert "simulated transfer failure" in error
 
 
-
 def test_complete_partial_image_is_promoted_without_http(tmp_path: Path) -> None:
     """Une interruption après la réception complète ne relance pas le téléchargement."""
     destination = tmp_path / "card.png"
@@ -372,7 +375,9 @@ def test_complete_partial_image_is_promoted_without_http(tmp_path: Path) -> None
 
     with patch.object(session, "get", side_effect=AssertionError) as http_get:
         error = image_downloader(
-            "https://images.example/card.png", destination, session,
+            "https://images.example/card.png",
+            destination,
+            session,
         )
     assert error is None
 
@@ -394,13 +399,117 @@ def test_unsatisfiable_range_restarts_incomplete_download(tmp_path: Path) -> Non
 
     with patch.object(session, "get", side_effect=[rejected, completed]) as http_get:
         error = image_downloader(
-            "https://images.example/card.png", destination, session,
+            "https://images.example/card.png",
+            destination,
+            session,
         )
     assert error is None
 
     assert [call.kwargs["headers"] for call in http_get.call_args_list] == [
-        {"Range": f"bytes={len(stale)}-"}, {},
+        {"Range": f"bytes={len(stale)}-"},
+        {},
     ]
     assert rejected.closed and completed.closed
     assert destination.read_bytes() == body
     assert not partial.exists()
+
+
+def test_a_range_from_another_offset_is_never_spliced(tmp_path: Path) -> None:
+    """Un 206 qui ne commence pas à l’offset demandé repart de zéro."""
+    destination = tmp_path / "card.png"
+    partial = destination.with_suffix(".png.part")
+    image_bytes = _png_bytes()
+    offset = len(image_bytes) // 2
+    partial.write_bytes(b"x" * offset)
+    wrong = FakeImageResponse(
+        image_bytes[1:], status_code=206, headers={"Content-Range": "bytes 1-9/*"}
+    )
+    whole = FakeImageResponse(image_bytes)
+    session = requests.Session()
+
+    with (
+        patch.object(session, "get", side_effect=[wrong, whole]) as http_get,
+        patch("gatherer.time.sleep"),
+    ):
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+
+    assert error is None
+    assert destination.read_bytes() == image_bytes
+    assert http_get.call_args.kwargs["headers"] == {}
+
+
+def test_a_corrupt_png_part_is_dropped_and_downloaded_again(tmp_path: Path) -> None:
+    """Un PNG au CRC invalide (SyntaxError chez Pillow) ne bloque pas l’image."""
+    destination = tmp_path / "card.png"
+    partial = destination.with_suffix(".png.part")
+    image_bytes = _png_bytes()
+    corrupt = bytearray(image_bytes)
+    idat = corrupt.index(b"IDAT")
+    corrupt[idat + 6] ^= 0xFF
+    partial.write_bytes(bytes(corrupt))
+    session = requests.Session()
+    responses = [
+        FakeImageResponse(b"", status_code=416),
+        FakeImageResponse(image_bytes),
+    ]
+
+    with (
+        patch.object(session, "get", side_effect=responses),
+        patch("gatherer.time.sleep"),
+    ):
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+
+    assert error is None
+    assert destination.read_bytes() == image_bytes
+    assert not partial.exists()
+
+
+def test_an_unusable_complete_body_is_not_kept_as_a_partial(tmp_path: Path) -> None:
+    destination = tmp_path / "card.png"
+    session = requests.Session()
+    with (
+        patch.object(
+            session,
+            "get",
+            side_effect=[
+                FakeImageResponse(b"<html>erreur</html>"),
+                FakeImageResponse(_png_bytes()),
+            ],
+        ) as http_get,
+        patch("gatherer.time.sleep"),
+    ):
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+    assert error is None
+    assert http_get.call_args_list[1].kwargs["headers"] == {}
+
+
+def test_a_partial_response_without_content_range_restarts_cleanly(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "card.png"
+    partial = destination.with_suffix(".png.part")
+    image_bytes = _png_bytes()
+    partial.write_bytes(image_bytes[:100])
+    session = requests.Session()
+    with (
+        patch.object(
+            session,
+            "get",
+            side_effect=[
+                FakeImageResponse(image_bytes[100:], status_code=206),
+                FakeImageResponse(image_bytes),
+            ],
+        ),
+        patch("gatherer.time.sleep"),
+    ):
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+    assert error is None
+    assert destination.read_bytes() == image_bytes
