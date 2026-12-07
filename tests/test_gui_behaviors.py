@@ -1678,9 +1678,8 @@ def test_copy_edition_popup_commits_independent_printings() -> None:
 
         assert item["copy_printing_ids"] == ["printing-fr", "printing-en"]
         assert choice.current() == 0
-        variant_changed.assert_called_once_with(
-            "card", 0, reset_copy_choices=False, selected_index=0
-        )
+        # The first copy keeps its edition: the card's notes and previews stay.
+        variant_changed.assert_not_called()
 
 
 def test_scroll_over_open_variant_menu_is_not_forwarded_to_preview() -> None:

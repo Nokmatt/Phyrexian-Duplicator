@@ -4311,10 +4311,12 @@ class DeckPrintApp:
         state = self.copy_popup_state
         matches = self._extension_matches(state["item"], picker)
         indices = self._extension_indices(state["item"], picker)
+        # Prefer the extension's printings that the edition filters keep.
+        allowed = [index for index in indices if index in matches] or matches
         for index, row in enumerate(state["rows"]):
             choice = row["choice"]
-            if matches and choice.current() not in matches:
-                choice.current(matches[0])
+            if allowed and choice.current() not in allowed:
+                choice.current(allowed[0])
                 self._queue_copy_popup_preview(index)
             self._update_copy_edition_arrows(row, indices)
 
@@ -4589,6 +4591,7 @@ class DeckPrintApp:
             image_widget.configure(
                 image=missing if not options else "",
                 text="" if not options
+                else "Aucun visuel disponible" if face_count == 0
                 else "!" if error and self.preview_layout.get() == "list"
                 else "Aperçu indisponible" if error
                 else "…" if self.preview_layout.get() == "list"
@@ -4775,6 +4778,11 @@ class DeckPrintApp:
         item = state["item"]
         removed = self._confirm_removed_copies(item, state["window"])
         if removed is None:
+            # The number dialog releases its grab without restoring the popup's:
+            # take it back, or the main window would accept clicks again.
+            window = state["window"]
+            if self.copy_popup_state is state and window.winfo_exists():
+                window.grab_set()
             return
         target = item
         if removed == item["quantity"]:
@@ -5216,6 +5224,11 @@ class DeckPrintApp:
         self._schedule_virtual_tile_sync()
 
     def _open_copy_editions(self, kind: str, grid_index: int):
+        if (state := self.copy_popup_state) is not None:
+            # One edition window at a time: its state is shared.
+            state["window"].lift()
+            state["window"].focus_set()
+            return
         self._hide_list_zoom()
         item = self._item_for(kind, grid_index)
         quantity = int(item.get("quantity", 1))
@@ -5463,11 +5476,15 @@ class DeckPrintApp:
                      if str(card.get("id", "")) == selected_ids[0]),
                     -1,
                 )
-                if first >= 0:
+                current = str((item.get("selected") or {}).get("id", ""))
+                if first >= 0 and current != selected_ids[0]:
                     self._variant_changed(
                         state["kind"], state["grid_index"], reset_copy_choices=False,
                         selected_index=first,
                     )
+                else:
+                    # Same edition: keep its notes and previews, measure the copies.
+                    self._queue_item_quality(item)
                 self._update_copy_choice_button(item)
         window = state["window"]
         try:
