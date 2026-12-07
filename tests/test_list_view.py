@@ -105,6 +105,33 @@ def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
         assert rect(cards[0])[2] - 5 - 2 - 2 >= 220
 
 
+def test_horizontal_scrollbar_follows_the_canvas_view() -> None:
+    cards = _virtual_items(40)
+    with preview(cards) as app:
+        control = next(
+            button
+            for button in app.preview_column_segments.winfo_children()
+            if isinstance(button, ttk.Radiobutton) and button.cget("text") == "8"
+        )
+        control.invoke()
+        app.root.update()
+        canvas = app.preview_canvas
+        scrollbar = app.preview_horizontal_scrollbar
+        xview = cast(
+            Callable[[], tuple[float, float]], dynamic_attribute(canvas, "xview")
+        )
+        assert scrollbar.winfo_manager()
+        for fraction in (0.2, 0.0, 0.1):
+            canvas.xview_moveto(fraction)
+            app.root.update()
+            expected = xview()
+            # A vertical scroll reports the unchanged horizontal view again.
+            canvas.yview_scroll(120, "units")
+            app.root.update()
+            assert scrollbar.get() == pytest.approx(expected)
+            assert xview() == pytest.approx(expected)
+
+
 def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
     cards = _virtual_items(5)
     item = cards[0]

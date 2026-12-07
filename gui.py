@@ -2228,9 +2228,8 @@ class DeckPrintApp:
         self.preview_horizontal_scrollbar = ttk.Scrollbar(
             preview_frame, orient="horizontal", command=self.preview_canvas.xview
         )
-        self.preview_canvas.configure(
-            xscrollcommand=self.preview_horizontal_scrollbar.set
-        )
+        self.preview_xscroll_view: tuple[str, str] | None = None
+        self.preview_canvas.configure(xscrollcommand=self._on_preview_xview)
         self.preview_horizontal_scrollbar.grid(
             row=3, column=0, sticky="ew"
         )
@@ -2732,6 +2731,13 @@ class DeckPrintApp:
         self.preview_scrollbar.set(first, last)
         self._update_sticky_preview_heading()
         self._schedule_virtual_tile_sync()
+
+    def _on_preview_xview(self, first: str, last: str) -> None:
+        # The canvas reports both views after every vertical scroll; redrawing
+        # the horizontal scrollbar's stretched thumb image costs milliseconds.
+        if (first, last) != self.preview_xscroll_view:
+            self.preview_xscroll_view = first, last
+            self.preview_horizontal_scrollbar.set(first, last)
 
     def _update_sticky_preview_heading(self):
         if not self.preview_section_headers or not self.preview_canvas.winfo_exists():
