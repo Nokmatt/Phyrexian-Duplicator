@@ -305,3 +305,23 @@ def test_token_detection_uses_type_metadata_on_every_face() -> None:
         {"name": "Token", "oracle_text": "Create a token.", "type_line": "Creature"}
     )
     assert not gui.has_token_type({"type_line": "Tokenized Creature"})
+
+
+def test_decklist_example_is_valid_without_being_editor_content() -> None:
+    example = parse_list_text(gui.DECKLIST_EXAMPLE)
+    assert [(row["quantity"], row["board"]) for row in example] == [
+        (1, "commander"), (1, "mainboard"), (4, "mainboard"),
+    ]
+    with _hidden_app() as app:
+        label = app.decklist_example
+        assert label.winfo_manager() == "place"
+        assert not app.deck_text.get("1.0", "end-1c")
+        with patch.object(gui.messagebox, "showerror") as warning:
+            app.prepare()
+        assert warning.call_args.args[0] == "Decklist vide"
+        app.deck_text.insert("1.0", "1 Forest")
+        app.root.update()
+        assert not label.winfo_manager()
+        app.deck_text.delete("1.0", "end")
+        app.root.update()
+        assert label.winfo_manager() == "place"

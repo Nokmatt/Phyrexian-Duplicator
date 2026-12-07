@@ -60,6 +60,7 @@ PREVIEW_WORKERS = 4
 PREPARATION_WORKERS = 6
 SCRYFALL_GROUP_SIZE = 8
 BASIC_LAND_NAMES = frozenset({"plains", "island", "swamp", "mountain", "forest", "wastes"})
+DECKLIST_EXAMPLE = "Commander: Atraxa, Praetors' Voice\n1 Sol Ring\n4 Island"
 PREVIEW_IMAGE_LOCKS = 64
 PREVIEW_TILE_OVERSCAN_ROWS = 2
 PREVIEW_ROW_ESTIMATE = 420
@@ -1833,6 +1834,13 @@ class DeckPrintApp:
             highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
         )
         self.deck_text.grid(row=1, column=0, sticky="ew")
+        self.decklist_example = ttk.Label(
+            self.deck_text, text=DECKLIST_EXAMPLE, justify="left",
+            style="SurfaceMuted.TLabel", font=("Consolas", 10),
+        )
+        self.decklist_example.bind("<Button-1>", self._focus_decklist)
+        self.deck_text.bind("<<Modified>>", self._update_decklist_example)
+        self._update_decklist_example()
         self.url_entry = ttk.Entry(source_fields, textvariable=self.moxfield_url)
         self.url_entry.grid(row=1, column=0, sticky="ew")
         self.url_entry.grid_remove()
@@ -2870,6 +2878,18 @@ class DeckPrintApp:
             self.settings_content.grid_remove()
             self.settings_toggle_button.configure(text="Afficher les paramètres")
             self._set_action_icon(self.settings_toggle_button, "down")
+
+    def _focus_decklist(self, _event=None) -> str:
+        self.deck_text.focus_set()
+        return "break"
+
+    def _update_decklist_example(self, _event=None) -> None:
+        if self.deck_text.edit_modified():
+            self.deck_text.edit_modified(False)
+        if self.deck_text.compare("1.0", "==", "end-1c"):
+            self.decklist_example.place(x=11, y=9)
+        else:
+            self.decklist_example.place_forget()
 
     def _switch_source(self):
         if self.mode.get() == "decklist":
