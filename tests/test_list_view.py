@@ -719,3 +719,20 @@ def test_dpi_capsule_follows_printed_faces_and_theme(layout: str) -> None:
         paint(card)
         assert badge_text() == "DPI ?"
         assert "scryfall_button" not in card
+
+
+@pytest.mark.parametrize("columns", [6, 7, 8])
+def test_long_grid_edition_fits_and_preserves_full_name(columns: int) -> None:
+    card = _virtual_items(1)[0]
+    printing = cast(Item, card["selected"])
+    printing["set_name"] = "Commander Legends: Battle for Baldur's Gate" * 2
+    with preview([card], geometry="800x620") as app:
+        for button in app.preview_column_segments.winfo_children():
+            if isinstance(button, ttk.Radiobutton):
+                if button.cget("text") == str(columns):
+                    button.invoke()
+        app.root.update()
+        caption = cast(ttk.Label, card["grid_edition_label"])
+        shown = str(caption.cget("text"))
+        assert shown.endswith("…")
+        assert "Baldur" in str(dynamic_attribute(caption, "action_hint_text"))

@@ -26,7 +26,7 @@ import unicodedata
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 from typing import NamedTuple
 from urllib.parse import urlencode
 from weakref import WeakKeyDictionary
@@ -1022,6 +1022,11 @@ class DeckPrintApp:
         self.prepared_include_tokens: bool = False
         self.prepared_languages: frozenset[str] = frozenset({"fr", "en"})
         self.preview_columns = tk.IntVar(value=6)
+        self.grid_caption_fonts = {
+            size: tkfont.Font(self.root, family="Segoe UI", size=size)
+            for size in (9, 8, 7)
+        }
+        self.grid_caption_fit = lru_cache(maxsize=512)(self._measure_grid_caption)
         self.preview_layout = tk.StringVar(value="grid")
         self.preview_list_min_width = PREVIEW_LIST_MIN_WIDTH
         self.preview_type_buttons: dict[str, ttk.Button] = {}
@@ -4081,6 +4086,12 @@ class DeckPrintApp:
                 tile, width=1, anchor="w", style="GridEdition.TLabel",
             )
             grid_edition_label.pack(fill="x", padx=4, pady=(0, 3))
+            grid_edition_label.edition_text = ""
+            grid_edition_label.action_hint_text = ""
+            grid_edition_label.bindtags(("DeckAction", *grid_edition_label.bindtags()))
+            grid_edition_label.bind(
+                "<Configure>", lambda event: self._update_grid_caption(event.widget, event.width)
+            )
 
         face_container = ttk.Frame(
             tile, style="ListRow.TFrame",
@@ -4319,6 +4330,27 @@ class DeckPrintApp:
                     self._queue_preview(kind, grid_index, options[selected_index], face_index)
             self._maybe_search_placeholder_editions(kind, grid_index, selected)
 
+    def _measure_grid_caption(self, text: str, width: int) -> tuple[str, int]:
+        for size, font in self.grid_caption_fonts.items():
+            if font.measure(text) <= width:
+                return text, size
+        font = self.grid_caption_fonts[7]
+        end = bisect_right(
+            range(len(text)), width,
+            key=lambda index: font.measure(text[:index] + "…"),
+        )
+        return text[:max(0, end - 1)].rstrip() + "…", 7
+
+    def _update_grid_caption(self, label: ttk.Label, width: int) -> None:
+        text = label.edition_text
+        caption, size = self.grid_caption_fit(text, width - 2) if width > 2 else (text, 9)
+        result = caption, size, text
+        if getattr(label, "edition_fit", None) == result:
+            return
+        label.edition_fit = result
+        label.action_hint_text = text if caption != text else ""
+        label.configure(text=caption, font=self.grid_caption_fonts[size])
+
     def _refresh_tile_printing(self, item: dict) -> None:
         mana = item.get("mana_label")
         if mana is None:
@@ -4330,8 +4362,9 @@ class DeckPrintApp:
             title.configure(text=f"{name} — {edition}" if edition else name)
         else:
             caption = item["grid_edition_label"]
-            if caption.cget("text") != edition:
-                caption.configure(text=edition)
+            if caption.edition_text != edition:
+                caption.edition_text = edition
+                self._update_grid_caption(caption, caption.winfo_width())
             entry = item["name_entry"]
             if entry.get() != name:
                 entry.configure(state="normal")
