@@ -62,18 +62,45 @@ def test_stopping_the_export_also_stops_the_generator_child() -> None:
 
 
 def test_an_interrupted_export_removes_its_temporary_pdf(tmp_path: Path) -> None:
-    pdf = tmp_path / "deck-a4.pdf"
-    partial = tmp_path / ".deck-a4-x1y2.tmp"
-    other = tmp_path / ".other-x1y2.tmp"
+    pdf = tmp_path / "Deck [v2].pdf"
+    partial = tmp_path / ".Deck [v2]-x1y2z3w4.tmp"
+    other = tmp_path / ".Deck [v2]-a4-x1y2z3w4.tmp"
     partial.touch()
     other.touch()
     gui.remove_partial_pdfs(pdf)
     assert not partial.exists() and other.exists()
 
 
+def test_closing_during_an_export_stops_it_and_removes_the_partial_pdf(
+    tmp_path: Path,
+) -> None:
+    """Fermer pendant l’export : annulation levée avant l’arrêt, .tmp supprimé."""
+    partial = tmp_path / ".deck-a4-abcdefgh.tmp"
+    partial.touch()
+    with _hidden_app() as app:
+        cancel = gui.threading.Event()
+        set_dynamic_attribute(app, "export_cancel", cancel)
+        set_dynamic_attribute(app, "export_pdf_path", tmp_path / "deck-a4.pdf")
+        process = Mock(poll=Mock(return_value=None))
+        app.process = process
+        seen: list[bool] = []
+
+        def stop(_process: object) -> None:
+            seen.append(cancel.is_set())
+
+        with (
+            patch.object(gui.messagebox, "askyesno", return_value=True),
+            patch.object(gui, "terminate_process_tree", side_effect=stop),
+        ):
+            app.close()
+        assert seen == [True]
+        app.process = None
+    assert not partial.exists()
+
+
 def test_a_cancelled_run_cleans_up_after_the_generator(tmp_path: Path) -> None:
     pdf = tmp_path / "deck-a4.pdf"
-    partial = tmp_path / ".deck-a4-abcd.tmp"
+    partial = tmp_path / ".deck-a4-abcdefgh.tmp"
     partial.touch()
     with _hidden_app() as app:
         cancel = gui.threading.Event()

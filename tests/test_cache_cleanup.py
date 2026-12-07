@@ -170,4 +170,10 @@ def test_preparing_or_exporting_waits_for_the_cache_cleanup() -> None:
         start.assert_not_called()
         app.generate()
         assert app.status.get() == "Attends la fin de la suppression du cache."
+        with patch.object(gui.filedialog, "askopenfilename") as browse:
+            browse_session = cast(
+                Callable[[], None], dynamic_attribute(app, "_browse_session")
+            )
+            browse_session()
+        browse.assert_not_called()
         app.clearing_cache = False

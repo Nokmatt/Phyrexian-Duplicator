@@ -495,7 +495,8 @@ def test_unreadable_last_deck_is_set_aside_before_the_next_close(
             Callable[[Path], None], dynamic_attribute(app, "_offer_session_resume")
         )
         offer(path)
-    assert (tmp_path / "last-deck.illisible.json").read_text(encoding="utf-8") == "{"
+    kept = list(tmp_path.glob("last-deck.illisible-*.json"))
+    assert len(kept) == 1 and kept[0].read_text(encoding="utf-8") == "{"
     assert deck_session.load_session(path)["version"] == deck_session.VERSION
 
 

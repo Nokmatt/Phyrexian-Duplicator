@@ -270,6 +270,7 @@ def test_quality_action_shows_its_warning_icon_and_label() -> None:
             == app.ui_colors["warning_soft"]
         )
 
+
 def test_bulk_filter_restores_types_without_clearing_search() -> None:
     with _hidden_app() as app:
         cards = _virtual_items(2)
@@ -316,7 +317,8 @@ def test_missing_printings_lead_the_summary_and_its_hint() -> None:
         _install_virtual_items(app, cards)
         text = str(app.preview_summary.cget("text"))
         assert text.startswith("1 impression(s) introuvable(s) · ")
-        assert dynamic_attribute(app.preview_summary, "action_hint_text") == text
+        # None: the hint always repeats the text currently shown.
+        assert dynamic_attribute(app.preview_summary, "action_hint_text") is None
         assert "DeckAction" in app.preview_summary.bindtags()
 
 
@@ -350,4 +352,3 @@ def test_quality_action_is_hidden_when_all_visuals_pass() -> None:
         app.image_dpis["https://images.example/0.png"] = 300
         refresh()
         assert app.quality_details.winfo_manager() == ""
-

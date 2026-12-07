@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+import glob
 import hashlib
 from heapq import heappop, heappush
 import io
@@ -92,19 +93,27 @@ def terminate_process_tree(process: subprocess.Popen[str]) -> None:
     process: terminating the launcher alone would leave the generator running.
     """
     if sys.platform == "win32":
-        result = subprocess.run(
-            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-            capture_output=True, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if result.returncode == 0 or process.poll() is not None:
-            return
-    process.terminate()
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            pass  # Fall back to stopping the direct child.
+        else:
+            if result.returncode == 0 or process.poll() is not None:
+                return
+    try:
+        process.terminate()
+    except OSError:
+        pass  # Already gone.
 
 
 def remove_partial_pdfs(pdf_path: Path) -> None:
     """Delete the temporary file an interrupted PDF export leaves next to it."""
-    for temporary in pdf_path.parent.glob(f".{pdf_path.stem}-*.tmp"):
+    # mkstemp adds 8 random characters; brackets in the name are not patterns.
+    for temporary in pdf_path.parent.glob(f".{glob.escape(pdf_path.stem)}-{'?' * 8}.tmp"):
         try:
             temporary.unlink()
         except OSError:
@@ -970,6 +979,7 @@ class DeckPrintApp:
         self.export_cancel = None
         self.resume_dialog_buttons: dict[str, ttk.Button] = {}
         self.closed = False
+        self.export_pdf_path: Path | None = None
         self.clearing_cache = False
         self.session_path = session_path
         self.pending_preparation = None
@@ -1941,7 +1951,8 @@ class DeckPrintApp:
         )
         self.preview_summary.pack(side="left", padx=(12, 0))
         # A narrow window clips the title line: the hint gives the full text.
-        self.preview_summary.action_hint_text = ""
+        # None: the hint repeats whatever the summary currently says.
+        self.preview_summary.action_hint_text = None
         self.preview_summary.bindtags(("DeckAction", *self.preview_summary.bindtags()))
         self.edition_activity = tk.StringVar(value="")
         ttk.Label(
@@ -3320,6 +3331,8 @@ class DeckPrintApp:
             self.status.set("Deck enregistré.")
 
     def _browse_session(self) -> None:
+        if self._cache_is_clearing():
+            return
         if self.progress_started is not None:
             messagebox.showinfo("Traitement en cours", "Arrête le traitement avant d’ouvrir un deck.", parent=self.root)
             return
@@ -3338,11 +3351,16 @@ class DeckPrintApp:
             saved_at = datetime.fromtimestamp(path.stat().st_mtime)
         except (OSError, ValueError) as exc:
             # Set the file aside: the next close would otherwise overwrite it.
-            kept = path.with_name(f"{path.stem}.illisible{path.suffix}")
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            kept = path.with_name(f"{path.stem}.illisible-{stamp}{path.suffix}")
             try:
                 path.replace(kept)
-            except OSError:
-                kept = path
+            except OSError as move_error:
+                self._append_log(
+                    f"[SAUVEGARDE] Dernier deck illisible ({exc}) et impossible à mettre "
+                    f"de côté ({move_error}) : il sera remplacé à la fermeture."
+                )
+                return
             self._append_log(f"[SAUVEGARDE] Dernier deck illisible, conservé dans {kept} : {exc}")
             return
         summary = deck_session.describe_session(data)
@@ -4977,7 +4995,6 @@ class DeckPrintApp:
             f"· {len(names)} {distinct_label}"
         )
         self.preview_summary.configure(text=text)
-        self.preview_summary.action_hint_text = text
         return copies, tokens
 
     def _has_printable_items(self) -> bool:
@@ -6798,6 +6815,7 @@ class DeckPrintApp:
         # The selected originals already passed preflight. Give the PDF worker
         # the disk and CPU while its input is packaged and compressed.
         self.preview_jobs.pause()
+        self.export_pdf_path = pdf_path
         self.worker = threading.Thread(
             target=self._run_process, args=(command, env, inputs),
             kwargs={"output_pdf": pdf_path}, daemon=True,
@@ -7084,10 +7102,18 @@ class DeckPrintApp:
                 ):
                     return
         # Stop the export only once closing is certain.
-        if running is not None:
-            terminate_process_tree(running)
         if self.export_cancel is not None:
             self.export_cancel.set()
+        if running is not None:
+            terminate_process_tree(running)
+            # The export thread is a daemon that exits with the application:
+            # clean the partial PDF here.
+            try:
+                running.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            if self.export_pdf_path is not None:
+                remove_partial_pdfs(self.export_pdf_path)
         if self.preparation_cancel is not None:
             self.preparation_cancel.set()
         self.closed = True
