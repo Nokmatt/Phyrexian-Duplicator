@@ -30,6 +30,10 @@ def _sized_app(width: int, height: int) -> Generator[gui.DeckPrintApp]:
             or app.root.winfo_screenheight() < height
         ):
             pytest.skip(f"Écran plus petit que {width}×{height}.")
+        # The ratios are calibrated for Windows at 100 % (Tk scaling 4/3).
+        scaling = float(app.root.tk.call("tk", "scaling"))
+        if abs(scaling - 4 / 3) > 0.05:
+            pytest.skip(f"Mise à l’échelle Tk {scaling:.2f} : seuils non calibrés.")
         app.root.deiconify()
         app.root.geometry(f"{width}x{height}+0+0")
         _install_virtual_items(app, _virtual_items(24))

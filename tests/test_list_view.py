@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import tkinter as tk
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from tkinter import Canvas, Toplevel, ttk
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
@@ -30,7 +32,10 @@ Rect = tuple[int, int, int, int]
 
 @contextmanager
 def preview(
-    cards: list[Item], *, hover_cache: Path | None = None, geometry: str = "1100x800",
+    cards: list[Item],
+    *,
+    hover_cache: Path | None = None,
+    geometry: str = "1100x800",
 ) -> Generator[gui.DeckPrintApp]:
     with _hidden_app() as app:
         queue_preview = app.preview_jobs.put
@@ -61,7 +66,8 @@ def preview(
 
 def view_button(app: gui.DeckPrintApp, label: str) -> ttk.Radiobutton:
     return next(
-        button for button in app.preview_layout_segments.winfo_children()
+        button
+        for button in app.preview_layout_segments.winfo_children()
         if isinstance(button, ttk.Radiobutton) and button.cget("text") == label
     )
 
@@ -76,7 +82,8 @@ def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
     geometry = "2048x1080" if columns >= 7 else "1600x850"
     with preview(cards, geometry=geometry) as app:
         control = next(
-            button for button in app.preview_column_segments.winfo_children()
+            button
+            for button in app.preview_column_segments.winfo_children()
             if isinstance(button, ttk.Radiobutton)
             and button.cget("text") == str(columns)
         )
@@ -109,10 +116,15 @@ def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
     alternate = dict(first, id="alternate")
     for card in cards[3:]:
         cast(Item, card["selected"])["type_line"] = "Sorcery"
-    item.update(quantity=2, candidates=[first, alternate],
-                copy_printing_ids=[str(first["id"]), "alternate"], face_mode="both",
-                warning="Visuel signalé", resolution_message="Résolution : 160 dpi",
-                show_scryfall_link=True)
+    item.update(
+        quantity=2,
+        candidates=[first, alternate],
+        copy_printing_ids=[str(first["id"]), "alternate"],
+        face_mode="both",
+        warning="Visuel signalé",
+        resolution_message="Résolution : 160 dpi",
+        show_scryfall_link=True,
+    )
     with preview(cards) as app:
         grid = view_button(app, "Grille")
         listed = view_button(app, "Liste")
@@ -141,7 +153,7 @@ def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
         assert faces[0].winfo_rooty() == faces[1].winfo_rooty()
 
         # The two faces and a single-face card each keep a snug individual border.
-        single, = cast(list[ttk.Label], cards[1]["image_widgets"])
+        (single,) = cast(list[ttk.Label], cards[1]["image_widgets"])
         with Image.new("RGB", (28, 39), "red") as image:
             photo = ImageTk.PhotoImage(image, master=app.root)
         for thumbnail in (*faces, single):
@@ -205,10 +217,15 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
     item = cards[0]
     printing = cast(Item, item["selected"])
     printing.update(
-        set_name="Première extension", collector_number="42", mana_cost="{2}{B}",
+        set_name="Première extension",
+        collector_number="42",
+        mana_cost="{2}{B}",
     )
     alternate = dict(
-        printing, id="alternate", set_name="Deuxième extension", mana_cost="{G}",
+        printing,
+        id="alternate",
+        set_name="Deuxième extension",
+        mana_cost="{G}",
     )
     item.update(candidates=[printing, alternate], warning="Image à vérifier")
 
@@ -226,7 +243,10 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
         assert not selection.winfo_manager()
         assert rect(item)[3] < 470
         for field in (
-            "quantity_plus", "quantity_minus", "remove_button", "copy_choice_button",
+            "quantity_plus",
+            "quantity_minus",
+            "remove_button",
+            "copy_choice_button",
         ):
             assert cast(ttk.Button, item[field]).winfo_ismapped()
 
@@ -242,7 +262,8 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
             widget
             for frame in selection.master.winfo_children()
             if isinstance(frame, ttk.Frame)
-            for widget in frame.winfo_children() if isinstance(widget, ttk.Button)
+            for widget in frame.winfo_children()
+            if isinstance(widget, ttk.Button)
             and widget.cget("text") == "Édition suivante"
         )
         old_height = rect(item)[3]
@@ -380,9 +401,7 @@ def test_grid_face_selector_keeps_expected_wheel_behavior() -> None:
         {"image_uris": {"png": "https://images.example/front.png"}},
         {"image_uris": {"png": "https://images.example/back.png"}},
     ]
-    first["candidates"] = [
-        dict(printing, id=f"variant-{index}") for index in range(14)
-    ]
+    first["candidates"] = [dict(printing, id=f"variant-{index}") for index in range(14)]
     first["selected"] = first["candidates"][0]
     with preview(cards) as app:
         _sync_virtual_tiles_now(app)
@@ -401,8 +420,12 @@ def test_grid_face_selector_keeps_expected_wheel_behavior() -> None:
             app.root.update()
         before = view()
         face_choice.event_generate(
-            "<MouseWheel>", delta=-120, x=5, y=5,
-            rootx=face_choice.winfo_rootx() + 5, rooty=face_choice.winfo_rooty() + 5,
+            "<MouseWheel>",
+            delta=-120,
+            x=5,
+            y=5,
+            rootx=face_choice.winfo_rootx() + 5,
+            rooty=face_choice.winfo_rooty() + 5,
         )
         wait_for(app.root, lambda: view()[0] > before[0])
         assert face_choice.current() == 0
@@ -413,9 +436,16 @@ def test_grid_face_selector_keeps_expected_wheel_behavior() -> None:
         assert app.root.tk.call("winfo", "class", grab) == "ComboboxPopdown"
         before = view()
         app.root.tk.call(
-            "event", "generate", f"{face_choice}.popdown.f.l", "<MouseWheel>",
-            "-delta", -120, "-rootx", face_choice.winfo_rootx() + 5,
-            "-rooty", face_choice.winfo_rooty() + 5,
+            "event",
+            "generate",
+            f"{face_choice}.popdown.f.l",
+            "<MouseWheel>",
+            "-delta",
+            -120,
+            "-rootx",
+            face_choice.winfo_rootx() + 5,
+            "-rooty",
+            face_choice.winfo_rooty() + 5,
         )
         assert view() == before
         app.root.tk.call("ttk::combobox::Unpost", str(face_choice))
@@ -458,8 +488,11 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
 
         def hover(widget: ttk.Widget = name, *, x: int = 2) -> None:
             widget.event_generate(
-                "<Motion>", x=x, y=2,
-                rootx=widget.winfo_rootx() + x, rooty=widget.winfo_rooty() + 2,
+                "<Motion>",
+                x=x,
+                y=2,
+                rootx=widget.winfo_rootx() + x,
+                rooty=widget.winfo_rooty() + 2,
             )
 
         # The title leaves empty space before the controls.
@@ -527,10 +560,13 @@ def test_click_opens_editions_for_each_face_after_rebuild_and_recycle(
     item = cards[0]
     single = cast(Item, item["selected"])
     double = {k: v for k, v in single.items() if k != "image_uris"}
-    double.update(id="double", card_faces=[
-        {"image_uris": {"png": "https://images.example/front.png"}},
-        {"image_uris": {"png": "https://images.example/back.png"}},
-    ])
+    double.update(
+        id="double",
+        card_faces=[
+            {"image_uris": {"png": "https://images.example/front.png"}},
+            {"image_uris": {"png": "https://images.example/back.png"}},
+        ],
+    )
     item["candidates"] = [single, double]
     with preview(cards) as app:
         view_button(app, layout).invoke()
@@ -588,10 +624,14 @@ def test_compact_row_updates_edition_and_mana_and_removes_all_copies() -> None:
     item = cards[0]
     printing = cast(Item, item["selected"])
     printing.update(
-        set_name="Première extension", collector_number="42", mana_cost="{2}{B}",
+        set_name="Première extension",
+        collector_number="42",
+        mana_cost="{2}{B}",
     )
     alternate = dict(
-        printing, id="alternate", set_name="Deuxième extension",
+        printing,
+        id="alternate",
+        set_name="Deuxième extension",
         mana_cost="{X}{B/R}{R/P}",
     )
     item.update(quantity=2, candidates=[printing, alternate])
@@ -613,7 +653,8 @@ def test_compact_row_updates_edition_and_mana_and_removes_all_copies() -> None:
         # The arrows share the current choice with the full edition dialog.
         picker = cast(EditionPicker, item["choice_widget"])
         next_button = next(
-            widget for widget in picker.master.winfo_children()
+            widget
+            for widget in picker.master.winfo_children()
             if isinstance(widget, ttk.Button)
             and widget.cget("text") == "Édition suivante"
         )
@@ -736,3 +777,33 @@ def test_long_grid_edition_fits_and_preserves_full_name(columns: int) -> None:
         shown = str(caption.cget("text"))
         assert shown.endswith("…")
         assert "Baldur" in str(dynamic_attribute(caption, "action_hint_text"))
+
+
+def test_wheel_over_a_dialog_does_not_scroll_the_preview_behind_it() -> None:
+    """La molette dans une boîte posée sur l’aperçu ne fait pas défiler la grille."""
+    with _hidden_app() as app:
+        _install_virtual_items(app, _virtual_items(4))
+        dialog = tk.Toplevel(app.root)
+        text = tk.Text(dialog)
+        handler = cast(
+            Callable[[object], str | None],
+            dynamic_attribute(app, "_on_preview_mousewheel"),
+        )
+        canvas = app.preview_canvas
+        with (
+            patch.object(canvas, "winfo_viewable", return_value=True),
+            patch.object(canvas, "winfo_rootx", return_value=0),
+            patch.object(canvas, "winfo_rooty", return_value=0),
+            patch.object(canvas, "winfo_width", return_value=800),
+            patch.object(canvas, "winfo_height", return_value=600),
+        ):
+            event = SimpleNamespace(
+                widget=text, delta=-120, num=0, x_root=10, y_root=10
+            )
+            assert handler(event) is None
+            assert dynamic_attribute(app, "preview_wheel_job") is None
+            event = SimpleNamespace(
+                widget=canvas, delta=-120, num=0, x_root=10, y_root=10
+            )
+            assert handler(event) == "break"
+        dialog.destroy()

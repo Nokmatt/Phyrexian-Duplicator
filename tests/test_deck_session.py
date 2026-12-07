@@ -543,3 +543,17 @@ def test_unreadable_decklist_file_keeps_the_typed_list(tmp_path: Path) -> None:
             load()
         error.assert_called_once()
         assert app.deck_text.get("1.0", "end-1c") == "2 Island"
+
+
+@pytest.mark.skipif(gui.sys.platform != "win32", reason="Barre des tâches Windows.")
+def test_pinned_executable_keeps_its_embedded_icon(tmp_path: Path) -> None:
+    """L’icône de relance ne pointe pas vers le dossier temporaire de l’exe."""
+    exe = tmp_path / "Phyrexian-Duplicator.exe"
+    with (
+        patch.object(gui, "FROZEN", True),
+        patch.object(gui.sys, "executable", str(exe)),
+        patch.object(gui.windows_shell, "configure_window") as configure,
+        _hidden_app(),
+    ):
+        pass
+    assert configure.call_args.args[2:] == ((), f"{exe},0")

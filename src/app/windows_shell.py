@@ -36,7 +36,7 @@ def set_process_identity() -> None:
     set_identity(APP_ID)
 
 
-def _set_relaunch_properties(hwnd: int, icon: Path, arguments: tuple[str, ...]) -> None:
+def _set_relaunch_properties(hwnd: int, icon: str, arguments: tuple[str, ...]) -> None:
     shell = ct.OleDLL("shell32")
     store = ct.c_void_p()
     guid = (ct.c_ubyte * 16).from_buffer_copy(_PROPERTY_STORE.bytes_le)
@@ -65,7 +65,7 @@ def _set_relaunch_properties(hwnd: int, icon: Path, arguments: tuple[str, ...]) 
         # Windows refreshes the group when the ID is set, so publish it last.
         for number, text in (
             (2, command),
-            (3, f"{icon},0"),
+            (3, icon),
             (4, APP_NAME),
             (5, APP_ID),
         ):
@@ -81,8 +81,17 @@ def _set_relaunch_properties(hwnd: int, icon: Path, arguments: tuple[str, ...]) 
         release(store)
 
 
-def configure_window(root: tk.Tk, icon: Path, arguments: tuple[str, ...]) -> None:
-    """Assign the ICO's native small and large images once Tk maps its wrapper."""
+def configure_window(
+    root: tk.Tk,
+    icon: Path,
+    arguments: tuple[str, ...],
+    relaunch_icon: str | None = None,
+) -> None:
+    """Assign the ICO's native small and large images once Tk maps its wrapper.
+
+    ``relaunch_icon`` is the icon resource pinned shortcuts keep, such as
+    ``app.exe,0``; it defaults to the ICO file itself.
+    """
     user = ct.WinDLL("user32")
     user.GetAncestor.argtypes = [wt.HWND, wt.UINT]
     user.GetAncestor.restype = wt.HWND
@@ -129,7 +138,7 @@ def configure_window(root: tk.Tk, icon: Path, arguments: tuple[str, ...]) -> Non
                 previous = user.SendMessageW(hwnd, 0x0080, kind, handle)
                 icons.append((kind, handle, previous))
         try:
-            _set_relaunch_properties(hwnd, icon, arguments)
+            _set_relaunch_properties(hwnd, relaunch_icon or f"{icon},0", arguments)
         except OSError:
             logging.getLogger(__name__).debug(
                 "Taskbar properties unavailable", exc_info=True

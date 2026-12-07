@@ -939,7 +939,12 @@ class DeckPrintApp:
         if sys.platform == "win32":
             self.root.iconbitmap(default=str(icon.with_suffix(".ico")))
             relaunch = () if FROZEN else (str(BASE_DIR / "gui.py"),)
-            windows_shell.configure_window(self.root, icon.with_suffix(".ico"), relaunch)
+            # A one-file executable unpacks its assets to a temporary folder that
+            # disappears on exit: pinned shortcuts use the icon embedded in it.
+            relaunch_icon = f"{sys.executable},0" if FROZEN else None
+            windows_shell.configure_window(
+                self.root, icon.with_suffix(".ico"), relaunch, relaunch_icon
+            )
         else:
             self.root.iconphoto(True, tk.PhotoImage(master=root, file=icon.with_suffix(".png")))
         self.root.geometry("1100x820")
@@ -2923,6 +2928,11 @@ class DeckPrintApp:
         # can handle the wheel and still let the event reach the global binding.
         grab = self.root.tk.call("grab", "current", str(self.root))
         if grab and self.root.tk.call("winfo", "class", grab) == "ComboboxPopdown":
+            return
+        # A dialog above the preview (add cards, resume prompt, quality details)
+        # keeps its wheel: the hidden preview must not scroll behind it.
+        widget = getattr(event, "widget", None)
+        if isinstance(widget, tk.Misc) and widget.winfo_toplevel() is not self.root:
             return
 
         if hasattr(event, "x_root") and hasattr(event, "y_root"):
