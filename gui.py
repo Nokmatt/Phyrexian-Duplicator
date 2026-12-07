@@ -2795,7 +2795,6 @@ class DeckPrintApp:
 
     def _build_pdf_tab(self):
         self.pdf_tab.columnconfigure(0, weight=1)
-        self.pdf_tab.rowconfigure(3, weight=1)
         ttk.Label(self.pdf_tab, text="2. Génération du PDF", style="Heading.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 10))
         output = ttk.LabelFrame(
@@ -2854,7 +2853,7 @@ class DeckPrintApp:
             self.pdf_tab, text="Journal de génération", padding=10, style="TLabelframe"
         )
         log_frame.grid(row=3, column=0, sticky="nsew")
-        log_frame.rowconfigure(0, weight=1)
+        log_frame.rowconfigure(1, weight=1)
         log_frame.columnconfigure(0, weight=1)
         self.log = tk.Text(
             log_frame, height=14, wrap="word", state="disabled", font=("Consolas", 9),
@@ -2864,10 +2863,26 @@ class DeckPrintApp:
             highlightthickness=1, highlightbackground=self.ui_colors["border"],
             highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
         )
+        self.log_expanded = False
+        self.log_toggle = self._icon_button(
+            log_frame, "down", text="Agrandir le journal", compound="left",
+            style="Quiet.TButton",
+            command=lambda: self._set_log_expanded(not self.log_expanded),
+        )
+        self.log_toggle.grid(row=0, column=0, sticky="e", pady=(0, 4))
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scrollbar.set)
-        self.log.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.log.grid(row=1, column=0, sticky="nsew")
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        self._set_log_expanded(False)
+
+    def _set_log_expanded(self, expanded: bool) -> None:
+        self.log_expanded = expanded
+        self.pdf_tab.rowconfigure(3, weight=int(expanded))
+        self.log.configure(height=14 if expanded else 4)
+        self.log_toggle.configure(text="Réduire le journal" if expanded else "Agrandir le journal")
+        self._set_action_icon(self.log_toggle, "up" if expanded else "down")
+        self.log.see("end")
 
     def _set_settings_expanded(self, expanded: bool) -> None:
         if expanded:
@@ -6675,6 +6690,7 @@ class DeckPrintApp:
                     elif cancelled:
                         self._end_progress("Génération arrêtée.", success=False)
                     else:
+                        self._set_log_expanded(True)
                         self._end_progress(
                             "Aucun PDF produit. Consulte le journal." if code == 0 else
                             f"Échec de génération (code {code}). Consulte le journal.", success=False
@@ -6687,6 +6703,7 @@ class DeckPrintApp:
                     self.process = None
                     self.last_pdf = None
                     self.prepare_button.configure(state="normal")
+                    self._set_log_expanded(True)
                     self._end_progress("Impossible de lancer le générateur. Consulte le journal.", success=False)
                     self._update_export_buttons()
                     self._append_log("ERREUR : " + value)
