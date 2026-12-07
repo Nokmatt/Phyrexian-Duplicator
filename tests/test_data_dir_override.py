@@ -31,14 +31,17 @@ print(json.dumps({
 """
 
 
-def _paths(data_dir: Path | None) -> dict[str, str]:
+def _paths(data_dir: Path | None, cwd: Path = ROOT) -> dict[str, str]:
     env = dict(os.environ)
     env.pop("PHYREXIAN_DATA_DIR", None)
+    # Import gui from the repository even when the probe runs elsewhere.
+    paths = (str(ROOT), env.get("PYTHONPATH"))
+    env["PYTHONPATH"] = os.pathsep.join(path for path in paths if path)
     if data_dir is not None:
         env["PHYREXIAN_DATA_DIR"] = str(data_dir)
     completed = subprocess.run(
         [sys.executable, "-c", PROBE],
-        cwd=ROOT,
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
@@ -64,3 +67,10 @@ def test_without_override_the_source_tree_keeps_its_output_folder() -> None:
     assert Path(paths["work"]) == base / "output"
     assert Path(paths["decks"]) == base / "decks"
     assert paths["downloads"] == "DOWNLOADS"
+
+
+def test_relative_override_is_resolved_from_the_launch_folder(tmp_path: Path) -> None:
+    # The PDF generator runs from the source folder: paths must not stay relative.
+    paths = _paths(Path("bench-data"), cwd=tmp_path)
+    assert Path(paths["work"]) == tmp_path.resolve() / "bench-data" / "output"
+    assert Path(paths["decks"]) == tmp_path.resolve() / "bench-data" / "decks"

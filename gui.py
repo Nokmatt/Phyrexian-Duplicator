@@ -65,7 +65,11 @@ GENERATE_FLAG = "--generate-pdf"
 # PHYREXIAN_DATA_DIR replaces every user folder (work files, saved decks,
 # session, default PDF folder), e.g. with an empty one for the benchmarks.
 DATA_DIR_ENV = "PHYREXIAN_DATA_DIR"
-DATA_DIR_OVERRIDE = Path(os.environ[DATA_DIR_ENV]) if os.environ.get(DATA_DIR_ENV) else None
+# Resolved at once: the PDF generator runs from another working folder.
+DATA_DIR_OVERRIDE = (
+    Path(os.environ[DATA_DIR_ENV]).expanduser().resolve()
+    if os.environ.get(DATA_DIR_ENV) else None
+)
 WORK_DIR = (
     DATA_DIR_OVERRIDE / "output" if DATA_DIR_OVERRIDE is not None
     else (user_data_path(APP_NAME, appauthor=False) / "output") if FROZEN
