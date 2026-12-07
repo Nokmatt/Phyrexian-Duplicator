@@ -2360,7 +2360,7 @@ class DeckPrintApp:
             button.place(x=x, y=y)
             x += requested + 6
             height = max(height, button.winfo_reqheight())
-        if int(self.preview_tag_bar.cget("height")) != y + height:
+        if self.preview_tag_bar.winfo_pixels(str(self.preview_tag_bar.cget("height"))) != y + height:
             self.preview_tag_bar.configure(height=y + height)
 
     def _toggle_all_preview_types(self) -> None:
