@@ -30,6 +30,8 @@ import requests
 from PIL import Image
 from reportlab import rl_config
 from reportlab.lib.pagesizes import A4
+from reportlab.lib.utils import _digester as _rl_digester
+from reportlab.pdfbase import pdfdoc
 from reportlab.pdfgen import canvas
 
 BASE = "https://gatherer.wizards.com"
@@ -1731,6 +1733,52 @@ def download_card(card, image_dir: Path, session: requests.Session,
     return (files if not errors else []), "; ".join(errors)
 
 
+PDF_IMAGE_WORKERS = min(8, os.cpu_count() or 1)
+PDF_IMAGE_MASK = "auto"
+
+
+def _prepare_pdf_image(source: str) -> pdfdoc.PDFImageXObject:
+    """Decode and Flate-compress one image exactly as ``drawImage`` would.
+
+    ``Canvas.drawImage`` names a filename source after the digest of the
+    filename and mask, then builds this same ``PDFImageXObject``. Its PNG
+    decode and ``zlib.compress`` release the GIL, so worker threads load
+    several images at once with unchanged bytes.
+    """
+    name = _rl_digester(f"{source}{PDF_IMAGE_MASK}".encode())
+    image = pdfdoc.PDFImageXObject(name, source, mask=PDF_IMAGE_MASK)
+    image.name = name
+    return image
+
+
+def _register_pdf_image(pdf: canvas.Canvas, image: pdfdoc.PDFImageXObject) -> None:
+    """Register a prepared image exactly as ``drawImage`` does on first use.
+
+    Called right before the first ``drawImage`` of that file, so objects keep
+    the numbers, order and bytes of a serial export; ``drawImage`` then finds
+    the XObject already registered and only places it. A canvas without a
+    ReportLab document (a test double) keeps drawing from the filename.
+    """
+    document = getattr(pdf, "_doc", None)
+    if not isinstance(document, pdfdoc.PDFDocument):
+        return
+    registered = document.getXObjectName(image.name)
+    if registered in document.idToObject:
+        return
+    pdf._setXObjects(image)
+    document.Reference(image, registered)
+    document.addForm(image.name, image)
+    smask = getattr(image, "_smask", None)
+    if smask:
+        mask_name = document.getXObjectName(smask.name)
+        if mask_name not in document.idToObject:
+            pdf._setXObjects(smask)
+            image.smask = document.Reference(smask, mask_name)
+        else:
+            image.smask = pdfdoc.PDFObjectReference(mask_name)
+        del image._smask
+
+
 def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, calibration=False):
     missing = [
         row["input_name"]
@@ -1760,6 +1808,13 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
         prefix=f".{output.stem}-", suffix=".tmp", dir=output.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
+    # Each distinct file is decoded and compressed once by worker threads, in
+    # drawing order; the page loop registers each result before its first use.
+    pool = ThreadPoolExecutor(max_workers=PDF_IMAGE_WORKERS, thread_name_prefix="pdf-image")
+    prepared = {
+        filename: pool.submit(_prepare_pdf_image, str(image_dir / filename))
+        for filename in dict.fromkeys(filename for _, filename in cards)
+    }
     try:
         pdf = canvas.Canvas(str(temporary), pagesize=A4, pageCompression=1, pdfVersion=(1, 6))
         pdf.setTitle("Phyrexian Duplicator")
@@ -1773,8 +1828,11 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
                 y = page_h - y0 - CARD_H - row * (CARD_H + CARD_GAP)
                 # ReportLab caches XObjects by filename, avoiding another pixel
                 # decode and hash for every duplicate copy of the same image.
+                image = prepared.pop(filename, None)
+                if image is not None:
+                    _register_pdf_image(pdf, image.result())
                 pdf.drawImage(str(image_dir / filename), x, y, CARD_W, CARD_H,
-                              preserveAspectRatio=False, mask="auto")
+                              preserveAspectRatio=False, mask=PDF_IMAGE_MASK)
                 pdf.setStrokeGray(.25)
                 pdf.setLineWidth(.35)
                 mark = 5
@@ -1828,6 +1886,7 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
                         continue
                     raise
     finally:
+        pool.shutdown(cancel_futures=True)
         temporary.unlink(missing_ok=True)
 
     return final_path, (f"PDF généré : {final_path} ({len(cards)} faces). "

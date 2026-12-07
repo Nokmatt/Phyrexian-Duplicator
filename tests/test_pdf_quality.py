@@ -148,3 +148,21 @@ def test_same_input_gives_a_byte_identical_pdf(tmp_path: Path) -> None:
 
     assert again == first, message
     assert first.read_bytes() == reference
+
+
+def test_parallel_image_preparation_matches_serial_drawimage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Images prepared by worker threads give the bytes of ReportLab alone."""
+    parallel, rows, images = build(tmp_path, mixed_rows)
+    expected = parallel.read_bytes()
+
+    def leave_to_drawimage(_pdf: object, _image: object) -> None:
+        """Skip the registration: ``drawImage`` loads each file itself."""
+
+    monkeypatch.setattr(gatherer, "_register_pdf_image", leave_to_drawimage)
+    serial = tmp_path / "serial.pdf"
+    result, message = build_pdf(rows, images, serial)
+
+    assert result == serial, message
+    assert serial.read_bytes() == expected
