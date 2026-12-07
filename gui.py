@@ -3194,6 +3194,7 @@ class DeckPrintApp:
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scrollbar.set)
         self.log.grid(row=1, column=0, sticky="nsew")
+        self.log.bind("<Map>", lambda _event: self.log.see("end"), add="+")
         scrollbar.grid(row=1, column=1, sticky="ns")
         self._set_log_expanded(False)
 
@@ -7422,7 +7423,10 @@ class DeckPrintApp:
     def _append_log(self, text: str):
         self.log.configure(state="normal")
         self.log.insert("end", text + "\n")
-        self.log.see("end")
+        # Hidden (other tab, minimised window), « see » costs tens of ms per call:
+        # the <Map> binding scrolls to the end once the journal is shown again.
+        if self.log.winfo_ismapped():
+            self.log.see("end")
         self.log.configure(state="disabled")
 
     def _open_pdf(self):

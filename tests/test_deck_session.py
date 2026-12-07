@@ -4,6 +4,7 @@ import json
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from tkinter import ttk
 from typing import cast
 from unittest.mock import patch
 
@@ -406,6 +407,28 @@ def test_generation_log_is_compact_and_expands_on_failure() -> None:
         poll()
         assert app.log_expanded
         assert "generator unavailable" in app.log.get("1.0", "end")
+
+
+def test_log_filled_while_hidden_shows_its_last_line_when_shown() -> None:
+    """Rempli pendant que l’onglet PDF est caché, le journal s’ouvre sur sa fin."""
+    with _hidden_app() as app:
+        app.root.deiconify()
+        notebook = cast(ttk.Notebook, dynamic_attribute(app, "notebook"))
+
+        def select(tab: str) -> None:
+            # The Notebook.select stub is partially untyped: same Tk command, typed.
+            notebook.tk.call(str(notebook), "select", str(dynamic_attribute(app, tab)))
+
+        select("prep_tab")
+        app.root.update()
+        append = cast(Callable[[str], None], dynamic_attribute(app, "_append_log"))
+        for index in range(200):
+            append(f"Hidden log entry {index}")
+        assert not app.log.winfo_ismapped()
+        select("pdf_tab")
+        app.root.update()
+        assert app.log.winfo_ismapped()
+        assert app.log.bbox("end-1c linestart") is not None
 
 
 def test_resumed_preparation_keeps_saved_and_new_choices(tmp_path: Path) -> None:
