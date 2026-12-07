@@ -238,7 +238,6 @@ def test_gatherer_request_slots_remain_rate_limited_across_threads(
     assert all(interval >= gatherer.REQUEST_DELAY - 0.02 for interval in intervals)
 
 
-
 def test_reading_cached_oracle_does_not_mutate_its_index(tmp_path: Path) -> None:
     """Deux lectures du même oracle ne réindexent pas ses impressions."""
     catalog = gatherer.GathererCatalog(tmp_path)
@@ -259,12 +258,16 @@ def test_reading_cached_oracle_does_not_mutate_its_index(tmp_path: Path) -> None
 
     writer.assert_not_called()
 
+
 def test_punctuated_name_is_retried_and_still_matched_exactly(tmp_path: Path) -> None:
     catalog = gatherer.GathererCatalog(tmp_path)
     name = "Fight the Horde!"
     english = _gatherer_printing("right-en", name, oracle_name=name, slug="fight")
     localized = _gatherer_printing(
-        "right-fr", "Combattez la horde !", oracle_name=name, language="fr",
+        "right-fr",
+        "Combattez la horde !",
+        oracle_name=name,
+        language="fr",
         slug="fight",
     )
     nearby = _gatherer_printing("wrong", "Fight the Horde Again", slug="wrong")
@@ -289,3 +292,64 @@ def test_punctuated_name_is_retried_and_still_matched_exactly(tmp_path: Path) ->
         _search(catalog)(name)
         assert get.call_count == 4
 
+
+def test_an_empty_gatherer_page_is_not_cached_for_a_month(tmp_path: Path) -> None:
+    """Page vide (maintenance) : la carte est recherchée de nouveau ensuite."""
+    catalog = gatherer.GathererCatalog(tmp_path)
+    english = _gatherer_printing("en-1", "Birthing Pod")
+    pages = {"empty": True}
+
+    def fake_get(url: str) -> str:
+        if pages["empty"]:
+            return "<html>Maintenance</html>"
+        if "/search?" in url:
+            return _rsc_page([english])
+        return _rsc_page([])
+
+    with patch.object(catalog, "_get", side_effect=fake_get):
+        assert _search(catalog)("Birthing Pod") == []
+        pages["empty"] = False
+        assert [card["id"] for card in _search(catalog)("Birthing Pod")] == ["en-1"]
+
+
+def test_a_remote_identifier_never_becomes_a_cache_path() -> None:
+    key = cast(Callable[[str], str], dynamic_attribute(gatherer, "_detail_cache_key"))
+    assert key("4f0c2a6e-1d2b-4b6c-9e3f-0a1b2c3d4e5f") == (
+        "detail-4f0c2a6e-1d2b-4b6c-9e3f-0a1b2c3d4e5f"
+    )
+    unsafe = key("../../evil")
+    assert unsafe.startswith("detail-") and "/" not in unsafe and ".." not in unsafe
+
+
+class _RateLimited:
+    status_code = 429
+    content = b""
+
+    def __init__(self, retry_after: str) -> None:
+        self.headers = {"Retry-After": retry_after}
+
+    def raise_for_status(self) -> None:
+        raise requests.HTTPError("429", response=cast(requests.Response, self))
+
+    def close(self) -> None:
+        pass
+
+
+def test_a_long_retry_after_stops_instead_of_retrying_early(tmp_path: Path) -> None:
+    """Retry-After: 120 → abandon, sans nouvelles tentatives au bout de 30 s."""
+    catalog = gatherer.GathererCatalog(tmp_path)
+    session = requests.Session()
+    with (
+        patch.object(catalog, "_request_session", return_value=session),
+        patch.object(session, "get", return_value=_RateLimited("120")) as get,
+        patch("gatherer.time.sleep") as sleep,
+    ):
+        fetch = cast(Callable[[str], str], dynamic_attribute(catalog, "_get"))
+        try:
+            fetch("https://gatherer.wizards.com/search?x")
+        except requests.HTTPError:
+            pass
+        else:
+            raise AssertionError("HTTP 429 attendu")
+    assert get.call_count == 1
+    assert all(call.args[0] < 60 for call in sleep.call_args_list)

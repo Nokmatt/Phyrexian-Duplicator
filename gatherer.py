@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -268,7 +269,7 @@ def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
             name = commander_match.group(1).strip()
             if len(name) >= 2 and name[0] == name[-1] and name[0] in {"\"", "'"}:
                 name = name[1:-1].strip()
-            name = re.sub(r"\s+\([A-Za-z0-9]+\)\s+\S+\s*$", "", name).strip()
+            name = _strip_printing_suffix(name)
             if name:
                 rows.append(
                     {"quantity": 1, "input_name": name, "line": n, "board": "commander"}
@@ -283,9 +284,28 @@ def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
         else:
             print(f"[AVERTISSEMENT] Ligne {n} ignorée : {line}", file=sys.stderr)
             continue
-        name = re.sub(r"\s+\([A-Za-z0-9]+\)\s+\S+\s*$", "", raw_name).strip()
+        name = _strip_printing_suffix(raw_name)
         rows.append({"quantity": quantity, "input_name": name, "line": n, "board": section})
     return rows
+
+
+def _detail_cache_key(resource_id: str) -> str:
+    """Cache name of a card page; a remote identifier never becomes a path."""
+    if re.fullmatch(r"[A-Za-z0-9-]{1,64}", resource_id):
+        return "detail-" + resource_id
+    return "detail-" + hashlib.sha256(resource_id.encode("utf-8")).hexdigest()
+
+
+def _strip_printing_suffix(name: str) -> str:
+    """Drop an exported printing: « (CMM) 464 », with Moxfield's *F* or *E* marks."""
+    return re.sub(
+        r"\s+\([A-Za-z0-9]+\)\s+\S+(?:\s+\*[A-Za-z]+\*)*\s*$", "", name
+    ).strip()
+
+
+def printable_rows(rows: list[dict]) -> list[dict]:
+    """« 0 Island » keeps a line in the list but prints nothing."""
+    return [row for row in rows if int(row.get("quantity", 1)) > 0]
 
 
 def parse_list(path: Path) -> list[dict]:
@@ -517,6 +537,7 @@ class GathererCatalog:
         full printing lists. Requests still share one start-rate limit, and
         duplicate names are queried once per preparation.
         """
+        names = list(names)  # Iterated twice below.
         results: dict[str, list[dict[str, object]]] = {}
         errors: dict[str, requests.RequestException] = {}
         unique_names = dict.fromkeys(norm(name) for name in names)
@@ -560,18 +581,19 @@ class GathererCatalog:
     def _get(self, url: str) -> str:
         for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
             response = None
+            give_up = False
             started = time.monotonic()
             try:
                 with self._in_flight:
                     started = self.reserve_request_slot()
                     response = self._request_session().get(url, timeout=TIMEOUT)
                 if response.status_code in RETRYABLE_STATUS_CODES:
-                    retry_after = response.headers.get("Retry-After", "")
-                    try:
-                        wait = min(max(float(retry_after), 0.0), 30.0) if retry_after else min(2 ** (attempt - 1), 16)
-                    except ValueError:
-                        wait = min(2 ** (attempt - 1), 16)
-                    final_attempt = attempt == MAX_REQUEST_ATTEMPTS
+                    # Honour the delay the server asks for, in seconds or as a date;
+                    # give up rather than retry before it is over.
+                    wait = image_retry_delay(response.headers.get("Retry-After"), attempt - 1)
+                    final_attempt = (
+                        attempt == MAX_REQUEST_ATTEMPTS or wait > MAX_IMAGE_RETRY_WAIT
+                    )
                     self.logger.request(
                         "Gatherer", "GET", url, response.status_code,
                         time.monotonic() - started, len(response.content),
@@ -583,6 +605,7 @@ class GathererCatalog:
                             self._requests_blocked_until, time.monotonic() + wait
                         )
                     if final_attempt:
+                        give_up = True
                         response.raise_for_status()
                     response.close()
                     time.sleep(wait)
@@ -602,7 +625,7 @@ class GathererCatalog:
                                         time.monotonic() - started, detail=str(exc))
                 if response is not None and status not in RETRYABLE_STATUS_CODES:
                     raise
-                if attempt == MAX_REQUEST_ATTEMPTS:
+                if attempt == MAX_REQUEST_ATTEMPTS or give_up:
                     raise
                 wait = min(2 ** (attempt - 1), 16)
                 self.logger.write(f"[API] Gatherer nouvelle tentative {attempt + 1}/{MAX_REQUEST_ATTEMPTS} dans {wait}s après erreur réseau.")
@@ -661,7 +684,7 @@ class GathererCatalog:
             if str(card.get("languageCode") or (card.get("language") or {}).get("isoLanguageCode")
                    or "").lower() == language
         ]
-        if complete:
+        if complete and raw_cards:
             self._cache_write(prints_key, cards)
         return cards, complete
 
@@ -694,14 +717,17 @@ class GathererCatalog:
                 break
         enriched = {card["resourceId"]: card for card in exact_raw if card.get("resourceId")}
         for card in list(enriched.values()):
-            detail_key = "detail-" + str(card.get("resourceId"))
+            detail_key = _detail_cache_key(str(card.get("resourceId")))
             detail = self._cache_read(detail_key)
             if detail is None:
                 language = (card.get("language") or {}).get("code") or "en-us"
                 number = quote(str(card.get("cardNumber") or ""), safe="")
                 route = f"{BASE}/{card.get('setCode','')}/{language}/{number}/{card.get('nameKebab','')}"
+                cache_detail = True
                 try:
                     detail = _card_objects(self._get(route))
+                    # An empty page (maintenance, challenge) is not a final answer.
+                    cache_detail = bool(detail)
                 except requests.HTTPError as exc:
                     # Search results can contain a printing whose detail route
                     # returns 404. The result itself is still usable; skip only
@@ -710,7 +736,8 @@ class GathererCatalog:
                         raise
                     self.logger.write(f"[AVERTISSEMENT] Page Gatherer absente (404) pour « {card.get('instanceName') or name} »; impression de recherche conservée.")
                     detail = []
-                self._cache_write(detail_key, detail)
+                if cache_detail:
+                    self._cache_write(detail_key, detail)
             else:
                 self.logger.cache("Gatherer", "HIT", f"page de carte {card.get('resourceId')} (aucun appel HTTP)")
             for variant in detail:
@@ -738,7 +765,9 @@ class GathererCatalog:
                     enriched.setdefault(card["resourceId"], card)
 
         normalised = [_normalise_card(card) for card in enriched.values()]
-        if complete:
+        # An empty result may be a maintenance page: ask again next time
+        # instead of hiding the card for the whole cache lifetime.
+        if complete and normalised:
             self._cache_write(search_cache_key, normalised)
         return normalised
 
@@ -1460,12 +1489,16 @@ def preview_image_path(cache_dir: Path, uri: str) -> Path:
 
 
 def _verify_image_file(path: Path) -> None:
-    with Image.open(path) as image:
-        # Pillow verifies the JPEG header without checking for truncated image data.
-        if image.format == "JPEG":
-            image.load()
-        else:
-            image.verify()
+    try:
+        with Image.open(path) as image:
+            # Pillow verifies the JPEG header without checking for truncated image data.
+            if image.format == "JPEG":
+                image.load()
+            else:
+                image.verify()
+    except (SyntaxError, struct.error) as exc:
+        # Pillow reports a corrupt PNG chunk (bad CRC) as a SyntaxError.
+        raise ValueError(f"Image corrompue : {exc}") from exc
 
 
 def _reuse_preview(uri: str, dest: Path, cache_dir: Path, logger: ApiLogger | None) -> bool:
@@ -1615,13 +1648,24 @@ def download_image(uri: str, dest: Path, session: requests.Session, logger: ApiL
             response.raise_for_status()
             if offset and response.status_code != 206:
                 offset = 0
+            elif offset and not response.headers.get("Content-Range", "").startswith(
+                f"bytes {offset}-"
+            ):
+                # The server sent another range: never splice it onto the partial.
+                part.unlink(missing_ok=True)
+                raise ValueError("Plage HTTP inattendue, téléchargement repris depuis le début.")
             with part.open("ab" if offset else "wb") as stream:
                 byte_count = 0
                 for chunk in response.iter_content(256 * 1024):
                     if chunk:
                         stream.write(chunk)
                         byte_count += len(chunk)
-            _verify_image_file(part)
+            try:
+                _verify_image_file(part)
+            except (OSError, ValueError, Image.DecompressionBombError):
+                # The whole body arrived but is unusable: start over next time.
+                part.unlink(missing_ok=True)
+                raise
             part.replace(dest)
             if logger:
                 logger.request(provider, "GET", uri, response.status_code,
@@ -1820,6 +1864,7 @@ def main():
         else:
             parsed_rows = (parse_moxfield(args.source, session, logger)
                            if args.source.startswith(("http://", "https://")) else parse_list(Path(args.source)))
+            parsed_rows = printable_rows(parsed_rows)
             rows, explicit_tokens = split_token_rows(parsed_rows)
         selections = json.loads(Path(args.selections).read_text(encoding="utf-8")) if args.selections else {}
         catalog = GathererCatalog(cache, logger)
