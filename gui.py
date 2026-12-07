@@ -58,7 +58,15 @@ APP_NAME = "Phyrexian Duplicator"
 # user's local data folder instead, so the cache survives between launches.
 FROZEN = bool(getattr(sys, "frozen", False))
 GENERATE_FLAG = "--generate-pdf"
-WORK_DIR = (user_data_path(APP_NAME, appauthor=False) / "output") if FROZEN else BASE_DIR / "output"
+# PHYREXIAN_DATA_DIR replaces every user folder (work files, saved decks,
+# session, default PDF folder), e.g. with an empty one for the benchmarks.
+DATA_DIR_ENV = "PHYREXIAN_DATA_DIR"
+DATA_DIR_OVERRIDE = Path(os.environ[DATA_DIR_ENV]) if os.environ.get(DATA_DIR_ENV) else None
+WORK_DIR = (
+    DATA_DIR_OVERRIDE / "output" if DATA_DIR_OVERRIDE is not None
+    else (user_data_path(APP_NAME, appauthor=False) / "output") if FROZEN
+    else BASE_DIR / "output"
+)
 CACHE_DIR = WORK_DIR / "cache"
 PREVIEW_DIR = CACHE_DIR / "previews"
 # Full-size card images the generator downloads for the PDF.
@@ -1073,7 +1081,10 @@ class DeckPrintApp:
         self.resume_items = None
         self.copy_popup_sizes = {}
         self.copy_popup_ratios: dict[bool, float] = {}
-        self.output_dir = tk.StringVar(value=str(user_downloads_path()))
+        self.output_dir = tk.StringVar(value=str(
+            DATA_DIR_OVERRIDE / "downloads" if DATA_DIR_OVERRIDE is not None
+            else user_downloads_path()
+        ))
         self.include_tokens = tk.BooleanVar(value=True)
         self.language_fr = tk.BooleanVar(value=True)
         self.language_en = tk.BooleanVar(value=True)
@@ -3404,6 +3415,10 @@ class DeckPrintApp:
         return True
 
     def _default_decks_directory(self) -> Path:
+        if DATA_DIR_OVERRIDE is not None:
+            directory = DATA_DIR_OVERRIDE / "decks"
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory
         root = Path(sys.executable).resolve().parent if FROZEN else BASE_DIR
         directory = root / "decks"
         try:
@@ -7456,7 +7471,8 @@ def main():
     if sys.platform == "win32":
         windows_shell.set_process_identity()
     root = tk.Tk()
-    DeckPrintApp(root, session_path=user_data_path(APP_NAME, appauthor=False) / "last-deck.json")
+    data_dir = DATA_DIR_OVERRIDE or user_data_path(APP_NAME, appauthor=False)
+    DeckPrintApp(root, session_path=data_dir / "last-deck.json")
     root.mainloop()
 
 
