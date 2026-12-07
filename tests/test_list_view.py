@@ -303,6 +303,7 @@ def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> Non
         _sync_virtual_tiles_now(app)
         open_editions(current)
         state = copy_dialog(app)
+        assert not cast(ttk.Button, state["apply_print"]).winfo_manager()
         rows = cast(list[Item], state["rows"])
         choice = cast(ttk.Combobox, rows[0]["choice"])
         choice.current(1)
@@ -314,6 +315,37 @@ def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> Non
         assert cast(ttk.Button, copy_dialog(app)["apply_next"]).instate(["disabled"])
         top = app.preview_canvas.canvasy(0)
         assert top <= rect(last)[1] < top + app.preview_canvas.winfo_height()
+        state = copy_dialog(app)
+        assert cast(ttk.Button, state["apply_print"]).winfo_manager()
+        cast(ttk.Button, state["apply_previous"]).invoke()
+        assert copy_dialog(app)["item"] is current
+        previous = cast(ttk.Button, copy_dialog(app)["apply_previous"])
+        assert previous.instate(["disabled"])
+
+
+def test_popup_removal_keeps_remaining_choices_and_opens_next_card() -> None:
+    first, following = cards = _virtual_items(2)
+    printing = cast(Item, first["selected"])
+    first.update(quantity=2, candidates=[printing, dict(printing, id="alternate")])
+    with preview(cards) as app:
+        open_editions(first)
+        state = copy_dialog(app)
+        choice = cast(EditionPicker, cast(list[Item], state["rows"])[0]["choice"])
+        choice.current(1)
+        choice.event_generate("<<ComboboxSelected>>")
+        label = "Retirer de l’impression…"
+        with patch.object(gui.simpledialog, "askinteger", return_value=None):
+            finish_dialog(state, label)
+        assert first["quantity"] == 2 and copy_dialog(app) is state
+        with patch.object(gui.simpledialog, "askinteger", return_value=1) as confirm:
+            finish_dialog(state, label)
+        assert confirm.call_args.kwargs["parent"] is state["window"]
+        assert first["copy_printing_ids"] == ["alternate"]
+        assert len(cast(list[Item], copy_dialog(app)["rows"])) == 1
+        with patch.object(gui.messagebox, "askyesno", return_value=True):
+            finish_dialog(copy_dialog(app), label)
+        assert first["quantity"] == 0
+        assert copy_dialog(app)["item"] is following
 
 
 def test_apply_next_keyboard_and_single_visible_card() -> None:

@@ -158,6 +158,7 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
         buttons = footer.winfo_children()
         assert {button.cget("text") for button in buttons} == {
             "Annuler", "Appliquer", "Appliquer et passer à la carte suivante",
+            "Carte précédente", "Passer à l’impression", "Retirer de l’impression…",
         }
         for button in buttons:
             assert button.winfo_viewable()
@@ -165,7 +166,12 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
             y = button.winfo_rooty() - window.winfo_rooty()
             assert 0 <= x < x + button.winfo_width() <= window.winfo_width()
             assert 0 <= y < y + button.winfo_height() <= window.winfo_height()
-        finish_dialog(state, "Appliquer")
+        assert cast(ttk.Button, state["apply_previous"]).instate(["disabled"])
+        assert cast(ttk.Button, state["apply_next"]).instate(["disabled"])
+        cast(ttk.Button, state["apply_print"]).invoke()
+        app.root.update()
+        assert app.pdf_tab.winfo_ismapped()
+        assert not window.winfo_exists()
 
 
 @pytest.mark.parametrize("token", [False, True], ids=["carte", "jeton"])

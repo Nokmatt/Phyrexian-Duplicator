@@ -1566,7 +1566,10 @@ class DeckPrintApp:
         hint.overrideredirect(True)
         frame = ttk.Frame(hint, padding=(7, 4), style="Section.TFrame")
         frame.pack()
-        ttk.Label(frame, text=button.cget("text"), style="Surface.TLabel").pack()
+        ttk.Label(
+            frame, text=getattr(button, "action_hint_text", button.cget("text")),
+            style="Surface.TLabel",
+        ).pack()
         hint.update_idletasks()
         left, top, right, bottom = monitor_work_area(parent)
         x = max(left, min(button.winfo_rootx(), right - hint.winfo_reqwidth()))
@@ -2369,11 +2372,7 @@ class DeckPrintApp:
         else:
             summary = f"{total_entries} visuels chargés"
         self.preview_search_result.set(summary)
-        if self.copy_popup_state and (button := self.copy_popup_state.get("apply_next")):
-            button.configure(
-                state="normal" if self._next_visible_edition_item(self.copy_popup_state["item"])
-                else "disabled"
-            )
+        self._update_copy_navigation()
         self._schedule_virtual_tile_sync()
         self._update_sticky_preview_heading()
 
@@ -4397,31 +4396,53 @@ class DeckPrintApp:
         kind, index = key
         item = self._item_for(kind, index)
         self._commit_preview_quantity(item)
+        if removed := self._confirm_removed_copies(
+            item, self.root, all_copies=self.preview_layout.get() == "list"
+        ):
+            self._remove_copies(item, removed)
+
+    @staticmethod
+    def _confirm_removed_copies(
+        item: dict, parent: tk.Misc, *, all_copies=False,
+    ) -> int | None:
         quantity = int(item["quantity"])
         if quantity <= 0:
-            return
+            return None
         name = item["name"]
-        if quantity == 1 or self.preview_layout.get() == "list":
-            if not messagebox.askyesno(
+        if quantity == 1 or all_copies:
+            return quantity if messagebox.askyesno(
                 "Retirer de l’impression", f"Retirer « {name} » de l’impression ?",
-                parent=self.root,
-            ):
-                return
-            removed = quantity
-        else:
-            removed = simpledialog.askinteger(
-                "Retirer des exemplaires",
-                f"Combien d’exemplaires de « {name} » retirer (1 à {quantity}) ?\n"
-                "Les derniers exemplaires sont retirés en premier.",
-                parent=self.root, initialvalue=1, minvalue=1, maxvalue=quantity,
-            )
-            if removed is None:
-                return
+                parent=parent,
+            ) else None
+        return simpledialog.askinteger(
+            "Retirer des exemplaires",
+            f"Combien d’exemplaires de « {name} » retirer (1 à {quantity}) ?\n"
+            "Les derniers exemplaires sont retirés en premier.",
+            parent=parent, initialvalue=1, minvalue=1, maxvalue=quantity,
+        )
 
-        remaining = quantity - removed
-        self._set_preview_quantity(item, remaining)
-        self._append_log(f"[PRÉPARATION] {removed} exemplaire(s) de « {name} » retiré(s).")
+    def _remove_copies(self, item: dict, removed: int) -> None:
+        self._set_preview_quantity(item, item["quantity"] - removed)
+        self._append_log(
+            f"[PRÉPARATION] {removed} exemplaire(s) de « {item['name']} » retiré(s)."
+        )
 
+    def _remove_copy_popup_copies(self) -> None:
+        state = self.copy_popup_state
+        if not state:
+            return
+        item = state["item"]
+        removed = self._confirm_removed_copies(item, state["window"])
+        if removed is None:
+            return
+        target = item
+        if removed == item["quantity"]:
+            target = (self._adjacent_visible_edition_item(item)
+                      or self._adjacent_visible_edition_item(item, previous=True))
+        self._close_copy_popup(True)
+        self._remove_copies(item, removed)
+        if target is not None:
+            self._show_edition_item(target)
 
     def _face_mode_for_tile(self, tile: ttk.Frame) -> None:
         key = self._tile_key(tile)
@@ -4609,6 +4630,7 @@ class DeckPrintApp:
         can_export = self.prepared and not self.adding_cards and self._has_printable_items()
         self.add_cards_button.configure(state="normal" if self._can_add_cards() else "disabled")
         self.continue_button.configure(state="normal" if can_export else "disabled")
+        self._update_copy_navigation()
         self.generate_button.configure(
             state="normal" if can_export and self.process is None else "disabled"
         )
@@ -4785,24 +4807,53 @@ class DeckPrintApp:
         state.pop("zoom_photo", None)
 
 
-    def _next_visible_edition_item(self, current: dict) -> dict | None:
+    def _adjacent_visible_edition_item(self, current: dict, *, previous=False) -> dict | None:
+        sections = self.preview_layout_sections
         found = False
-        for section in self.preview_layout_sections:
-            for _, item in section["matching"]:
-                if found and item.get("candidates") and item["quantity"] > 0:
+        for section in reversed(sections) if previous else sections:
+            entries = section["matching"]
+            for _, item in reversed(entries) if previous else entries:
+                if found and preview_can_choose_edition(item):
                     return item
                 if item is current:
                     found = True
         return None
 
-    def _apply_copy_and_next(self, _event=None) -> str:
+    def _update_copy_navigation(self) -> None:
         state = self.copy_popup_state
-        if not state:
-            return "break"
-        target = self._next_visible_edition_item(state["item"])
-        if target is None:
-            return "break"
-        self._close_copy_popup(True)
+        if not state or "apply_next" not in state:
+            return
+        item = state["item"]
+        following = self._adjacent_visible_edition_item(item)
+        previous = self._adjacent_visible_edition_item(item, previous=True)
+        state["apply_next"].configure(state="normal" if following else "disabled")
+        state["apply_previous"].configure(state="normal" if previous else "disabled")
+        printing = state["apply_print"]
+        if following is None:
+            printing.grid()
+            printing.state(["disabled"] if self.continue_button.instate(["disabled"])
+                           else ["!disabled"])
+        else:
+            printing.grid_remove()
+
+    def _apply_copy_and_next(self, _event=None) -> str:
+        return self._apply_copy_and_move()
+
+    def _apply_copy_and_move(self, *, previous=False) -> str:
+        state = self.copy_popup_state
+        if state and (target := self._adjacent_visible_edition_item(
+            state["item"], previous=previous
+        )):
+            self._close_copy_popup(True)
+            self._show_edition_item(target)
+        return "break"
+
+    def _apply_copy_and_print(self) -> None:
+        if self.continue_button.instate(["!disabled"]):
+            self._close_copy_popup(True)
+            self.continue_button.invoke()
+
+    def _show_edition_item(self, target: dict) -> None:
         x, y, width, height = target["virtual_rect"]
         inset = sum(
             self.preview_canvas.winfo_pixels(self.preview_canvas.cget(option))
@@ -4823,7 +4874,6 @@ class DeckPrintApp:
             self.preview_canvas.yview_moveto(max(0, y - heading) / self.preview_content_height)
         self._open_copy_editions(target["kind"], target["grid_index"])
         self._schedule_virtual_tile_sync()
-        return "break"
 
     def _open_copy_editions(self, kind: str, grid_index: int):
         self._hide_list_zoom()
@@ -5002,21 +5052,37 @@ class DeckPrintApp:
             popup.bind("<Configure>", lambda event: self._schedule_copy_resize(event, state))
 
         buttons = ttk.Frame(outer)
-        # Reserve the actions' height before the expanding card preview.
+        # Keep the action groups visible even at the minimum window width.
         buttons.pack(side="bottom", before=body, fill="x", pady=(8, 0))
+        buttons.columnconfigure(2, weight=1)
         self._icon_button(
             buttons, "close", text="Annuler", command=lambda: self._close_copy_popup(False)
-        ).pack(side="right", padx=(6, 0))
+        ).grid(row=1, column=4, sticky="e", padx=(6, 0))
         self._icon_button(
             buttons, "check", text="Appliquer", style="Accent.TButton",
             command=lambda: self._close_copy_popup(True)
-        ).pack(side="right")
+        ).grid(row=1, column=3, sticky="e")
+        state["apply_previous"] = self._icon_button(
+            buttons, "back", text="Carte précédente", compound="left", style="Quiet.TButton",
+            command=lambda: self._apply_copy_and_move(previous=True),
+        )
+        state["apply_previous"].action_hint_text = "Appliquer et revenir à la carte précédente"
+        state["apply_previous"].grid(row=0, column=0, sticky="w")
+        self._icon_button(
+            buttons, "remove", text="Retirer de l’impression…",
+            style="TileRemove.TButton", command=self._remove_copy_popup_copies,
+        ).grid(row=1, column=0, sticky="w")
         state["apply_next"] = self._icon_button(
             buttons, "next", text="Appliquer et passer à la carte suivante",
             command=self._apply_copy_and_next, compound="left", style="Quiet.TButton",
-            state="normal" if self._next_visible_edition_item(item) else "disabled",
         )
-        state["apply_next"].pack(side="right", padx=(0, 6))
+        state["apply_next"].grid(row=0, column=2, sticky="e", padx=(6, 0))
+        state["apply_print"] = self._icon_button(
+            buttons, "pdf", text="Passer à l’impression",
+            command=self._apply_copy_and_print, compound="left", style="Quiet.TButton",
+        )
+        state["apply_print"].grid(row=0, column=3, columnspan=2, padx=(6, 0))
+        self._update_copy_navigation()
         for sequence in ("<Control-Return>", "<Control-KP_Enter>"):
             popup.bind(sequence, self._apply_copy_and_next)
         popup.protocol("WM_DELETE_WINDOW", lambda: self._close_copy_popup(False))
