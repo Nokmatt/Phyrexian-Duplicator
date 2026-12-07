@@ -5,7 +5,8 @@
 - New application code belongs in `src/app/`: `core/` holds domain rules and models; `viewmodels/` coordinates UI state and domain use cases; `views/` contains PySide6 UI; `infra/` contains external I/O and adapters. Tests belong in `tests/`.
 - The existing root-level Tkinter scripts are the legacy application. Preserve their current entry points; place new MVVM work under `src/app/` and migrate legacy behavior only as a deliberate feature task.
 - `packaging/` holds the PyInstaller entry point and spec of the standalone Windows executable (dependency group `build`); `.github/workflows/release.yml` builds it and attaches it to the release of each pushed `v*` tag. The executable relaunches itself with `--generate-pdf` to run the generator, and keeps its work files under the `platformdirs` user data folder.
-- Ruff and Pyright validate `src/app/`, `tests/` and the root `edition_gallery.py` (a typed Tk widget of the legacy UI that uses `src/app/core/edition_gallery.py`); the other legacy root scripts remain outside that scope until deliberately migrated.
+- `benchmarks/` holds the performance benchmark harness (`uv run python -m benchmarks`, see `docs/performance.md`). It drives the legacy app with offline deterministic doubles, writes to the gitignored `benchmarks/results/`, and only runs on demand; its smoke test has the `benchmark` pytest marker, deselected by default. `PHYREXIAN_DATA_DIR` replaces every user folder of the legacy app, and `PHYREXIAN_PERF=1` enables the opt-in callback timing of `src/app/infra/perf_trace.py`.
+- Ruff and Pyright validate `src/app/`, `tests/`, `benchmarks/` and the root `edition_gallery.py` (a typed Tk widget of the legacy UI that uses `src/app/core/edition_gallery.py`); the other legacy root scripts remain outside that scope until deliberately migrated.
 
 ## Boundaries
 - Keep `core/` and `viewmodels/` free of PySide6 imports. Views depend on viewmodels; viewmodels depend on core abstractions; infrastructure implements ports used by core or viewmodels.
@@ -14,7 +15,7 @@
 - Store user data under `platformdirs` locations and build paths with `pathlib.Path`; never rely on the current working directory or hard-coded user paths.
 
 ## Changes and validation
-- Run `uv run ruff check --fix .` to apply safe lint fixes, then `uv run ruff check .`, `uv run pyright`, and `uv run pytest` before submitting changes.
+- Run `uv run ruff check --fix .` to apply safe lint fixes, then `uv run ruff check .`, `uv run pyright`, and `uv run pytest` before submitting changes. On Windows, run commands that open Tk windows through `uv run python tools/headless.py …`; `uv run pytest -m benchmark` runs the benchmark smoke test.
 - Keep changes focused. Use imperative Conventional Commit subjects (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`); do not commit secrets, caches, generated PDFs, or user data.
 - Update this file whenever the dependency stack, directory architecture, validation commands, or cross-layer rules change. Put view-only and test-only rules in their scoped `AGENTS.md`; do not copy them into agent personas.
 

@@ -70,6 +70,7 @@ uv run pytest
 ```
 
 Les instructions du projet figurent dans `AGENTS.md`.
+Le banc de performance (`uv run python -m benchmarks`) est décrit dans `docs/performance.md`.
 
 ## Construire l’exécutable et publier une release
 

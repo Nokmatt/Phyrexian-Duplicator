@@ -50,7 +50,7 @@ from src.app.core.edition_gallery import (
     stack_faces,
 )
 from src.app.core.mana_cost import mana_symbols
-from src.app.infra import cache_cleanup
+from src.app.infra import cache_cleanup, perf_trace
 
 BASE_DIR = Path(__file__).resolve().parent
 APP_NAME = "Phyrexian Duplicator"
@@ -86,6 +86,17 @@ DECKLIST_EXAMPLE = "Commander: Atraxa, Praetors' Voice\n1 Sol Ring\n4 Island"
 PREVIEW_IMAGE_LOCKS = 64
 PREVIEW_TILE_OVERSCAN_ROWS = 2
 PREVIEW_ROW_ESTIMATE = 420
+# Timed by name when PHYREXIAN_PERF=1 (see src/app/infra/perf_trace.py).
+PERF_TRACED_METHODS = (
+    "_install_preparation", "_install_added_cards", "_append_prepared_item",
+    "_refresh_prepared_sections", "_relayout_preview_grid", "_sync_virtual_tiles",
+    "_add_preview_tile", "_fit_rows_to_tiles", "_show_preview", "_paint_preview_face",
+    "_show_copy_popup_preview", "_edition_hover_ready", "_gallery_thumbnail_ready",
+    "_add_scryfall_printings", "_add_placeholder_editions", "_record_image_dpi",
+    "_refresh_print_quality", "_offer_format_fallback", "_refresh_candidate_labels",
+    "_set_progress", "_end_progress", "_append_log", "_update_export_progress",
+    "_cache_cleared", "_clear_preview", "_apply_theme", "_open_copy_editions",
+)
 PREVIEW_LIST_ROW_ESTIMATE = 48
 PREVIEW_LIST_MIN_WIDTH = 330
 LIST_THUMBNAIL_DIVISOR = 8
@@ -1037,6 +1048,9 @@ def recommend_printing(item: dict, minimum: float, measurements: dict[str, float
 
 class DeckPrintApp:
     def __init__(self, root: tk.Tk, *, session_path: Path | None = None):
+        # Both calls return at once unless PHYREXIAN_PERF=1.
+        perf_trace.install()
+        perf_trace.instrument_methods(self, PERF_TRACED_METHODS)
         self.root = root
         self.root.title("Phyrexian Duplicator")
         icon = BASE_DIR / "assets" / "phyrexian-duplicator-red"
