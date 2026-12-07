@@ -3194,7 +3194,9 @@ class DeckPrintApp:
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scrollbar.set)
         self.log.grid(row=1, column=0, sticky="nsew")
-        self.log.bind("<Map>", lambda _event: self.log.see("end"), add="+")
+        # Entries added while the journal was hidden: scroll once it is shown.
+        self.log_scroll_pending = False
+        self.log.bind("<Map>", self._scroll_log_when_shown, add="+")
         scrollbar.grid(row=1, column=1, sticky="ns")
         self._set_log_expanded(False)
 
@@ -7427,7 +7429,15 @@ class DeckPrintApp:
         # the <Map> binding scrolls to the end once the journal is shown again.
         if self.log.winfo_ismapped():
             self.log.see("end")
+        else:
+            self.log_scroll_pending = True
         self.log.configure(state="disabled")
+
+    def _scroll_log_when_shown(self, _event: tk.Event | None = None) -> None:
+        # Without new entries, the journal keeps the position the user left.
+        if self.log_scroll_pending:
+            self.log_scroll_pending = False
+            self.log.see("end")
 
     def _open_pdf(self):
         if self.last_pdf and self.last_pdf.is_file():

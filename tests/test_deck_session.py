@@ -429,6 +429,15 @@ def test_log_filled_while_hidden_shows_its_last_line_when_shown() -> None:
         app.root.update()
         assert app.log.winfo_ismapped()
         assert app.log.bbox("end-1c linestart") is not None
+        # Back and forth without new entries: the position the user chose stays.
+        app.log.yview_moveto(0)
+        app.root.update()
+        select("prep_tab")
+        app.root.update()
+        select("pdf_tab")
+        app.root.update()
+        assert app.log.bbox("1.0") is not None
+        assert app.log.bbox("end-1c linestart") is None
 
 
 def test_resumed_preparation_keeps_saved_and_new_choices(tmp_path: Path) -> None:
