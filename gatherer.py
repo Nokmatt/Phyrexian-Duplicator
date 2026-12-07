@@ -7,11 +7,15 @@ from __future__ import annotations
 
 # Python 3.15+ loads these on first use (PEP 810), which keeps them off the
 # application's startup path; older versions ignore the list.
-__lazy_modules__ = ["concurrent.futures", "requests", "reportlab", "reportlab.lib.pagesizes", "reportlab.pdfgen"]
+__lazy_modules__ = [
+    "concurrent.futures", "requests", "reportlab", "reportlab.lib.pagesizes",
+    "reportlab.lib.utils", "reportlab.pdfbase", "reportlab.pdfgen",
+]
 
 import argparse
 import csv
 import filecmp
+import functools
 import hashlib
 import json
 import math
@@ -1741,18 +1745,23 @@ PDF_IMAGE_WORKERS = min(8, os.cpu_count() or 1)
 PDF_IMAGE_MASK = "auto"
 
 
-class _WrittenOnceImageXObject(pdfdoc.PDFImageXObject):
-    """An image XObject that frees its compressed pixels once formatted.
+@functools.cache
+def _written_once_image_class() -> type[pdfdoc.PDFImageXObject]:
+    """The image XObject class that frees its compressed pixels once formatted.
 
     ``Canvas.save`` formats every object exactly once into the list of file
     pieces it then joins; keeping the stream here as well would hold a third
-    copy of every image until the file is written.
+    copy of every image until the file is written. The class is built on the
+    first export so that importing this module does not load ReportLab.
     """
 
-    def format(self, document):
-        formatted = super().format(document)
-        self.streamContent = b""
-        return formatted
+    class WrittenOnceImageXObject(pdfdoc.PDFImageXObject):
+        def format(self, document):
+            formatted = super().format(document)
+            self.streamContent = b""
+            return formatted
+
+    return WrittenOnceImageXObject
 
 
 def _prepare_pdf_image(source: str) -> pdfdoc.PDFImageXObject:
@@ -1764,7 +1773,7 @@ def _prepare_pdf_image(source: str) -> pdfdoc.PDFImageXObject:
     several images at once with unchanged bytes.
     """
     name = _rl_digester(f"{source}{PDF_IMAGE_MASK}".encode())
-    image = _WrittenOnceImageXObject(name, source, mask=PDF_IMAGE_MASK)
+    image = _written_once_image_class()(name, source, mask=PDF_IMAGE_MASK)
     image.name = name
     return image
 
@@ -2289,7 +2298,9 @@ def run_cli() -> int:
 
 # ``from gatherer import *`` (generator.py) would load the lazily imported
 # modules at once: they are left out here and generator.py imports them itself.
-_LAZY_NAMES = frozenset({"ThreadPoolExecutor", "as_completed", "requests", "rl_config", "A4", "canvas"})
+_LAZY_NAMES = frozenset({
+    "ThreadPoolExecutor", "as_completed", "requests", "rl_config", "A4", "canvas", "pdfdoc",
+})
 __all__ = [name for name in globals() if not name.startswith("_") and name not in _LAZY_NAMES]
 
 
