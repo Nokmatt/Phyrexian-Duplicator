@@ -13,6 +13,7 @@ from tkinter import ttk
 from typing import Protocol, cast
 from unittest.mock import Mock, patch
 
+import pytest
 from PIL import Image
 
 import gatherer
@@ -178,7 +179,9 @@ def test_add_cards_dialog_prepares_new_entries_and_preserves_export_choices(
     assert [(row["input_name"], row["quantity"]) for row in report] == [
         ("Test Creature 0", 5), ("Test Creature 1", 1), ("New token", 2),
     ]
-    assert (out / "Mon deck - test.pdf").read_bytes().startswith(b"%PDF-")
+    pdf = (out / "Mon deck - test.pdf").read_bytes()
+    assert pdf.startswith(b"%PDF-")
+    assert pdf.count(b"/Type /Page\n") == 1
     assert {path.name for path in out.iterdir()} == {"Mon deck - test.pdf"}
 
 
@@ -211,3 +214,55 @@ def test_append_worker_keeps_existing_cards_and_handles_empty_input() -> None:
         assert cast(list[Item], dynamic_attribute(app, "card_items"))[0] is original
         assert not app.generate_button.instate(["disabled"])
 
+
+
+@pytest.mark.parametrize("moxfield", [False, True])
+def test_preparation_installs_commander_cards_and_tokens(moxfield: bool) -> None:
+    source = "Commander: Savra\n2 Forest\n\n//Tokens\n1 Treasure"
+    commander, forest = _virtual_items(2)
+    commander.update(name="Savra", kind="card", index=0, board="commander")
+    forest.update(name="Forest", kind="card", index=1, quantity=2, board="mainboard")
+    token = _virtual_items(1, kind="token")[0]
+    token.update(name="Treasure", kind="token", index=0, oracle_id="treasure")
+    with _hidden_app() as app:
+        catalog = Mock()
+        catalog.iter_printings.return_value = [
+            ("Savra", [], None), ("Forest", [], None),
+        ]
+        catalog.related_token_refs.return_value = {}
+        app.deck_text.insert("1.0", source)
+        if moxfield:
+            app.mode.set("moxfield")
+            app.moxfield_url.set("https://moxfield.com/decks/example")
+
+        def resolve(_catalog: object, row: Item, *_args: object) -> Item:
+            return {"Savra": commander, "Forest": forest}[str(row["input_name"])]
+
+        parsed = parse_list_text(source)
+        with (
+            patch.object(gui.generator, "GathererCatalog", return_value=catalog),
+            patch.object(gui.generator, "parse_moxfield", return_value=parsed),
+            patch.object(app, "_prepare_card", side_effect=resolve),
+            patch.object(app, "_prepare_token", return_value=token),
+            patch.object(app, "_queue_preview"),
+            patch.object(app, "_maybe_search_placeholder_editions"),
+            patch.object(app, "_schedule_quality_refresh"),
+            patch.object(gui.messagebox, "showerror") as error,
+        ):
+            app.prepare()
+            assert app.worker is not None
+            app.worker.join(5)
+            assert not app.worker.is_alive()
+            poll = cast(Callable[[], None], dynamic_attribute(app, "_poll_events"))
+            queue = cast(Queue[tuple[str, object]], dynamic_attribute(app, "events"))
+            while not queue.empty():
+                poll()
+            assert error.call_args is None, error.call_args
+
+        assert app.prepared
+        assert app.continue_button.instate(["!disabled"])
+        sections = cast(list[Item], dynamic_attribute(app, "preview_layout_sections"))
+        assert [section["title"] for section in sections] == [
+            "Commandant (1)", "Cr\N{LATIN SMALL LETTER E WITH ACUTE}atures (2)",
+            "Tokens (1)",
+        ]
