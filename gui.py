@@ -1057,6 +1057,7 @@ class DeckPrintApp:
         # Folded until opened; the choice is kept for the rest of the session.
         self.filters_expanded = False
         self.preview_toolbar_wrapped = False
+        self.toolbar_layout_job: str | None = None
         self._build()
         for _ in range(PREVIEW_WORKERS):
             threading.Thread(target=self._preview_worker, daemon=True).start()
@@ -1905,6 +1906,9 @@ class DeckPrintApp:
             preview_heading, text="Aucun deck préparé.", style="SurfaceMuted.TLabel"
         )
         self.preview_summary.pack(side="left", padx=(12, 0))
+        # A narrow window clips the title line: the hint gives the full text.
+        self.preview_summary.action_hint_text = ""
+        self.preview_summary.bindtags(("DeckAction", *self.preview_summary.bindtags()))
         self.edition_activity = tk.StringVar(value="")
         ttk.Label(
             preview_heading, textvariable=self.edition_activity, style="SurfaceMuted.TLabel"
@@ -2274,8 +2278,9 @@ class DeckPrintApp:
             if variable.get():
                 labels.append(label)
         languages = [code.upper() for code, variable in self.edition_languages.items() if variable.get()]
-        if len(languages) < len(self.edition_languages):
-            labels.append("Éditions " + (" + ".join(languages) or "sans langue"))
+        # No language ticked shows every edition, like all of them ticked.
+        if 0 < len(languages) < len(self.edition_languages):
+            labels.append("Éditions " + " + ".join(languages))
         extension = self.extension_picker.get()
         if extension and extension != "Toutes les extensions":
             labels.append(extension)
@@ -2298,18 +2303,39 @@ class DeckPrintApp:
             self.filters_summary.configure(text=summary[:FILTERS_SUMMARY_CHARS - 1].rstrip() + "…")
         else:
             self.filters_summary.configure(text=summary)
+        self._schedule_toolbar_layout()
+
+    def _schedule_toolbar_layout(self) -> None:
+        """Lay the toolbar out once Tk has measured the labels that just changed."""
+        if self.toolbar_layout_job is None:
+            self.toolbar_layout_job = self.root.after_idle(self._run_toolbar_layout)
+
+    def _run_toolbar_layout(self) -> None:
+        self.toolbar_layout_job = None
         self._layout_preview_toolbar()
 
     def _bind_escape_to_close_filters(self, panel: ttk.Frame) -> None:
-        def close(_event: tk.Event) -> str | None:
-            focus = self.root.focus_get()
-            if not self.filters_expanded or focus is None or not str(focus).startswith(str(panel)):
-                return None
-            self._set_filters_expanded(False)
-            self.filters_toggle_button.focus_set()
-            return "break"
+        self.root.bind_all(
+            "<Escape>", lambda _event: self._close_filters_on_escape(panel), add="+",
+        )
 
-        self.root.bind_all("<Escape>", close, add="+")
+    def _close_filters_on_escape(self, panel: ttk.Frame) -> str | None:
+        """Fold the filters when Escape is pressed with the focus inside them."""
+        focus = self.root.focus_get()
+        if not self.filters_expanded or focus is None or not str(focus).startswith(str(panel)):
+            return None
+        self._set_filters_expanded(False)
+        self.filters_toggle_button.focus_set()
+        return "break"
+
+    def _preview_toolbar_needed_width(self) -> int:
+        """Width the tools and the display settings need on a single line."""
+        display = self.preview_display_controls
+        return display.winfo_reqwidth() + sum(
+            child.winfo_reqwidth() + 10
+            for child in self.preview_toolbar.grid_slaves(row=0)
+            if child is not display
+        ) + 10
 
     def _layout_preview_toolbar(self, _event: tk.Event | None = None) -> None:
         """Move the display settings under the tools when one line is too narrow."""
@@ -2318,12 +2344,7 @@ class DeckPrintApp:
         if width <= 1:
             return
         display = self.preview_display_controls
-        needed = display.winfo_reqwidth() + sum(
-            child.winfo_reqwidth() + 10
-            for child in toolbar.grid_slaves(row=0)
-            if child is not display
-        ) + 10
-        wrap = width < needed
+        wrap = width < self._preview_toolbar_needed_width()
         if wrap == self.preview_toolbar_wrapped:
             return
         self.preview_toolbar_wrapped = wrap
@@ -2512,6 +2533,7 @@ class DeckPrintApp:
         else:
             summary = f"{total_entries} visuels chargés"
         self.preview_search_result.set(summary)
+        self._schedule_toolbar_layout()
         self._update_copy_navigation()
         self._schedule_virtual_tile_sync()
         self._update_sticky_preview_heading()
@@ -4154,6 +4176,8 @@ class DeckPrintApp:
         previous = picker.get()
         picker.configure(values=values)
         picker.set(previous if previous in values else values[0])
+        if picker is self.extension_picker:
+            self._update_filters_badge()
 
     def _extension_matches(self, item, picker):
         key = picker.get().rsplit(" (", 1)[-1].casefold()
@@ -4825,7 +4849,8 @@ class DeckPrintApp:
         copies = sum(item["quantity"] for item in cards)
         tokens = sum(item["quantity"] for item in self.token_items)
         missing = sum(1 for item in cards if not item.get("selected"))
-        warning = f" · {missing} impression(s) introuvable(s)" if missing else ""
+        # Listed first so that a narrow window clips the counts, not the warning.
+        warning = f"{missing} impression(s) introuvable(s) · " if missing else ""
         names = set()
         for item in cards:
             selected = item.get("selected") or {}
@@ -4836,10 +4861,12 @@ class DeckPrintApp:
             names.add(generator.norm(name))
         copies_label = "carte" if copies == 1 else "cartes"
         distinct_label = "carte différente" if len(names) == 1 else "cartes différentes"
-        self.preview_summary.configure(
-            text=f"{copies} {copies_label} hors jetons · {copies + tokens} avec jetons "
-                 f"· {len(names)} {distinct_label}{warning}"
+        text = (
+            f"{warning}{copies} {copies_label} hors jetons · {copies + tokens} avec jetons "
+            f"· {len(names)} {distinct_label}"
         )
+        self.preview_summary.configure(text=text)
+        self.preview_summary.action_hint_text = text
         return copies, tokens
 
     def _has_printable_items(self) -> bool:
@@ -6906,6 +6933,9 @@ class DeckPrintApp:
         if self.preparation_cancel is not None:
             self.preparation_cancel.set()
         self._hide_action_hint()
+        if self.toolbar_layout_job is not None:
+            self.root.after_cancel(self.toolbar_layout_job)
+            self.toolbar_layout_job = None
         self.preview_jobs.close()
         for _ in range(2):
             self.edition_jobs.put(None)

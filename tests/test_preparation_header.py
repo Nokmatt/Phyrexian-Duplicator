@@ -89,10 +89,46 @@ def test_minimum_window_keeps_every_control_usable() -> None:
             assert widget.winfo_rootx() + widget.winfo_width() <= right + 2, widget
         assert app.preview_canvas.winfo_height() > 100
 
+        if app.root.winfo_screenwidth() < 1600:
+            return  # The screen caps the window: the unwrapped case cannot be shown.
         app.root.geometry("1600x900")
         for _ in range(4):
             app.root.update()
         assert not app.preview_toolbar_wrapped
+
+        app.root.geometry(f"{width}x{height}")
+        for _ in range(4):
+            app.root.update()
+        assert app.preview_toolbar_wrapped
+
+
+def test_a_longer_folded_summary_wraps_the_toolbar_without_resizing() -> None:
+    """Le résumé replié élargit la barre : elle repasse sur deux lignes seule."""
+    with _hidden_app() as app:
+        app.root.deiconify()
+        app.root.geometry("1600x900+0+0")
+        _install_virtual_items(app, _virtual_items(4))
+        app._set_settings_expanded(False)  # pyright: ignore[reportPrivateUsage]
+        for _ in range(4):
+            app.root.update()
+        if app.preview_toolbar_wrapped:
+            pytest.skip("Barre déjà sur deux lignes à cette échelle.")
+        toolbar = app.preview_toolbar
+        needed = app._preview_toolbar_needed_width()  # pyright: ignore[reportPrivateUsage]
+        margin = app.root.winfo_width() - toolbar.winfo_width()
+        app.root.geometry(f"{needed + margin + 4}x900")
+        for _ in range(4):
+            app.root.update()
+        assert not app.preview_toolbar_wrapped
+
+        for variable in app.edition_filters:
+            variable.set(True)
+        app.edition_languages["en"].set(False)
+        app._update_filters_badge()  # pyright: ignore[reportPrivateUsage]
+        for _ in range(4):
+            app.root.update()
+        assert app.filters_summary.cget("text")
+        assert app.preview_toolbar_wrapped
 
 
 def test_settings_fold_into_a_summary_of_the_next_preparation() -> None:
@@ -130,12 +166,14 @@ def test_deck_actions_are_labelled_icons_that_still_work(tmp_path: Path) -> None
             assert "DeckAction" in button.bindtags()
 
         target = tmp_path / "deck.json"
-        with patch.object(
-            gui.filedialog, "asksaveasfilename", return_value=str(target)
+        with (
+            patch.object(app, "_default_decks_directory", return_value=tmp_path),
+            patch.object(gui.filedialog, "asksaveasfilename", return_value=str(target)),
         ):
             app.save_deck_button.invoke()
         assert target.is_file()
         with (
+            patch.object(app, "_default_decks_directory", return_value=tmp_path),
             patch.object(gui.filedialog, "askopenfilename", return_value=str(target)),
             patch.object(app, "_restore_session_file") as restore,
         ):
@@ -201,16 +239,54 @@ def test_escape_closes_the_filter_panel_from_inside_only() -> None:
         _install_virtual_items(app, _virtual_items(2))
         app.filters_toggle_button.invoke()
         app.root.update()
-        app.extension_picker.focus_force()
-        app.root.update()
-        app.extension_picker.event_generate("<Escape>")
-        assert not app.filters_expanded and not app.preview_filter_panel.winfo_manager()
+        panel = app.preview_filter_panel
+        close = app._close_filters_on_escape  # pyright: ignore[reportPrivateUsage]
+        # The OS may refuse the real focus to a background window: fake it.
+        with patch.object(app.root, "focus_get", return_value=app.extension_picker):
+            assert close(panel) == "break"
+        assert not app.filters_expanded and not panel.winfo_manager()
 
         app.filters_toggle_button.invoke()
-        app.preview_search_entry.focus_force()
-        app.root.update()
-        app.preview_search_entry.event_generate("<Escape>")
+        with patch.object(app.root, "focus_get", return_value=app.preview_search_entry):
+            assert close(panel) is None
         assert app.filters_expanded
+
+        app.filters_toggle_button.invoke()
+        with patch.object(app.root, "focus_get", return_value=app.extension_picker):
+            assert close(panel) is None  # Already folded: Escape is left alone.
+        assert not app.filters_expanded
+        assert app.root.bind_all("<Escape>")
+
+
+def test_unticking_every_edition_language_is_not_a_filter() -> None:
+    """Aucune langue cochée montre toutes les éditions : rien n’est compté."""
+    with _hidden_app() as app:
+        for variable in app.edition_languages.values():
+            variable.set(False)
+        app._update_filters_badge()  # pyright: ignore[reportPrivateUsage]
+        assert app.filters_toggle_button.cget("text") == "Filtres"
+        app.edition_languages["fr"].set(True)
+        app._update_filters_badge()  # pyright: ignore[reportPrivateUsage]
+        assert app.filters_toggle_button.cget("text") == "Filtres (1)"
+        assert app.filters_summary.cget("text") == "Éditions FR"
+
+
+def test_a_new_preparation_clears_the_extension_from_the_badge() -> None:
+    with _hidden_app() as app:
+        items = _virtual_items(2)
+        for item in items:
+            printing = cast(dict[str, object], item["selected"])
+            printing.update(set="dom", set_name="Dominaria")
+        _install_virtual_items(app, items)
+        label = "Dominaria (DOM) · FR"
+        assert label in app.extension_picker.cget("values")
+        app.extension_picker.set(label)
+        app.extension_picker.event_generate("<<ComboboxSelected>>")
+        assert app.filters_toggle_button.cget("text") == "Filtres (1)"
+
+        app._clear_preview()  # pyright: ignore[reportPrivateUsage]
+        assert app.filters_toggle_button.cget("text") == "Filtres"
+        assert app.filters_summary.cget("text") == ""
 
 
 def test_folded_state_survives_a_new_deck_and_theme_changes() -> None:
@@ -238,8 +314,8 @@ def test_labelled_actions_show_their_hint_on_keyboard_focus() -> None:
     with _hidden_app() as app:
         app.root.deiconify()
         app.root.update()
-        app.save_deck_button.focus_force()
-        app.root.update()
+        app.save_deck_button.event_generate("<FocusIn>")
+        assert dynamic_attribute(app, "action_hint_job") is not None
         show = cast(Callable[[], None], dynamic_attribute(app, "_show_action_hint"))
         show()
         hint = cast(tk.Toplevel | None, dynamic_attribute(app, "action_hint"))

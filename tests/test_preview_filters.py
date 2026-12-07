@@ -308,6 +308,18 @@ def test_preview_summary_stays_visible_and_counts_printable_copies() -> None:
         assert "5 cartes hors jetons" in app.preview_summary.cget("text")
 
 
+def test_missing_printings_lead_the_summary_and_its_hint() -> None:
+    """Fenêtre étroite : l’avertissement passe en tête, le texte complet au survol."""
+    with _hidden_app() as app:
+        cards = _virtual_items(2)
+        cards[1]["selected"] = None
+        _install_virtual_items(app, cards)
+        text = str(app.preview_summary.cget("text"))
+        assert text.startswith("1 impression(s) introuvable(s) · ")
+        assert dynamic_attribute(app.preview_summary, "action_hint_text") == text
+        assert "DeckAction" in app.preview_summary.bindtags()
+
+
 def test_search_can_take_input_before_and_after_install() -> None:
     with _hidden_app() as app:
         search = app.preview_search_entry
