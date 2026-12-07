@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -117,3 +118,56 @@ def test_clear_cache_needs_confirmation_and_an_idle_app(tmp_path: Path) -> None:
         busy.assert_called_once()
         confirm.assert_not_called()
         assert (tmp_path / "a.img").is_file()
+
+
+@pytest.mark.skipif(gui.sys.platform != "win32", reason="Jonction NTFS.")
+def test_a_junction_in_the_cache_is_removed_without_emptying_its_target(
+    tmp_path: Path,
+) -> None:
+    """Une jonction vers un autre dossier ne fait pas supprimer ses fichiers."""
+    cache, outside = tmp_path / "cache", tmp_path / "outside"
+    cache.mkdir()
+    outside.mkdir()
+    (outside / "keep.txt").write_text("garder", encoding="utf-8")
+    (cache / "a.img").write_bytes(b"x")
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(cache / "link"), str(outside)],
+        capture_output=True,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip("Création de jonction impossible ici.")
+
+    result = cache_cleanup.clear_directories((cache,))
+
+    assert (outside / "keep.txt").is_file()
+    assert not any(cache.iterdir())
+    assert result.files == 1
+
+
+def test_a_failed_cleanup_gives_the_button_back(tmp_path: Path) -> None:
+    with (
+        patch.object(gui, "PREVIEW_DIR", tmp_path),
+        patch.object(gui, "IMAGES_DIR", tmp_path),
+        patch.object(gui.messagebox, "askyesno", return_value=True),
+        patch.object(
+            cache_cleanup, "clear_directories", side_effect=RuntimeError("boom")
+        ),
+        _hidden_app() as app,
+    ):
+        app.clear_cache_button.invoke()
+        _drain_events(app)
+        assert str(app.clear_cache_button.cget("state")) == "normal"
+        assert "boom" in app.status.get()
+
+
+def test_preparing_or_exporting_waits_for_the_cache_cleanup() -> None:
+    with _hidden_app() as app:
+        app.clearing_cache = True
+        with patch.object(gui.DeckPrintApp, "_start_preparation") as start:
+            app.deck_text.insert("1.0", "1 Forest")
+            app.prepare()
+        start.assert_not_called()
+        app.generate()
+        assert app.status.get() == "Attends la fin de la suppression du cache."
+        app.clearing_cache = False

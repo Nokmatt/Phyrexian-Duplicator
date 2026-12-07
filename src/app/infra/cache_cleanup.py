@@ -1,5 +1,6 @@
 """Remove downloaded card visuals so they are fetched again on demand."""
 
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,34 +19,59 @@ class CleanupResult:
 
 def clear_directories(directories: Iterable[Path]) -> CleanupResult:
     """Empty each directory, keeping the directory itself and any locked file."""
-    files = freed = failures = 0
+    totals = [0, 0, 0]  # files, freed bytes, failures
     for directory in directories:
-        if not directory.is_dir():
-            continue
-        # Deepest paths first, so folders are already empty when they are removed.
-        entries = sorted(
-            directory.rglob("*"), key=lambda path: len(path.parts), reverse=True
-        )
-        for entry in entries:
-            if entry.is_dir() and not entry.is_symlink():
-                # A folder that still holds a locked file simply stays.
-                try:
-                    entry.rmdir()
-                except OSError:
-                    pass
-                continue
+        if directory.is_dir() and not _is_link(directory):
+            _empty(directory, totals)
+    return CleanupResult(files=totals[0], freed_bytes=totals[1], failures=totals[2])
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _empty(directory: Path, totals: list[int]) -> None:
+    try:
+        with os.scandir(directory) as scan:
+            entries = list(scan)
+    except OSError:
+        totals[2] += 1
+        return
+    for entry in entries:
+        path = Path(entry.path)
+        if entry.is_junction() or entry.is_symlink():
+            # Remove the link itself, never the files it points to.
+            _remove_link(path, totals)
+        elif entry.is_dir(follow_symlinks=False):
+            _empty(path, totals)
+            # A folder that still holds a locked file simply stays.
             try:
-                size = entry.lstat().st_size
-                entry.unlink()
+                path.rmdir()
+            except OSError:
+                pass
+        else:
+            try:
+                size = entry.stat(follow_symlinks=False).st_size
+                path.unlink()
             except FileNotFoundError:
                 continue
             except OSError:
                 # Still open elsewhere (antivirus, another process): keep it.
-                failures += 1
+                totals[2] += 1
                 continue
-            files += 1
-            freed += size
-    return CleanupResult(files=files, freed_bytes=freed, failures=failures)
+            totals[0] += 1
+            totals[1] += size
+
+
+def _remove_link(path: Path, totals: list[int]) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        # Junctions and directory symbolic links are removed as directories.
+        try:
+            path.rmdir()
+        except OSError:
+            totals[2] += 1
 
 
 def format_size(size: int) -> str:

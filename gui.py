@@ -85,6 +85,32 @@ def safe_pdf_name(value: str, default: str) -> str:
     return stem + ".pdf"
 
 
+def terminate_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop the generator and the processes it started.
+
+    The standalone executable is a launcher that runs the generator in a second
+    process: terminating the launcher alone would leave the generator running.
+    """
+    if sys.platform == "win32":
+        result = subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            capture_output=True, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode == 0 or process.poll() is not None:
+            return
+    process.terminate()
+
+
+def remove_partial_pdfs(pdf_path: Path) -> None:
+    """Delete the temporary file an interrupted PDF export leaves next to it."""
+    for temporary in pdf_path.parent.glob(f".{pdf_path.stem}-*.tmp"):
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
 def pdf_path_from_log(line: str) -> Path | None:
     prefix = "[PDF_PATH] "
     if not line.startswith(prefix):
@@ -964,6 +990,8 @@ class DeckPrintApp:
         self.preview_image_stamps: dict[str, tuple[int, int]] = {}
         self.quality_enabled = False
         self.edition_jobs: queue.Queue = queue.Queue()
+        self.fallback_catalog = None
+        self.fallback_catalog_lock = threading.Lock()
         self.candidate_label_jobs: dict[int, str] = {}
         self.quality_job: str | None = None
         self.quality_dialog: tk.Toplevel | None = None
@@ -3192,16 +3220,29 @@ class DeckPrintApp:
         self.clear_cache_button.configure(state="disabled")
         self.status.set("Suppression du cache…")
         self.preview_image_stamps.clear()
-        threading.Thread(
-            target=lambda: self.events.put((
-                "cache_cleared", cache_cleanup.clear_directories((PREVIEW_DIR, IMAGES_DIR)),
-            )),
-            daemon=True,
-        ).start()
+        self._update_export_buttons()
 
-    def _cache_cleared(self, result: cache_cleanup.CleanupResult) -> None:
+        def clear() -> None:
+            # Always report back, or the button would stay disabled.
+            try:
+                result: cache_cleanup.CleanupResult | Exception = (
+                    cache_cleanup.clear_directories((PREVIEW_DIR, IMAGES_DIR))
+                )
+            except Exception as exc:
+                result = exc
+            self.events.put(("cache_cleared", result))
+
+        threading.Thread(target=clear, daemon=True).start()
+
+    def _cache_cleared(self, result: cache_cleanup.CleanupResult | Exception) -> None:
         self.clearing_cache = False
         self.clear_cache_button.configure(state="normal")
+        self._update_export_buttons()
+        if isinstance(result, Exception):
+            message = f"Suppression du cache interrompue : {result}"
+            self.status.set(message)
+            self._append_log(f"[CACHE] {message}")
+            return
         message = (
             f"Cache supprimé : {result.files} fichiers, "
             f"{cache_cleanup.format_size(result.freed_bytes)} libérés."
@@ -3413,7 +3454,8 @@ class DeckPrintApp:
                     item[field] = saved[field]
 
     def _can_add_cards(self) -> bool:
-        return (self.prepared and not self.adding_cards and not self.checking_preparation
+        return (self.prepared and not self.adding_cards and not self.clearing_cache
+                and not self.checking_preparation
                 and not self.waiting_export_checks and self.progress_phase != "PDF"
                 and self.process is None)
 
@@ -3435,8 +3477,13 @@ class DeckPrintApp:
         )
         self.worker.start()
 
+    def _cache_is_clearing(self) -> bool:
+        if self.clearing_cache:
+            self.status.set("Attends la fin de la suppression du cache.")
+        return self.clearing_cache
+
     def prepare(self):
-        if self.adding_cards or (self.worker and self.worker.is_alive()):
+        if self.adding_cards or (self.worker and self.worker.is_alive()) or self._cache_is_clearing():
             return
         if self.mode.get() == "moxfield":
             source = self.moxfield_url.get().strip()
@@ -3490,13 +3537,18 @@ class DeckPrintApp:
             if self.export_cancel is not None:
                 self.export_cancel.set()
             if self.process is not None and self.process.poll() is None:
-                self.process.terminate()
+                self._terminate_process_async(self.process)
             self.stop_preparation_button.state(["disabled"])
             self.status.set("Arrêt de la génération…")
         elif self.prepared and (self.checking_preparation or self.waiting_export_checks):
             self._stop_visual_checks()
         else:
             self._stop_preparation()
+
+    @staticmethod
+    def _terminate_process_async(process: subprocess.Popen[str]) -> None:
+        # taskkill is a process of its own: keep the UI thread responsive.
+        threading.Thread(target=terminate_process_tree, args=(process,), daemon=True).start()
 
     def _stop_visual_checks(self):
         self.checking_preparation = False
@@ -4919,7 +4971,8 @@ class DeckPrintApp:
         self.continue_button.configure(state="normal" if can_export else "disabled")
         self._update_copy_navigation()
         self.generate_button.configure(
-            state="normal" if can_export and self.process is None else "disabled"
+            state="normal" if can_export and self.process is None and not self.clearing_cache
+            else "disabled"
         )
 
     def _schedule_single_preview(self):
@@ -5679,18 +5732,40 @@ class DeckPrintApp:
         scryfall_printings = []
         gatherer_error = ""
         scryfall_errors = []
-        session = requests.Session()
-        session.headers.update(generator.HEADERS)
+        session: requests.Session | None = None
+        own_session: requests.Session | None = None
         try:
-            catalog = getattr(self, "prepared_catalog", None)
-            if catalog is None:
-                catalog = generator.GathererCatalog(CACHE_DIR, self.api_logger)
+            catalog = getattr(self, "prepared_catalog", None) or self._fallback_catalog()
+            # The catalog owns this session and its request pacing.
             session = generator.metadata_session(catalog)
             gatherer_printings = generator.printings_for_name(catalog, name)
             gatherer_printings = [card for card in gatherer_printings
                                   if card.get("lang") in {"fr", "en"} and generator.has_printable_image(card)]
         except Exception as exc:
             gatherer_error = str(exc)
+        if session is None:
+            session = own_session = requests.Session()
+            session.headers.update(generator.HEADERS)
+        try:
+            scryfall_printings = self._placeholder_scryfall_printings(
+                session, kind, name, oracle_id, scryfall_errors)
+        finally:
+            if own_session is not None:
+                own_session.close()
+        self.events.put(("placeholder_editions_ready", (
+            kind, grid_index, generation, gatherer_printings, scryfall_printings,
+            gatherer_error, "; ".join(scryfall_errors))))
+
+    def _fallback_catalog(self):
+        """One shared catalog for a restored deck, so requests keep one pace."""
+        with self.fallback_catalog_lock:
+            if self.fallback_catalog is None:
+                self.fallback_catalog = generator.GathererCatalog(CACHE_DIR, self.api_logger)
+            return self.fallback_catalog
+
+    def _placeholder_scryfall_printings(self, session: requests.Session, kind: str, name: str,
+                                        oracle_id: str | None, errors: list[str]) -> list[dict]:
+        scryfall_printings: list[dict] = []
         for language in ("fr", "en"):
             try:
                 results = generator.scryfall_printings_for_name(
@@ -5702,10 +5777,8 @@ class DeckPrintApp:
                                 generator.is_scryfall_token_printing(card, oracle_id))]
                 scryfall_printings.extend(results)
             except Exception as exc:
-                scryfall_errors.append(f"{language.upper()}: {exc}")
-        self.events.put(("placeholder_editions_ready", (
-            kind, grid_index, generation, gatherer_printings, scryfall_printings,
-            gatherer_error, "; ".join(scryfall_errors))))
+                errors.append(f"{language.upper()}: {exc}")
+        return scryfall_printings
 
     def _add_placeholder_editions(self, kind: str, grid_index: int, generation: object,
                                   gatherer_printings: list[dict],
@@ -6565,6 +6638,8 @@ class DeckPrintApp:
         self.auto_pdf_name = default
 
     def generate(self):
+        if self._cache_is_clearing():
+            return
         if (not self.prepared or self.adding_cards or not self._has_printable_items()
                 or self.progress_phase == "PDF"
                 or (self.process and self.process.poll() is None)):
@@ -6583,6 +6658,10 @@ class DeckPrintApp:
             findings, pending = self._quality_findings()
             if pending:
                 if not self.checking_preparation and not self.waiting_export_checks:
+                    # Stopping the checks dropped their jobs: measure what is left.
+                    for item in (*self.card_items, *self.token_items):
+                        if item["quantity"] > 0:
+                            self._queue_item_quality(item)
                     self.waiting_export_checks = True
                     self._update_export_buttons()
                     self._start_progress("Mesure des visuels avant export…")
@@ -6692,11 +6771,14 @@ class DeckPrintApp:
         # The selected originals already passed preflight. Give the PDF worker
         # the disk and CPU while its input is packaged and compressed.
         self.preview_jobs.pause()
-        self.worker = threading.Thread(target=self._run_process, args=(command, env, inputs), daemon=True)
+        self.worker = threading.Thread(
+            target=self._run_process, args=(command, env, inputs),
+            kwargs={"output_pdf": pdf_path}, daemon=True,
+        )
         self.worker.start()
 
     def _run_process(self, command: list[str], env: dict[str, str],
-                     inputs: tuple[tuple[Path, str], ...] = ()):
+                     inputs: tuple[tuple[Path, str], ...] = (), output_pdf: Path | None = None):
         cancel = self.export_cancel
         try:
             for path, contents in inputs:
@@ -6711,7 +6793,7 @@ class DeckPrintApp:
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if cancel is not None and cancel.is_set() and self.process.poll() is None:
-                self.process.terminate()
+                terminate_process_tree(self.process)
             assert self.process.stdout is not None
             reported_pdf = None
             for line in self.process.stdout:
@@ -6721,7 +6803,10 @@ class DeckPrintApp:
                     reported_pdf = pdf_path
                 else:
                     self.events.put(("log", message))
-            self.events.put(("done", (self.process.wait(), reported_pdf)))
+            code = self.process.wait()
+            if output_pdf is not None and cancel is not None and cancel.is_set():
+                remove_partial_pdfs(output_pdf)
+            self.events.put(("done", (code, reported_pdf)))
         except Exception as exc:
             self.events.put(("error", str(exc)))
 
@@ -6954,13 +7039,12 @@ class DeckPrintApp:
             return
         self._cancel_preview_wheel()
         self._hide_list_zoom()
-        if self.process and self.process.poll() is None:
-            if not messagebox.askyesno(
-                "Génération en cours", "Arrêter la génération et fermer l’application ?",
-                parent=self.root,
-            ):
-                return
-            self.process.terminate()
+        running = self.process if self.process and self.process.poll() is None else None
+        if running is not None and not messagebox.askyesno(
+            "Génération en cours", "Arrêter la génération et fermer l’application ?",
+            parent=self.root,
+        ):
+            return
         # While the resume prompt is open, the saved deck is still the one offered.
         if self.session_path is not None and not self.resume_dialog_buttons:
             try:
@@ -6972,6 +7056,9 @@ class DeckPrintApp:
                     parent=self.root,
                 ):
                     return
+        # Stop the export only once closing is certain.
+        if running is not None:
+            terminate_process_tree(running)
         if self.export_cancel is not None:
             self.export_cancel.set()
         if self.preparation_cancel is not None:
@@ -6982,6 +7069,13 @@ class DeckPrintApp:
             self.root.after_cancel(self.toolbar_layout_job)
             self.toolbar_layout_job = None
         self.preview_jobs.close()
+        # Queued edition searches would delay the workers' exit: drop them.
+        self.preview_generation = object()
+        while True:
+            try:
+                self.edition_jobs.get_nowait()
+            except queue.Empty:
+                break
         for _ in range(2):
             self.edition_jobs.put(None)
         self.root.destroy()

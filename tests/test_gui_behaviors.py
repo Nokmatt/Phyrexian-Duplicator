@@ -1528,10 +1528,16 @@ def test_generate_builds_cli_command_from_current_prepared_choices(
             """Capturer la commande sans lancer de processus externe."""
 
             def __init__(
-                self, *, target: object, args: tuple[object, ...], daemon: bool
+                self,
+                *,
+                target: object,
+                args: tuple[object, ...],
+                daemon: bool,
+                kwargs: dict[str, object] | None = None,
             ) -> None:
                 self.target = target
                 self.args = args
+                self.kwargs = kwargs
                 self.daemon = daemon
 
             def start(self) -> None:
