@@ -314,7 +314,9 @@ def test_keyboard_moves_applies_and_cancels(tmp_path: Path) -> None:
         canvas = gallery.canvas
         canvas.focus_force()
         app.root.update()
-        assert canvas.focus_get() is canvas
+        # Le focus que la fenêtre donne à la liste, même si une autre application
+        # garde le focus du système pendant les tests.
+        assert str(canvas.tk.call("focus", "-lastfor", str(canvas))) == str(canvas)
         assert int(canvas.cget("highlightthickness")) > 0  # Focus visible.
         canvas.event_generate("<End>")
         assert row["selected_id"] == "broken"
@@ -512,7 +514,9 @@ def test_leaving_the_list_restores_the_status_of_a_choice_without_image(
 
 
 def test_keyboard_choice_replaces_the_hovered_image(tmp_path: Path) -> None:
+    """Choisir au clavier pendant que le pointeur reste sur une autre case."""
     deck = LocalDeck(tmp_path, 1)
+    deck.cards.insert(1, dict(deck.cards[0], id="same-visual"))
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
         (row,) = popup_rows(state)
@@ -520,16 +524,34 @@ def test_keyboard_choice_replaces_the_hovered_image(tmp_path: Path) -> None:
         image = cast(ttk.Label, state["image"])
         wait_for(app.root, lambda: row.get("photo") is not None)
         front_photo = row["photo"]
-        hover(app)(1)
+        x, y = cell_point(gallery, 2)
+        gallery.canvas.event_generate("<Enter>", x=x, y=y)
+        gallery.canvas.event_generate("<Motion>", x=x, y=y)
+        assert gallery.hovered == 2
         wait_for(app.root, lambda: state.get("hover_photo") is not None)
         hovered_photo = state["hover_photo"]
+        assert shown(image) == str(hovered_photo)
         gallery.canvas.focus_force()
-        app.root.update()
-        gallery.canvas.event_generate("<End>")  # Choisit « broken », sans visuel.
-        assert row["selected_id"] == "broken"
-        assert shown(image) not in (str(hovered_photo), str(front_photo))
-        assert image.cget("text") == "Aucun visuel disponible"
+        gallery.canvas.event_generate("<Right>")  # Choisit la case 1, avec visuel.
+        assert row["selected_id"] == "same-visual"
+        # Avant la fin du rendu, l’image du choix précédent revient, pas la survolée.
+        assert shown(image) == str(front_photo)
         assert gallery.hovered is None
+        wait_for(app.root, lambda: row.get("photo") is not front_photo)
+        assert shown(image) == str(row["photo"])
+        finish_dialog(state, "Annuler")
+
+
+def test_wheel_over_the_scrollbar_scrolls_the_list(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    deck.cards.extend(dict(deck.cards[0], id=f"other-{i}") for i in range(30))
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        gallery = gallery_of(state)
+        app.root.update()
+        gallery.scrollbar.event_generate("<MouseWheel>", delta=-120)
+        app.root.update()
+        assert scrolled(gallery) > 0
         finish_dialog(state, "Annuler")
 
 

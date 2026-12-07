@@ -5281,7 +5281,9 @@ class DeckPrintApp:
         if state.get("hover_index") is None:
             return
         state["hover_index"] = None
-        state.pop("hover_photo", None)
+        if restore:
+            # Without a restore the label still shows it: keep the image alive.
+            state.pop("hover_photo", None)
         for row in state["rows"]:
             if row.get("hover_ticket"):
                 row.pop("hover_ticket").set()
@@ -5877,6 +5879,7 @@ class DeckPrintApp:
             # keyed by index, or they would show another printing.
             self._end_copy_hover(state)
             state["candidate_ids"] = ids
+            state["thumb_failed"].clear()  # New sources: worth another try.
             for _key, ticket in state["thumb_tickets"].values():
                 ticket.set()
             state["thumb_tickets"].clear()

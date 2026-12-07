@@ -682,7 +682,8 @@ def test_apply_next_shortcut_with_focus_inside_edition_list(keyboard: bool) -> N
         gallery = cast(EditionGallery, state["gallery"])
         gallery.canvas.focus_force()
         app.root.update()
-        assert gallery.focus_get() == gallery.canvas
+        canvas = str(gallery.canvas)
+        assert str(gallery.canvas.tk.call("focus", "-lastfor", canvas)) == canvas
         if keyboard:
             gallery.canvas.event_generate("<Right>")
         else:

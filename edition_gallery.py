@@ -226,12 +226,9 @@ class EditionGallery(ttk.Frame):
             self.canvas.yview_moveto(max(0, bottom + CELL_GAP - view_height) / total)
 
     def _yview(self, *args: str) -> None:
-        """Scrollbar command: ``moveto fraction`` or ``scroll count units|pages``."""
-        if args[0] == "moveto":
-            self.canvas.yview_moveto(float(args[1]))
-        elif args[0] == "scroll":
-            what = "pages" if args[2].startswith("page") else "units"
-            self.canvas.yview_scroll(int(args[1]), what)
+        # Hand the scrollbar's words to Tk unchanged: Tk 9 sends fractional steps
+        # (« scroll 3.0 units ») that the canvas accepts but int() would reject.
+        self.canvas.tk.call(str(self.canvas), "yview", *args)
         self.schedule_repaint()
 
     def scroll(self, event: tk.Event[tk.Misc]) -> str:
