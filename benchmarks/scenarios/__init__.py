@@ -10,6 +10,7 @@ from benchmarks.harness import Scenario
 OFFLINE: dict[str, tuple[str, str]] = {
     "startup": ("startup", "StartupScenario"),
     "prepare": ("prepare", "PrepareScenario"),
+    "prepare-rich": ("prepare", "RichPrepareScenario"),
     "scroll": ("scroll", "ScrollScenario"),
     "interactions": ("interactions", "InteractionsScenario"),
     "edition": ("edition", "EditionScenario"),

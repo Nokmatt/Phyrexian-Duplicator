@@ -22,6 +22,8 @@ OFFLINE_ORDER = (
     "session",
     "memory",
 )
+# Offline variants left out of « all », so that its duration stays the same.
+EXTRA_OFFLINE = ("prepare-rich",)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -29,12 +31,14 @@ def _parser() -> argparse.ArgumentParser:
         prog="python -m benchmarks",
         description=(
             "Banc de performance de l’application Tk. Scénarios hors ligne : "
-            + ", ".join(OFFLINE_ORDER)
+            + ", ".join((*OFFLINE_ORDER, *EXTRA_OFFLINE))
             + " ; « all » les lance tous. « moxfield <url> » mesure un vrai deck "
             "avec le vrai réseau (une seule requête Moxfield)."
         ),
     )
-    parser.add_argument("scenario", choices=[*OFFLINE_ORDER, "all", "moxfield"])
+    parser.add_argument(
+        "scenario", choices=[*OFFLINE_ORDER, *EXTRA_OFFLINE, "all", "moxfield"]
+    )
     parser.add_argument(
         "url", nargs="?", help="URL du deck Moxfield (scénario moxfield)"
     )

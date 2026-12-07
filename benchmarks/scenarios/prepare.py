@@ -69,9 +69,13 @@ class PrepareScenario:
     name = "prepare"
     title = "Préparation d’un deck de 100 cartes (caches vides, réseau simulé)"
 
+    def world(self, count: int) -> CardWorld:
+        del count
+        return CardWorld()
+
     def run(self, context: Context) -> None:
         count = context.size(100, 12)
-        world = CardWorld()
+        world = self.world(count)
         deck = world.decklist(count)
         context.info["deck"] = (
             f"{count} cartes distinctes, {deck.count(chr(10)) + 1} lignes"
@@ -86,3 +90,24 @@ class PrepareScenario:
                     errors = handle.dialogs.errors()
                     if errors:
                         raise RuntimeError(f"Erreur affichée : {errors[0]}")
+
+
+class RichPrepareScenario(PrepareScenario):
+    """The same preparation with the volume of a real Moxfield deck.
+
+    Real decks list 20 to 50 printings per card and their Gatherer and
+    Scryfall requests write thousands of journal lines; the default
+    scenario keeps its smaller world so that its numbers stay comparable.
+    """
+
+    name = "prepare-rich"
+    title = (
+        "Préparation d’un deck de 100 cartes aux volumes d’un vrai deck "
+        "(20 à 49 impressions, 20 lignes de journal par carte)"
+    )
+
+    def world(self, count: int) -> CardWorld:
+        return CardWorld(
+            printings_override={index: 20 + index % 30 for index in range(count)},
+            api_log_lines=20,
+        )

@@ -44,7 +44,7 @@ uv run python -m benchmarks all
 
 | Option | Effet |
 |---|---|
-| `<scénario>` | `startup`, `prepare`, `scroll`, `interactions`, `edition`, `pdf`, `session`, `memory`, ou `all` (tous, dans cet ordre). |
+| `<scénario>` | `startup`, `prepare`, `scroll`, `interactions`, `edition`, `pdf`, `session`, `memory`, ou `all` (tous, dans cet ordre) ; `prepare-rich` se lance seul. |
 | `--repeat N` | Tours mesurés (3 par défaut). |
 | `--warmup N` | Tours d’échauffement, exécutés mais non comptés (1 par défaut). |
 | `--out DOSSIER` | Dossier des résultats (`benchmarks/results` par défaut). |
@@ -121,6 +121,7 @@ réseau n’a lieu.
 |---|---|
 | `startup` | Démarrage à froid dans un nouveau processus : import de `gui`, construction de l’UI, premier affichage utilisable, nombre de widgets ; plus les imports les plus lents (`-X importtime`). |
 | `prepare` | Préparation d’une decklist de 100 cartes, caches vides : durée totale, première tuile et première image visibles, images visibles, fin des vérifications, étapes (lecture, résolution, téléchargement, miniatures, DPI, installation dans l’UI), blocages. |
+| `prepare-rich` | La même préparation aux volumes d’un vrai deck Moxfield : 20 à 49 impressions par carte et 20 lignes de journal Gatherer par carte. Hors de `all` : à lancer seul (`python -m benchmarks prepare-rich`). |
 | `scroll` | Défilement pas à pas (3 crans de molette) de 100 puis 250 cartes en grille 3 à 8 colonnes (1600 × 900), en liste (1600 × 900) et en liste compacte (fenêtre minimale 1100 × 800) : temps par pas, p50/p95/p99, images manquées, nombre de widgets Tk et de tuiles. |
 | `interactions` | Affichage grille/liste, colonnes, thème et palette, frappe dans la recherche, filtres, panneau des filtres, quantité, retrait et ajout de cartes. |
 | `edition` | Fenêtre « Choisir l’édition » d’une carte à 300 impressions : ouverture, grande image, miniatures visibles, défilement de la liste, changement d’édition, fermeture. |

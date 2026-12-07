@@ -79,6 +79,9 @@ class CardWorld:
     seed: str = "phyrexian-bench"
     count: int = 400
     printings_override: dict[int, int] = field(default_factory=lambda: {})
+    # Journal lines the metadata services write per card, as the real
+    # Gatherer and Scryfall requests do (0: only the image downloads log).
+    api_log_lines: int = 0
 
     @staticmethod
     def name(index: int) -> str:
@@ -289,6 +292,7 @@ class FakeCatalog:
             seen.add(key)
             if cancel is not None and cancel.is_set():
                 return
+            self._log_requests(name)
             yield name, self.world.gatherer_printings(name), None
 
     def prefetch_printings(
@@ -297,6 +301,8 @@ class FakeCatalog:
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> tuple[dict[str, list[Printing]], dict[str, requests.RequestException]]:
         listed = list(names)
+        for name in listed:
+            self._log_requests(name)
         results = {
             name.strip().lower(): self.world.gatherer_printings(name) for name in listed
         }
@@ -304,6 +310,16 @@ class FakeCatalog:
             for done, name in enumerate(listed, 1):
                 progress_callback(done, len(listed), name)
         return results, {}
+
+    def _log_requests(self, name: str) -> None:
+        write = getattr(self.logger, "write", None)
+        if not callable(write):
+            return
+        for number in range(self.world.api_log_lines):
+            write(
+                f"[API] Gatherer GET gatherer.bench.invalid/search « {name} » "
+                f"page {number + 1} -> 200 OK (cache MISS)"
+            )
 
     def printings_for_name(self, name: str) -> list[Printing]:
         return self.world.gatherer_printings(name)
