@@ -1528,6 +1528,8 @@ class DeckPrintApp:
         self.theme_button.configure(text=self._theme_button_text())
         self._set_action_icon(self.theme_button, self._theme_button_icon())
         self.palette_button.configure(text=self._palette_button_text())
+        for item in self.preview_active_tiles.values():
+            self._refresh_dpi_capsule(item)
 
     def _theme_button_text(self) -> str:
         return "Mode clair" if self.dark_mode else "Mode sombre"
@@ -1540,7 +1542,7 @@ class DeckPrintApp:
 
     def _schedule_action_hint(self, event: tk.Event) -> None:
         self._hide_action_hint()
-        if isinstance(event.widget, ttk.Button):
+        if isinstance(event.widget, ttk.Button) or hasattr(event.widget, "action_hint_text"):
             self.action_hint_button = event.widget
             self.action_hint_job = self.root.after(400, self._show_action_hint)
 
@@ -1566,10 +1568,13 @@ class DeckPrintApp:
         hint.overrideredirect(True)
         frame = ttk.Frame(hint, padding=(7, 4), style="Section.TFrame")
         frame.pack()
-        ttk.Label(
-            frame, text=getattr(button, "action_hint_text", button.cget("text")),
-            style="Surface.TLabel",
-        ).pack()
+        hint_text = getattr(button, "action_hint_text", None)
+        if hint_text is None:
+            hint_text = button.cget("text")
+        if not hint_text:
+            self._hide_action_hint()
+            return
+        ttk.Label(frame, text=hint_text, style="Surface.TLabel").pack()
         hint.update_idletasks()
         left, top, right, bottom = monitor_work_area(parent)
         x = max(left, min(button.winfo_rootx(), right - hint.winfo_reqwidth()))
@@ -2533,7 +2538,7 @@ class DeckPrintApp:
             "choice_widget", "name_entry", "quantity_var", "quantity_plus", "quantity_minus",
             "copy_choice_button", "remove_button", "image_widgets", "edition_bar",
             "face_container", "tile",
-            "scryfall_button", "face_mode_widget", "canvas_window",
+            "dpi_capsule", "face_mode_widget", "canvas_window",
             "list_title", "grid_edition_label", "mana_label", "rendered_rect",
         ):
             item.pop(field, None)
@@ -3788,6 +3793,7 @@ class DeckPrintApp:
             self.preparation_layout_job = self.root.after(40, self._refresh_prepared_sections)
 
     def _queue_item_quality(self, item: dict) -> None:
+        self._refresh_dpi_capsule(item)
         if not self.quality_enabled:
             return
         for card in selected_printings(item):
@@ -4057,8 +4063,10 @@ class DeckPrintApp:
             )
             list_title.pack(side="left")
             list_title.bindtags(("DeckPreviewZoom", *list_title.bindtags()))
-            mana_label = ttk.Label(tile, style="Card.TLabel")
-            mana_label.grid(row=0, column=2, padx=(6, 8))
+            stats = ttk.Frame(tile, style="ListRow.TFrame")
+            stats.grid(row=0, column=2, padx=(6, 8))
+            mana_label = ttk.Label(stats, style="Card.TLabel")
+            mana_label.pack(side="left", padx=(0, 4))
         else:
             header = ttk.Frame(tile, style="ListRow.TFrame")
             header.pack(fill="x", pady=(0, 3))
@@ -4166,12 +4174,16 @@ class DeckPrintApp:
         )
         remove_button.grid(row=0, column=7 if in_list else 5, sticky="e",
                            padx=(8 if in_list else 4, 0))
-        scryfall_button = None
-        if not in_list:
-            scryfall_button = self._icon_button(
-                tile, "search", text="Chercher sur Scryfall", style=action_style,
-                command=lambda t=tile: self._search_tile_scryfall(t),
-            )
+        dpi_capsule = tk.Canvas(
+            stats if in_list else actions, width=1, height=1,
+            highlightthickness=0, borderwidth=0,
+        )
+        dpi_capsule.action_hint_text = ""
+        dpi_capsule.bindtags(("DeckAction", *dpi_capsule.bindtags()))
+        if in_list:
+            dpi_capsule.pack(side="left")
+        else:
+            dpi_capsule.grid(row=0, column=4, sticky="w", padx=(3, 0))
         if in_list:
             self._tag_preview_row_widget(tile)
         return {
@@ -4190,7 +4202,7 @@ class DeckPrintApp:
             "actions": actions,
             "copy_choice_button": copy_button,
             "remove_button": remove_button,
-            "scryfall_button": scryfall_button,
+            "dpi_capsule": dpi_capsule,
             "face_mode_widget": None,
         }
 
@@ -4281,7 +4293,7 @@ class DeckPrintApp:
         item["canvas_window"] = window_id
         item["copy_choice_button"] = state["copy_choice_button"]
         item["remove_button"] = state["remove_button"]
-        item["scryfall_button"] = state["scryfall_button"]
+        item["dpi_capsule"] = state["dpi_capsule"]
         item["face_mode_widget"] = state.get("face_mode_widget")
 
         for field in ("quantity_var", "quantity_minus", "quantity_plus"):
@@ -4449,11 +4461,6 @@ class DeckPrintApp:
         if key is not None:
             self._face_mode_changed(*key)
 
-    def _search_tile_scryfall(self, tile: ttk.Frame) -> None:
-        key = self._tile_key(tile)
-        if key is not None:
-            self._search_scryfall(*key)
-
     def _item_for(self, kind: str, grid_index: int) -> dict:
         items = self.card_items if kind == "card" else self.token_items
         return next(item for item in items if item.get("grid_index") == grid_index)
@@ -4518,7 +4525,7 @@ class DeckPrintApp:
         item["scryfall_check_started"] = False
         item["low_res_followup_started"] = False
         item["resolution_message"] = ""
-        item["scryfall_button_visible"] = False
+        item["show_scryfall_link"] = False
         self._refresh_tile_resolution(item)
         face_count = len(list(generator.image_candidates(item["selected"])))
         if choice is not None and len(item["image_widgets"]) != max(1, face_count):
@@ -5148,7 +5155,7 @@ class DeckPrintApp:
         else:
             label.pack_forget()
         link = state["details_link"]
-        if item.get("scryfall_button_visible"):
+        if item.get("show_scryfall_link"):
             link.pack(side="right")
         else:
             link.pack_forget()
@@ -5276,15 +5283,46 @@ class DeckPrintApp:
             self._refresh_copy_popup_details(self.copy_popup_state["item"])
 
     def _refresh_tile_resolution(self, item: dict) -> None:
-        if (scryfall := item.get("scryfall_button")) is not None:
-            visible = bool(item.get("scryfall_button_visible"))
-            if visible != bool(scryfall.winfo_manager()):
-                if visible:
-                    scryfall.pack(anchor="e", pady=(2, 0))
-                else:
-                    scryfall.pack_forget()
-                self._schedule_preview_tile_fit()
+        self._refresh_dpi_capsule(item)
         self._refresh_copy_popup_details(item)
+
+    def _refresh_dpi_capsule(self, item: dict) -> None:
+        capsule = item.get("dpi_capsule")
+        if capsule is None:
+            return
+        dpi, unavailable, pending = self._item_print_quality(item)
+        item["effective_dpi"] = dpi
+        colors = self.ui_colors
+        fill, foreground = colors["surface_alt"], colors["muted"]
+        hint = ""
+        if unavailable:
+            text = "DPI ?"
+            hint = "Résolution indisponible pour au moins un visuel à imprimer."
+        elif pending or dpi is None:
+            text = "… DPI"
+        elif dpi < generator.LOW_RESOLUTION_DPI:
+            text = f"{dpi:.0f} DPI !"
+            foreground = colors["warning"]
+            hint = "Résolution inférieure au seuil de 200 DPI."
+        else:
+            text = f"{dpi:.0f} DPI"
+            fill, foreground = colors["accent_soft"], colors["accent_pressed"]
+        key = text, fill, foreground, colors["surface"]
+        if getattr(capsule, "dpi_style", None) == key:
+            return
+        capsule.dpi_style = key
+        capsule.action_hint_text = hint
+        capsule.delete("all")
+        caption = capsule.create_text(0, 0, text=text, fill=foreground, font=("Segoe UI", 8))
+        left, top, right, bottom = capsule.bbox(caption)
+        width, height = right - left + 10, bottom - top + 2
+        capsule.configure(width=width, height=height, background=colors["surface"])
+        radius = height / 2
+        background = capsule.create_line(
+            radius, radius, width - radius, radius, fill=fill, width=height, capstyle="round",
+        )
+        capsule.tag_lower(background)
+        capsule.coords(caption, width / 2, height / 2)
 
     @staticmethod
     def _printing_notes(item: dict) -> list[str]:
@@ -5531,22 +5569,26 @@ class DeckPrintApp:
         self._refresh_candidate_labels(item)
         self._queue_next_candidate_dpi(item, scan_token)
 
+    def _item_print_quality(self, item: dict) -> tuple[float | None, bool, bool]:
+        cards = selected_printings(item)
+        if not cards:
+            return None, True, False
+        mode = item.get("face_mode", "both")
+        uris = {uri for card in cards for uri in print_face_uris(card, mode)}
+        known = [self.image_dpis[uri] for uri in uris if uri in self.image_dpis]
+        dpi = min((score for score in known if score is not None), default=None)
+        unavailable = not uris or None in uris or None in known
+        pending = any(uri and uri not in self.image_dpis for uri in uris)
+        return dpi, unavailable, pending
+
     def _quality_findings(self) -> tuple[list[tuple[dict, float | None, bool]], int]:
         findings = []
         pending = 0
         for item in (*self.card_items, *self.token_items):
-            cards = selected_printings(item)
-            if not cards:
-                if item.get("quantity", 0) > 0:
-                    findings.append((item, None, True))
+            if item.get("quantity", 0) <= 0:
                 continue
-            mode = item.get("face_mode", "both")
-            uris = {uri for card in cards for uri in print_face_uris(card, mode)}
-            known = [self.image_dpis[uri] for uri in uris if uri in self.image_dpis]
-            scores = [dpi for dpi in known if dpi is not None]
-            dpi = min(scores, default=None)
-            unavailable = None in uris or None in known
-            pending += int(any(uri and uri not in self.image_dpis for uri in uris))
+            dpi, unavailable, measuring = self._item_print_quality(item)
+            pending += int(measuring)
             if unavailable or (dpi is not None and dpi < generator.LOW_RESOLUTION_DPI):
                 findings.append((item, dpi, unavailable))
         return findings, pending
@@ -5585,6 +5627,8 @@ class DeckPrintApp:
             self.root.after_cancel(self.quality_job)
             self.quality_job = None
         findings, pending = self._quality_findings()
+        for item in self.preview_active_tiles.values():
+            self._refresh_dpi_capsule(item)
         low = sum(dpi is not None and dpi < generator.LOW_RESOLUTION_DPI for _, dpi, _ in findings)
         unavailable = sum(failed for _, _, failed in findings)
         parts = []
@@ -6010,14 +6054,13 @@ class DeckPrintApp:
         self._paint_preview_face(item, face_index)
         if len(item.get("preview_faces_ready", set())) >= face_count:
             face_dpis = item.get("preview_face_dpi", {}).values()
-            item["effective_dpi"] = min(face_dpis) if face_dpis else None
-            if item["effective_dpi"] is not None and item["effective_dpi"] < generator.LOW_RESOLUTION_DPI:
-                dpi = item["effective_dpi"]
+            dpi = min(face_dpis) if face_dpis else None
+            if dpi is not None and dpi < generator.LOW_RESOLUTION_DPI:
                 provider = "Scryfall" if current.get("scryfall_uri") else "Gatherer"
                 item["resolution_message"] = (
                     f"Résolution {provider} : {dpi:.0f} dpi · recherche de toutes les impressions FR/EN"
                 )
-                item["scryfall_button_visible"] = True
+                item["show_scryfall_link"] = True
                 self._refresh_tile_resolution(item)
                 item["virtual_height"] = max(
                     int(item.get("virtual_height", 0)), self._estimated_tile_height(item)
@@ -6025,6 +6068,7 @@ class DeckPrintApp:
                 if not item.get("low_res_followup_started"):
                     item["low_res_followup_started"] = True
                     self._append_log(f"[QUALITÉ] {item['name']} : {dpi:.1f} DPI depuis {provider}.")
+            self._refresh_dpi_capsule(item)
 
     def _paint_preview_face(self, item: dict, face_index: int) -> None:
         """Attach an existing thumbnail to a visible face without reprocessing its DPI."""
