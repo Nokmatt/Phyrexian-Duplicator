@@ -19,6 +19,7 @@ from PIL import Image
 import gatherer
 import gui
 from tests.support import dynamic_attribute
+from tests.test_edition_previews import finish_dialog, popup_rows
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -217,13 +218,18 @@ def test_append_worker_keeps_existing_cards_and_handles_empty_input() -> None:
 
 
 @pytest.mark.parametrize("moxfield", [False, True])
-def test_preparation_installs_commander_cards_and_tokens(moxfield: bool) -> None:
+def test_preparation_installs_commander_cards_and_tokens(
+    moxfield: bool, tmp_path: Path,
+) -> None:
     source = "Commander: Savra\n2 Forest\n\n//Tokens\n1 Treasure"
     commander, forest = _virtual_items(2)
     commander.update(name="Savra", kind="card", index=0, board="commander")
     forest.update(name="Forest", kind="card", index=1, quantity=2, board="mainboard")
     token = _virtual_items(1, kind="token")[0]
     token.update(name="Treasure", kind="token", index=0, oracle_id="treasure")
+    cast(Item, token["selected"]).update(id="treasure-print", name="Treasure")
+    printing = cast(Item, forest["selected"])
+    forest["candidates"] = [printing, dict(printing, id="forest-alternate")]
     with _hidden_app() as app:
         catalog = Mock()
         catalog.iter_printings.return_value = [
@@ -266,6 +272,65 @@ def test_preparation_installs_commander_cards_and_tokens(moxfield: bool) -> None
             "Commandant (1)", "Cr\N{LATIN SMALL LETTER E WITH ACUTE}atures (2)",
             "Tokens (1)",
         ]
+        if not moxfield:
+            _edit_preparation_and_export(app, tmp_path)
+
+
+def _edit_preparation_and_export(app: gui.DeckPrintApp, tmp_path: Path) -> None:
+    commander, forest = cast(list[Item], dynamic_attribute(app, "card_items"))
+    open_editions = cast(
+        Callable[[str, int], None], dynamic_attribute(app, "_open_copy_editions")
+    )
+    set_quantity = cast(
+        Callable[[Item, int], None], dynamic_attribute(app, "_set_preview_quantity")
+    )
+    with (
+        patch.object(app, "_queue_preview"),
+        patch.object(app, "_schedule_variant_scan"),
+        patch.object(app, "_maybe_search_placeholder_editions"),
+        patch.object(app, "_schedule_quality_refresh"),
+    ):
+        app.quality_enabled = False
+        open_editions("card", int(str(forest["grid_index"])))
+        state = cast(Item, dynamic_attribute(app, "copy_popup_state"))
+        choice = cast(ttk.Combobox, popup_rows(state)[0]["choice"])
+        choice.current(1)
+        choice.event_generate("<<ComboboxSelected>>")
+        finish_dialog(state, "Appliquer")
+        assert cast(list[str], forest["copy_printing_ids"])[0] == "forest-alternate"
+        set_quantity(forest, 3)
+        set_quantity(commander, 0)
+    out = tmp_path / "pdf"
+    app.output_dir.set(str(out))
+    app.pdf_name.set("integration.pdf")
+    app.continue_button.invoke()
+    with (
+        patch.object(gui, "CACHE_DIR", tmp_path / "cache"),
+        patch.object(gui.threading, "Thread") as thread,
+    ):
+        app.generate()
+    argv, env, inputs = thread.call_args.kwargs["args"]
+    run = cast(Callable[..., None], thread.call_args.kwargs["target"])
+    with patch.object(gui.subprocess, "Popen", return_value=Mock(stdout=[])):
+        run(argv, env, inputs)
+
+    def download(printing: Item, image_dir: Path, *_a: object, **_kw: object):
+        name = f"{printing['id']}.png"
+        with Image.new("RGB", (750, 1050), "white") as image:
+            image.save(image_dir / name)
+        return [name], ""
+
+    with (
+        patch.object(sys, "argv", argv[1:]),
+        patch.object(gatherer, "GathererCatalog"),
+        patch.object(gatherer, "download_card", side_effect=download),
+    ):
+        assert gatherer.main() == 0
+    report = cast(list[Item], json.loads((tmp_path / "report.json").read_text("utf-8")))
+    assert [(row["input_name"], row["quantity"]) for row in report] == [
+        ("Forest", 3), ("Treasure", 1),
+    ]
+    assert (out / "integration.pdf").read_bytes().count(b"/Type /Page\n") == 1
 
 
 @pytest.mark.parametrize("append", [False, True])
