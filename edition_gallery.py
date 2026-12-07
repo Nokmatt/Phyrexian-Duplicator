@@ -33,7 +33,7 @@ CARD_RATIO = 88.9 / 63.5
 class GalleryEntry(NamedTuple):
     """One printing as the gallery shows it."""
 
-    index: int
+    candidate: int
     title: str
     subtitle: str
     source: str
@@ -62,17 +62,19 @@ class EditionGallery(ttk.Frame):
         self.positions: dict[int, int] = {}
         self.selected: int | None = None
         self.hovered: int | None = None
-        self.photos: dict[int, "ImageTk.PhotoImage | None"] = {}
-        self.columns = 1
-        self.cell_width = 1
-        self.row_height = 1
-        self.thumb_bounds = (1, 1)
+        self.photos: dict[int, ImageTk.PhotoImage | None] = {}
+        self.columns: int = 1
+        self.cell_width: int = 1
+        self.row_height: int = 1
+        self.thumb_bounds: tuple[int, int] = (1, 1)
         self.drawn: range = range(0)
         self._paint_job: str | None = None
         self._reported: tuple[tuple[int, ...], tuple[int, int]] | None = None
         self.title_font = font.Font(root=self, family="Segoe UI", size=9, weight="bold")
         self.text_font = font.Font(root=self, family="Segoe UI", size=8)
-        self.line = max(self.title_font.metrics("linespace"), self.text_font.metrics("linespace"))
+        self.line = max(
+            self.title_font.metrics("linespace"), self.text_font.metrics("linespace")
+        )
         self.canvas = tk.Canvas(
             self,
             highlightthickness=2,
@@ -87,8 +89,12 @@ class EditionGallery(ttk.Frame):
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.empty = self.canvas.create_text(
-            0, 0, text="Aucune édition ne correspond aux filtres.",
-            fill=palette["muted"], font=self.text_font, state="hidden",
+            0,
+            0,
+            text="Aucune édition ne correspond aux filtres.",
+            fill=palette["muted"],
+            font=self.text_font,
+            state="hidden",
         )
         self.canvas.bind("<Configure>", self._configured)
         self.canvas.bind("<Motion>", self._motion)
@@ -98,25 +104,63 @@ class EditionGallery(ttk.Frame):
             self.canvas.bind(f"<{key}>", self._key)
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.canvas.bind(sequence, self.scroll)
+        self.bind("<Destroy>", self._destroyed, add="+")
+
+    def _destroyed(self, event: tk.Event[tk.Misc]) -> None:
+        # A repaint queued just before the window closes would call a deleted command.
+        if event.widget is self and self._paint_job is not None:
+            self.after_cancel(self._paint_job)
+            self._paint_job = None
 
     # Data -----------------------------------------------------------------
 
-    def set_entries(self, entries: list[GalleryEntry], selected: int | None) -> None:
+    def set_entries(
+        self, entries: list[GalleryEntry], selected: int | None, *, reveal: bool = True
+    ) -> None:
         """Show these printings; keep the thumbnails already loaded."""
         self.entries = entries
-        self.positions = {entry.index: position for position, entry in enumerate(entries)}
+        self.positions = {
+            entry.candidate: position for position, entry in enumerate(entries)
+        }
         self.selected = selected
         self.hovered = None
         self._layout()
-        self.reveal(selected)
+        if reveal:
+            self.reveal(selected)
         self.repaint()
 
     def update_entries(self, entries: list[GalleryEntry]) -> None:
         """Refresh texts and capsules (new DPI measurements) without scrolling."""
-        if [entry.index for entry in entries] != [entry.index for entry in self.entries]:
-            self.set_entries(entries, self.selected)
+        same = [entry.candidate for entry in entries] == [
+            entry.candidate for entry in self.entries
+        ]
+        if same:
+            self.entries = entries
+            self.repaint()
             return
-        self.entries = entries
+        # A measurement changed what the filters keep: stay on the first printing
+        # in view rather than jumping back to the selection.
+        anchor = None
+        if self.drawn:
+            first = visible_cells(
+                self.canvas.canvasy(0),
+                self.canvas.winfo_height(),
+                self.row_height,
+                len(self.entries),
+                self.columns,
+                margin_rows=0,
+            )
+            if first:
+                anchor = self.entries[first.start].candidate
+        self.set_entries(entries, self.selected, reveal=False)
+        if anchor is not None and (position := self.positions.get(anchor)) is not None:
+            self.scroll_to(position)
+
+    def scroll_to(self, position: int) -> None:
+        """Put the row of ``position`` at the top of the view."""
+        top = self.cell_box(position)[1] - CELL_GAP
+        total = float(self.canvas.cget("scrollregion").split()[-1] or 1)
+        self.canvas.yview_moveto(max(0, top) / total)
         self.repaint()
 
     def select(self, index: int | None, *, reveal: bool = True) -> None:
@@ -128,10 +172,12 @@ class EditionGallery(ttk.Frame):
             self.reveal(index)
         self.repaint()
 
-    def set_thumbnail(self, index: int, photo: "ImageTk.PhotoImage | None") -> None:
+    def set_thumbnail(self, index: int, photo: ImageTk.PhotoImage | None) -> None:
         """Show a loaded thumbnail, or « indisponible » for ``None``."""
         self.photos[index] = photo
-        if (position := self.positions.get(index)) is not None and position in self.drawn:
+        if (
+            position := self.positions.get(index)
+        ) is not None and position in self.drawn:
             self.repaint()
 
     def clear_thumbnails(self) -> None:
@@ -144,7 +190,9 @@ class EditionGallery(ttk.Frame):
         inset = int(self.canvas.cget("highlightthickness"))
         width = max(1, self.canvas.winfo_width() - 2 * inset)
         self.columns = gallery_columns(width)
-        self.cell_width = max(1, (width - CELL_GAP * (self.columns + 1)) // self.columns)
+        self.cell_width = max(
+            1, (width - CELL_GAP * (self.columns + 1)) // self.columns
+        )
         thumb_width = max(1, min(THUMB_MAX_WIDTH, self.cell_width - 2 * CELL_PAD))
         bounds = thumb_width, round(thumb_width * CARD_RATIO)
         if bounds != self.thumb_bounds:
@@ -178,10 +226,15 @@ class EditionGallery(ttk.Frame):
             self.canvas.yview_moveto(max(0, bottom + CELL_GAP - view_height) / total)
 
     def _yview(self, *args: str) -> None:
-        self.canvas.yview(*args)
+        """Scrollbar command: ``moveto fraction`` or ``scroll count units|pages``."""
+        if args[0] == "moveto":
+            self.canvas.yview_moveto(float(args[1]))
+        elif args[0] == "scroll":
+            what = "pages" if args[2].startswith("page") else "units"
+            self.canvas.yview_scroll(int(args[1]), what)
         self.schedule_repaint()
 
-    def scroll(self, event: tk.Event) -> str:
+    def scroll(self, event: tk.Event[tk.Misc]) -> str:
         if event.num == 4 or event.delta > 0:
             steps = -1
         else:
@@ -190,7 +243,7 @@ class EditionGallery(ttk.Frame):
         self.schedule_repaint()
         return "break"
 
-    def _configured(self, _event: tk.Event) -> None:
+    def _configured(self, _event: tk.Event[tk.Misc]) -> None:
         self._layout()
         self.canvas.coords(self.empty, self.canvas.winfo_width() / 2, 40)
         self.repaint()
@@ -210,23 +263,31 @@ class EditionGallery(ttk.Frame):
         canvas.itemconfigure(self.empty, state="hidden" if self.entries else "normal")
         top = canvas.canvasy(0)
         self.drawn = visible_cells(
-            top, canvas.winfo_height(), self.row_height, len(self.entries), self.columns,
+            top,
+            canvas.winfo_height(),
+            self.row_height,
+            len(self.entries),
+            self.columns,
         )
         for position in self.drawn:
             self._paint_cell(position)
-        wanted = {self.entries[position].index for position in self.drawn}
+        wanted = {self.entries[position].candidate for position in self.drawn}
         for index in [index for index in self.photos if index not in wanted]:
             del self.photos[index]
         self._report_visible(top)
 
     def _report_visible(self, top: float) -> None:
         on_screen = visible_cells(
-            top, self.canvas.winfo_height(), self.row_height, len(self.entries),
-            self.columns, margin_rows=0,
+            top,
+            self.canvas.winfo_height(),
+            self.row_height,
+            len(self.entries),
+            self.columns,
+            margin_rows=0,
         )
         selected = None if self.selected is None else self.positions.get(self.selected)
         order = thumbnail_order(self.drawn, on_screen, selected)
-        indices = tuple(self.entries[position].index for position in order)
+        indices = tuple(self.entries[position].candidate for position in order)
         report = indices, self.thumb_bounds
         if report != self._reported:
             self._reported = report
@@ -237,71 +298,130 @@ class EditionGallery(ttk.Frame):
         colors = self.palette
         canvas = self.canvas
         left, top, right, bottom = self.cell_box(position)
-        selected = entry.index == self.selected
+        selected = entry.candidate == self.selected
         if selected:
             fill = colors["accent_soft"]
-        elif entry.index == self.hovered:
+        elif entry.candidate == self.hovered:
             fill = colors["tab_hover"]
         else:
             fill = colors["surface_alt" if entry.scryfall else "surface"]
         canvas.create_rectangle(
-            left, top, right, bottom, fill=fill,
+            left,
+            top,
+            right,
+            bottom,
+            fill=fill,
             outline=colors["accent"] if selected else colors["border"],
-            width=3 if selected else 1, tags="cell",
+            width=3 if selected else 1,
+            tags="cell",
         )
         thumb_w, thumb_h = self.thumb_bounds
         center = (left + right) / 2
         image_top = top + CELL_PAD
-        photo = self.photos.get(entry.index, False)
+        photo = self.photos.get(entry.candidate, False)
         if photo:
-            canvas.create_image(
-                center, image_top + thumb_h / 2, image=photo, tags="cell"
+            # The Canvas.create_image stub leaves part of its signature untyped:
+            # the same Tk command, called directly, keeps the module fully typed.
+            canvas.tk.call(
+                str(canvas),
+                "create",
+                "image",
+                center,
+                image_top + thumb_h / 2,
+                "-image",
+                str(photo),
+                "-tags",
+                "cell",
             )
         else:
             text = "Aperçu indisponible" if photo is None else "Chargement…"
             canvas.create_rectangle(
-                center - thumb_w / 2, image_top, center + thumb_w / 2, image_top + thumb_h,
-                outline=colors["border"], dash=(2, 2), tags="cell",
+                center - thumb_w / 2,
+                image_top,
+                center + thumb_w / 2,
+                image_top + thumb_h,
+                outline=colors["border"],
+                dash=(2, 2),
+                tags="cell",
             )
             canvas.create_text(
-                center, image_top + thumb_h / 2, text=text, fill=colors["muted"],
-                font=self.text_font, width=thumb_w - 8, justify="center", tags="cell",
+                center,
+                image_top + thumb_h / 2,
+                text=text,
+                fill=colors["muted"],
+                font=self.text_font,
+                width=thumb_w - 8,
+                justify="center",
+                tags="cell",
             )
         if selected:
             radius = 11
             x, y = right - CELL_PAD - radius, top + CELL_PAD + radius
             canvas.create_oval(
-                x - radius, y - radius, x + radius, y + radius,
-                fill=colors["accent"], outline=colors["surface"], width=2, tags="cell",
+                x - radius,
+                y - radius,
+                x + radius,
+                y + radius,
+                fill=colors["accent"],
+                outline=colors["surface"],
+                width=2,
+                tags="cell",
             )
             canvas.create_text(
-                x, y, text="✓", fill=colors["surface"], font=self.title_font, tags="cell"
+                x,
+                y,
+                text="✓",
+                fill=colors["surface"],
+                font=self.title_font,
+                tags="cell",
             )
         text_left = left + CELL_PAD
         text_width = self.cell_width - 2 * CELL_PAD
         y = image_top + thumb_h + 6
         canvas.create_text(
-            text_left, y, anchor="nw", text=self._fit(entry.title, self.title_font, text_width),
-            fill=colors["text"], font=self.title_font, tags="cell",
+            text_left,
+            y,
+            anchor="nw",
+            text=self._fit(entry.title, self.title_font, text_width),
+            fill=colors["text"],
+            font=self.title_font,
+            tags="cell",
         )
         y += self.line
         canvas.create_text(
-            text_left, y, anchor="nw",
-            text=self._fit(f"{entry.subtitle} · {entry.source}", self.text_font, text_width),
-            fill=colors["muted"], font=self.text_font, tags="cell",
+            text_left,
+            y,
+            anchor="nw",
+            text=self._fit(
+                f"{entry.subtitle} · {entry.source}", self.text_font, text_width
+            ),
+            fill=colors["muted"],
+            font=self.text_font,
+            tags="cell",
         )
         y += self.line + 3
         caption = canvas.create_text(
-            text_left + 7, y + self.line / 2, anchor="w", text=entry.capsule.text,
-            fill=colors[entry.capsule.foreground], font=self.text_font, tags="cell",
+            text_left + 7,
+            y + self.line / 2,
+            anchor="w",
+            text=entry.capsule.text,
+            fill=colors[entry.capsule.foreground],
+            font=self.text_font,
+            tags="cell",
         )
         # Same rounded capsule as the tiles: a thick line with round caps.
         x0, y0, x1, y1 = canvas.bbox(caption)
         height = y1 - y0 + 2
         middle = (y0 + y1) / 2
         capsule = canvas.create_line(
-            x0 - 5 + height / 2, middle, x1 + 5 - height / 2, middle,
-            fill=colors[entry.capsule.fill], width=height, capstyle="round", tags="cell",
+            x0 - 5 + height / 2,
+            middle,
+            x1 + 5 - height / 2,
+            middle,
+            fill=colors[entry.capsule.fill],
+            width=height,
+            capstyle="round",
+            tags="cell",
         )
         canvas.tag_lower(capsule, caption)
 
@@ -324,9 +444,9 @@ class EditionGallery(ttk.Frame):
         position = row * self.columns + column
         if position >= len(self.entries):
             return None
-        return self.entries[position].index
+        return self.entries[position].candidate
 
-    def _motion(self, event: tk.Event) -> None:
+    def _motion(self, event: tk.Event[tk.Misc]) -> None:
         index = self.index_at(event.x, event.y)
         if index != self.hovered:
             self.hovered = index
@@ -335,13 +455,13 @@ class EditionGallery(ttk.Frame):
             if index is not None:
                 self.on_hover(index)
 
-    def _leave(self, _event: tk.Event) -> None:
+    def _leave(self, _event: tk.Event[tk.Misc]) -> None:
         if self.hovered is not None:
             self.hovered = None
             self.repaint()
         self.on_hover(None)
 
-    def _click(self, event: tk.Event) -> None:
+    def _click(self, event: tk.Event[tk.Misc]) -> None:
         self.canvas.focus_set()
         index = self.index_at(event.x, event.y)
         if index is not None:
@@ -352,11 +472,13 @@ class EditionGallery(ttk.Frame):
         self.select(index)
         self.on_select(index)
 
-    def _key(self, event: tk.Event) -> str:
-        current = self.positions.get(self.selected, -1) if self.selected is not None else -1
+    def _key(self, event: tk.Event[tk.Misc]) -> str:
+        current = (
+            self.positions.get(self.selected, -1) if self.selected is not None else -1
+        )
         target = keyboard_target(
             current, event.keysym, len(self.entries), self.columns, self.page_rows()
         )
         if target is not None and target != current:
-            self.choose(self.entries[target].index)
+            self.choose(self.entries[target].candidate)
         return "break"

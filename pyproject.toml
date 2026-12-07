@@ -33,7 +33,7 @@ packages = ["src/app"]
 
 [tool.ruff]
 target-version = "py313"
-include = ["src/**/*.py", "tests/**/*.py"]
+include = ["src/**/*.py", "tests/**/*.py", "edition_gallery.py"]
 exclude = ["output", ".venv", "__pycache__"]
 
 [tool.ruff.lint]
@@ -44,5 +44,5 @@ max-complexity = 10
 
 [tool.pyright]
 typeCheckingMode = "strict"
-include = ["src/app", "tests"]
+include = ["src/app", "tests", "edition_gallery.py"]
 extraPaths = ["src"]

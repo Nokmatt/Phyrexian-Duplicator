@@ -254,7 +254,8 @@ def test_five_hundred_printings_open_fast_with_bounded_widgets(tmp_path: Path) -
                 for job in thumbnails
                 if not cast(threading.Event, job[2]).is_set()
             }
-            assert live and live <= {gallery.entries[i].index for i in gallery.drawn}
+            drawn = {gallery.entries[i].candidate for i in gallery.drawn}
+            assert live and live <= drawn
 
             # Défiler annule les demandes sorties de l’écran.
             first_tickets = dict(cast(dict[int, object], state["thumb_tickets"]))
@@ -461,7 +462,142 @@ def test_filters_update_the_list_and_its_count(tmp_path: Path) -> None:
         )
         foil.invoke()
         assert count.cget("text") == "1 édition"
-        assert [entry.index for entry in gallery_of(state).entries] == [1]
+        assert [entry.candidate for entry in gallery_of(state).entries] == [1]
         foil.invoke()
         assert count.cget("text") == "3 éditions"
+        finish_dialog(state, "Annuler")
+
+
+def hover(app: gui.DeckPrintApp) -> Callable[[int | None], None]:
+    return cast(
+        Callable[[int | None], None], dynamic_attribute(app, "_hover_copy_edition")
+    )
+
+
+def test_new_printings_during_a_hover_end_that_hover(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        (row,) = popup_rows(state)
+        wait_for(app.root, lambda: row.get("photo") is not None)
+        hover(app)(2)  # Survol en attente sur la dernière impression.
+        deck.cards.pop()  # La recherche d’éditions raccourcit la liste.
+        refresh = cast(
+            Callable[[dict[str, object]], None],
+            dynamic_attribute(app, "_refresh_copy_popup_candidates"),
+        )
+        refresh(deck.item)
+        assert state["hover_index"] is None and state["hover_job"] is None
+        time.sleep(0.15)
+        app.root.update()  # Aucun aperçu périmé ni IndexError différé.
+        assert shown(cast(ttk.Label, state["image"])) == str(row["photo"])
+        finish_dialog(state, "Annuler")
+
+
+def test_leaving_the_list_restores_the_status_of_a_choice_without_image(
+    tmp_path: Path,
+) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    deck.item["selected"] = deck.cards[2]  # « broken » : aucun visuel.
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        image = cast(ttk.Label, state["image"])
+        assert image.cget("text") == "Aucun visuel disponible"
+        hover(app)(0)
+        wait_for(app.root, lambda: state.get("hover_photo") is not None)
+        hover(app)(None)
+        assert not shown(image)
+        assert image.cget("text") == "Aucun visuel disponible"
+        finish_dialog(state, "Annuler")
+
+
+def test_keyboard_choice_replaces_the_hovered_image(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        (row,) = popup_rows(state)
+        gallery = gallery_of(state)
+        image = cast(ttk.Label, state["image"])
+        wait_for(app.root, lambda: row.get("photo") is not None)
+        front_photo = row["photo"]
+        hover(app)(1)
+        wait_for(app.root, lambda: state.get("hover_photo") is not None)
+        hovered_photo = state["hover_photo"]
+        gallery.canvas.focus_force()
+        app.root.update()
+        gallery.canvas.event_generate("<End>")  # Choisit « broken », sans visuel.
+        assert row["selected_id"] == "broken"
+        assert shown(image) not in (str(hovered_photo), str(front_photo))
+        assert image.cget("text") == "Aucun visuel disponible"
+        assert gallery.hovered is None
+        finish_dialog(state, "Annuler")
+
+
+def test_a_measurement_changing_the_filtered_list_keeps_the_scroll(
+    tmp_path: Path,
+) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    deck.cards.extend(dict(deck.cards[0], id=f"other-{i}") for i in range(30))
+    dpis = {index: 300.0 for index in range(len(deck.cards))}
+    del dpis[20]
+    deck.item["candidate_dpis"] = dpis
+    with deck.visible(tmp_path) as app:
+        with patch.object(app, "_schedule_variant_scan"):
+            state = deck.open_dialog(app)
+        gallery = gallery_of(state)
+        app.edition_filters[2].set(True)
+        refresh = cast(
+            Callable[..., None], dynamic_attribute(app, "_refresh_copy_gallery")
+        )
+        refresh(state, reset=True)
+        app.root.update()
+        gallery.canvas.yview_moveto(0.6)
+        gallery.repaint()
+        before = scrolled(gallery)
+        assert before > 0.3
+        dpis[20] = 300.0  # Une mesure fait entrer une impression dans le filtre.
+        apply = cast(
+            Callable[[dict[str, object]], None],
+            dynamic_attribute(app, "_apply_dpi_highlights"),
+        )
+        apply(deck.item)
+        assert len(gallery.entries) == len(deck.cards)
+        assert scrolled(gallery) == pytest.approx(before, abs=0.1)
+        app.edition_filters[2].set(False)
+        finish_dialog(state, "Annuler")
+
+
+def test_a_failed_thumbnail_is_not_downloaded_again(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    deck.cards.append(
+        {
+            "id": "offline",
+            "lang": "fr",
+            "image_uris": {"png": "https://cards.scryfall.io/png/front/x/off.png"},
+        }
+    )
+    attempts: list[str] = []
+
+    def unreachable(uri: str, _path: Path, _session: object) -> bool:
+        if "off.png" in uri:
+            attempts.append(uri)
+        raise RuntimeError("Hors ligne")
+
+    with deck.visible(tmp_path) as app:
+        with (
+            patch.object(app, "_download_preview_file", side_effect=unreachable),
+            patch.object(app, "_schedule_variant_scan"),
+        ):
+            state = deck.open_dialog(app)
+            gallery = gallery_of(state)
+            wait_for(app.root, lambda: 3 in gallery.photos)
+            assert gallery.photos[3] is None
+            tried = len(attempts)
+            gallery.canvas.yview_moveto(0.0)
+            gallery.clear_thumbnails()
+            gallery.repaint()
+            time.sleep(0.2)
+            app.root.update()
+            assert len(attempts) == tried
+            assert gallery.photos.get(3, "absent") is None
         finish_dialog(state, "Annuler")

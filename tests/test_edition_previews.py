@@ -660,7 +660,7 @@ def checkbuttons(state: dict[str, object]) -> dict[str, ttk.Checkbutton]:
 def gallery_ids(state: dict[str, object], deck: LocalDeck) -> list[str]:
     """Impressions que la liste de la fenêtre affiche, dans l’ordre."""
     gallery = cast(EditionGallery, state["gallery"])
-    return [str(deck.cards[entry.index]["id"]) for entry in gallery.entries]
+    return [str(deck.cards[entry.candidate]["id"]) for entry in gallery.entries]
 
 
 @pytest.mark.parametrize("quantity", [1, 2])

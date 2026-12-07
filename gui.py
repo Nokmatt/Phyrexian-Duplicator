@@ -83,8 +83,9 @@ PREVIEW_LIST_MIN_WIDTH = 330
 LIST_THUMBNAIL_DIVISOR = 8
 LIST_HOVER_DELAY_MS = 150
 PREVIEW_HOVER_ZOOM = 3
-# Hover previews of the edition menus and thumbnails of the edition window.
-EDITION_HOVER_CACHE_SIZE = 96
+EDITION_HOVER_CACHE_SIZE = 48
+# Thumbnails of the edition window's list (about 90 KB each).
+GALLERY_THUMBNAIL_CACHE_SIZE = 96
 # Edition window: redraw delays, hover previews kept, copy tabs per row.
 COPY_IMAGE_RESIZE_DELAY_MS = 100
 COPY_HOVER_DELAY_MS = 90
@@ -1125,6 +1126,11 @@ class DeckPrintApp:
         self.edition_hover_request: tuple[threading.Event, EditionPicker, int] | None = None
         self.edition_hover_thumbnails: OrderedDict[
             tuple[tuple[str, ...], tuple[int, int]], Image.Image
+        ] = OrderedDict()
+        # Thumbnails of the edition window's list, kept apart so scrolling it
+        # does not evict the hover previews of the edition menus.
+        self.gallery_thumbnails: OrderedDict[
+            tuple[tuple[tuple[str, str], ...], tuple[int, int]], Image.Image
         ] = OrderedDict()
         self.api_logger = generator.ApiLogger(
             CACHE_DIR / "api.log", callback=lambda message: self.events.put(("log", message)))
@@ -5165,8 +5171,10 @@ class DeckPrintApp:
             row.pop("render_key", None)
             self._label_copy_segment(state, row_index)
             if active:
-                # The click already shows this printing: no hover image to restore.
-                self._end_copy_hover(state, restore=False)
+                # A click on the hovered cell already shows this printing; a key
+                # press elsewhere must not leave the hovered one on screen.
+                self._end_copy_hover(state, restore=state.get("hover_index") != index)
+                state["gallery"].hovered = None
                 state["gallery"].select(index)
                 self._update_copy_edition_arrows()
                 self._refresh_copy_popup_details(state["item"])
@@ -5186,12 +5194,14 @@ class DeckPrintApp:
         if not uris:
             row["photo"] = None
             row["render_key"] = key
-            label.configure(image="", text="Aucun visuel disponible")
+            row["status"] = "Aucun visuel disponible"
+            label.configure(image="", text=row["status"])
             return
         if min(bounds) < 1:
             return
         # The previous image stays on screen until the new one is ready.
         row["render_key"] = key
+        row["status"] = "Chargement de l’aperçu…"
         ticket = row["preview_ticket"] = threading.Event()
         paths = tuple(generator.preview_image_path(PREVIEW_DIR, uri) for uri in uris)
         self.preview_jobs.put(("copy_popup_image", state["generation"], row_index, purpose,
@@ -5276,9 +5286,15 @@ class DeckPrintApp:
             if row.get("hover_ticket"):
                 row.pop("hover_ticket").set()
         if restore:
-            photo = state["rows"][state["active_copy"]].get("photo")
+            row = state["rows"][state["active_copy"]]
+            photo = row.get("photo")
             if photo is not None:
                 state["image"].configure(image=photo, text="")
+            else:
+                # No image for the choice (none, failed or loading): say so.
+                state["image"].configure(
+                    image="", text=row.get("status") or "Chargement de l’aperçu…"
+                )
 
     def _activate_copy(self, copy_index: int) -> None:
         """Edit another copy: the list and the large image follow it."""
@@ -5368,15 +5384,19 @@ class DeckPrintApp:
                 del tickets[index]
         cards = state["item"]["candidates"]
         for index in order:
-            if index in tickets or gallery.photos.get(index) is not None:
+            if index in tickets or index in gallery.photos:
                 continue
             faces = thumbnail_faces(cards[index], bounds[0])
             if not faces:
                 gallery.set_thumbnail(index, None)
                 continue
             key = faces, bounds
-            if (cached := self.edition_hover_thumbnails.get(key)) is not None:
-                self.edition_hover_thumbnails.move_to_end(key)
+            if key in state["thumb_failed"]:
+                # Already failed in this window: do not download it again on each scroll.
+                gallery.set_thumbnail(index, None)
+                continue
+            if (cached := self.gallery_thumbnails.get(key)) is not None:
+                self.gallery_thumbnails.move_to_end(key)
                 gallery.set_thumbnail(index, ImageTk.PhotoImage(cached, master=gallery))
                 continue
             ticket = threading.Event()
@@ -5393,12 +5413,14 @@ class DeckPrintApp:
         thumbnail: Image.Image | None, error: str = "",
     ) -> None:
         if thumbnail is not None:
-            self.edition_hover_thumbnails[(faces, bounds)] = thumbnail
-            while len(self.edition_hover_thumbnails) > EDITION_HOVER_CACHE_SIZE:
-                self.edition_hover_thumbnails.popitem(last=False)
+            self.gallery_thumbnails[(faces, bounds)] = thumbnail
+            while len(self.gallery_thumbnails) > GALLERY_THUMBNAIL_CACHE_SIZE:
+                self.gallery_thumbnails.popitem(last=False)
         state = self.copy_popup_state
         if state is None or state["generation"] is not generation:
             return
+        if thumbnail is None and not ticket.is_set():
+            state["thumb_failed"].add((faces, bounds))
         entry = state["thumb_tickets"].get(index)
         if entry is None or entry[1] is not ticket or ticket.is_set():
             return
@@ -5682,7 +5704,8 @@ class DeckPrintApp:
             "list_pane": list_pane, "image": image, "gallery": gallery, "count": count,
             "previous_edition": previous_edition, "next_edition": next_edition,
             "copy_variable": copy_variable, "copy_segments": segments, "active_copy": 0,
-            "thumb_tickets": {}, "hover_cache": OrderedDict(), "hover_index": None,
+            "thumb_tickets": {}, "thumb_failed": set(), "hover_cache": OrderedDict(),
+            "hover_index": None,
             "footer": footer, "footer_start": footer_start, "footer_end": footer_end,
             "candidate_ids": tuple(str(card.get("id", "")) for card in candidates),
             "sash_ratio": self.copy_popup_ratios.get(single, LEFT_PANE_SHARE),
@@ -5850,7 +5873,9 @@ class DeckPrintApp:
         ids = tuple(str(card.get("id", "")) for card in candidates)
         reset = ids != state["candidate_ids"]
         if reset:
-            # New printings shift the indices: forget the thumbnails keyed by index.
+            # New printings shift the indices: forget the hover and the thumbnails
+            # keyed by index, or they would show another printing.
+            self._end_copy_hover(state)
             state["candidate_ids"] = ids
             for _key, ticket in state["thumb_tickets"].values():
                 ticket.set()
@@ -5893,8 +5918,9 @@ class DeckPrintApp:
             return
         if error or thumbnail is None:
             row["photo"] = None
+            row["status"] = "Aperçu indisponible"
             if active and not hovering:
-                label.configure(image="", text="Aperçu indisponible")
+                label.configure(image="", text=row["status"])
             return
         row["photo"] = ImageTk.PhotoImage(data=thumbnail, master=label)
         if active and not hovering:
