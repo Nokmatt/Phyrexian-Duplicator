@@ -19,7 +19,7 @@ from PIL import Image
 import gatherer
 import gui
 from tests.support import dynamic_attribute
-from tests.test_edition_previews import finish_dialog, popup_rows
+from tests.test_edition_previews import choose_edition, finish_dialog
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -293,9 +293,7 @@ def _edit_preparation_and_export(app: gui.DeckPrintApp, tmp_path: Path) -> None:
         app.quality_enabled = False
         open_editions("card", int(str(forest["grid_index"])))
         state = cast(Item, dynamic_attribute(app, "copy_popup_state"))
-        choice = cast(ttk.Combobox, popup_rows(state)[0]["choice"])
-        choice.current(1)
-        choice.event_generate("<<ComboboxSelected>>")
+        choose_edition(app, 0, 1)
         finish_dialog(state, "Appliquer")
         assert cast(list[str], forest["copy_printing_ids"])[0] == "forest-alternate"
         set_quantity(forest, 3)

@@ -16,9 +16,10 @@ import pytest
 from PIL import Image, ImageTk
 
 import gui
+from edition_gallery import EditionGallery
 from edition_picker import EditionPicker, hover_preview_position
 from tests.support import dynamic_attribute
-from tests.test_edition_previews import finish_dialog, wait_for
+from tests.test_edition_previews import choose_edition, finish_dialog, wait_for
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -252,8 +253,7 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
 
         open_editions(item)
         state = copy_dialog(app)
-        picker = cast(EditionPicker, cast(list[Item], state["rows"])[0]["choice"])
-        assert picker.winfo_manager()
+        assert cast(tk.Widget, state["gallery"]).winfo_manager()
         notes = cast(ttk.Label, state["details_label"])
         assert "Image à vérifier" in str(notes.cget("text"))
         finish_dialog(state, "Annuler")
@@ -325,10 +325,7 @@ def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> Non
         open_editions(current)
         state = copy_dialog(app)
         assert not cast(ttk.Button, state["apply_print"]).winfo_manager()
-        rows = cast(list[Item], state["rows"])
-        choice = cast(ttk.Combobox, rows[0]["choice"])
-        choice.current(1)
-        choice.event_generate("<<ComboboxSelected>>")
+        choose_edition(app, 0, 1)
         cast(ttk.Button, state["apply_next"]).invoke()
         assert current["copy_printing_ids"] == ["new-printing"]
         assert cast(Item, current["selected"])["id"] == "new-printing"
@@ -351,9 +348,7 @@ def test_popup_removal_keeps_remaining_choices_and_opens_next_card() -> None:
     with preview(cards) as app:
         open_editions(first)
         state = copy_dialog(app)
-        choice = cast(EditionPicker, cast(list[Item], state["rows"])[0]["choice"])
-        choice.current(1)
-        choice.event_generate("<<ComboboxSelected>>")
+        choose_edition(app, 0, 1)
         label = "Retirer de l’impression…"
         with patch.object(gui.simpledialog, "askinteger", return_value=None):
             finish_dialog(state, label)
@@ -675,8 +670,8 @@ def test_compact_row_updates_edition_and_mana_and_removes_all_copies() -> None:
         assert "tile" not in item
 
 
-@pytest.mark.parametrize("menu_open", [False, True])
-def test_apply_next_shortcut_with_focus_inside_edition_picker(menu_open: bool) -> None:
+@pytest.mark.parametrize("keyboard", [False, True])
+def test_apply_next_shortcut_with_focus_inside_edition_list(keyboard: bool) -> None:
     cards = _virtual_items(2)
     first = cards[0]
     selected = cast(Item, first["selected"])
@@ -684,22 +679,15 @@ def test_apply_next_shortcut_with_focus_inside_edition_picker(menu_open: bool) -
     with preview(cards) as app:
         open_editions(first)
         state = copy_dialog(app)
-        row = cast(list[Item], state["rows"])[0]
-        picker = cast(EditionPicker, row["choice"])
-        picker.current(1)
-        picker.event_generate("<<ComboboxSelected>>")
-        picker.focus_force()
+        gallery = cast(EditionGallery, state["gallery"])
+        gallery.canvas.focus_force()
         app.root.update()
-        if menu_open:
-            picker.post()
-            app.root.update()
-            assert picker.menu is not None
-            picker.canvas.focus_force()
-            picker.canvas.event_generate("<Down>")
-            picker.canvas.event_generate("<Control-Return>")
+        assert gallery.focus_get() == gallery.canvas
+        if keyboard:
+            gallery.canvas.event_generate("<Right>")
         else:
-            assert picker.focus_get() == picker
-            picker.event_generate("<Control-Return>")
+            gallery.choose(1)
+        gallery.canvas.event_generate("<Control-Return>")
         assert copy_dialog(app)["item"] is cards[1]
         assert first["copy_printing_ids"] == ["alternate"]
 

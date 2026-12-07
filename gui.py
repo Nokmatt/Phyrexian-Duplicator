@@ -37,8 +37,18 @@ from PIL import Image, ImageDraw, ImageTk
 from platformdirs import user_data_path, user_downloads_path
 
 import generator
+from edition_gallery import EditionGallery, GalleryEntry
 from edition_picker import EditionPicker, EditionRow, hover_preview_position, monitor_work_area
 from src.app import deck_session, windows_shell
+from src.app.core.edition_gallery import (
+    DIALOG_MIN_SIZE,
+    LEFT_PANE_SHARE,
+    candidate_capsule_style,
+    clamp_sash,
+    dialog_size,
+    dpi_capsule_style,
+    stack_faces,
+)
 from src.app.core.mana_cost import mana_symbols
 from src.app.infra import cache_cleanup
 
@@ -73,7 +83,13 @@ PREVIEW_LIST_MIN_WIDTH = 330
 LIST_THUMBNAIL_DIVISOR = 8
 LIST_HOVER_DELAY_MS = 150
 PREVIEW_HOVER_ZOOM = 3
-EDITION_HOVER_CACHE_SIZE = 48
+# Hover previews of the edition menus and thumbnails of the edition window.
+EDITION_HOVER_CACHE_SIZE = 96
+# Edition window: redraw delays, hover previews kept, copy tabs per row.
+COPY_IMAGE_RESIZE_DELAY_MS = 100
+COPY_HOVER_DELAY_MS = 90
+COPY_HOVER_CACHE_SIZE = 12
+COPY_SEGMENTS_PER_ROW = 6
 PREVIEW_CARD_MIN_WIDTH = 239
 PREVIEW_DENSE_CARD_MIN_WIDTH = 233
 def safe_pdf_name(value: str, default: str) -> str:
@@ -128,11 +144,16 @@ def pdf_path_from_log(line: str) -> Path | None:
     return Path(value) if value else None
 
 
+def printing_is_scryfall(card: dict) -> bool:
+    """Whether the printing's image comes from Scryfall rather than Gatherer."""
+    image_urls = card.get("image_uris") or {}
+    return bool(card.get("scryfall_uri")
+                or any("scryfall.io" in str(uri) for uri in image_urls.values()))
+
+
 def candidate_label(card: dict) -> str:
     lang = {"fr": "FR", "en": "EN"}.get(card.get("lang"), card.get("lang", "").upper())
-    image_urls = card.get("image_uris") or {}
-    is_scryfall = bool(card.get("scryfall_uri") or any("scryfall.io" in str(uri) for uri in image_urls.values()))
-    quality = "image Scryfall" if is_scryfall else "image Gatherer"
+    quality = "image Scryfall" if printing_is_scryfall(card) else "image Gatherer"
     fallback = {
         "large": " · JPEG large de secours", "normal": " · JPEG normal de secours",
         "mixed": " · JPEG large et normal de secours",
@@ -769,28 +790,55 @@ def list_hover_bounds(
 
 
 def render_popup_image(
-    paths: Path | tuple[Path, ...], bounds: tuple[int, int]
+    paths: Path | tuple[Path, ...], bounds: tuple[int, int],
+    *, stacked: bool = False, upscale: bool = True,
 ) -> Image.Image:
-    """Fit the face images, side by side, into the requested on-screen bounds."""
+    """Fit the face images, side by side or stacked, into the on-screen bounds.
+
+    Without ``upscale`` the image is never enlarged beyond its source resolution.
+    """
     faces: list[Image.Image] = []
     for path in (paths,) if isinstance(paths, Path) else paths:
         with Image.open(path) as source:
             faces.append(preview_rgb(source).convert("RGBA"))
-    height = min(face.height for face in faces)
-    faces = [
-        face if face.height == height else face.resize(
-            (max(1, round(face.width * height / face.height)), height), Image.Resampling.LANCZOS
+    if stacked:
+        width = min(face.width for face in faces)
+        faces = [
+            face if face.width == width else face.resize(
+                (width, max(1, round(face.height * width / face.width))),
+                Image.Resampling.LANCZOS,
+            )
+            for face in faces
+        ]
+        gap = round(width * FACE_GAP_RATIO) if len(faces) > 1 else 0
+        image = Image.new(
+            "RGBA", (width, sum(face.height for face in faces) + gap * (len(faces) - 1))
         )
-        for face in faces
-    ]
-    gap = round(height * FACE_GAP_RATIO) if len(faces) > 1 else 0
-    # A transparent gap blends with the light or dark theme behind the preview.
-    image = Image.new("RGBA", (sum(face.width for face in faces) + gap * (len(faces) - 1), height))
-    left = 0
-    for face in faces:
-        image.paste(face, (left, 0))
-        left += face.width + gap
+        offset = 0
+        for face in faces:
+            image.paste(face, (0, offset))
+            offset += face.height + gap
+    else:
+        height = min(face.height for face in faces)
+        faces = [
+            face if face.height == height else face.resize(
+                (max(1, round(face.width * height / face.height)), height),
+                Image.Resampling.LANCZOS,
+            )
+            for face in faces
+        ]
+        gap = round(height * FACE_GAP_RATIO) if len(faces) > 1 else 0
+        # A transparent gap blends with the light or dark theme behind the preview.
+        image = Image.new(
+            "RGBA", (sum(face.width for face in faces) + gap * (len(faces) - 1), height)
+        )
+        offset = 0
+        for face in faces:
+            image.paste(face, (offset, 0))
+            offset += face.width + gap
     scale = min(bounds[0] / image.width, bounds[1] / image.height)
+    if not upscale:
+        scale = min(scale, 1.0)
     size = tuple(max(1, round(dimension * scale)) for dimension in image.size)
     image = image.resize(size, Image.Resampling.LANCZOS)
     if len(faces) == 1:
@@ -799,20 +847,58 @@ def render_popup_image(
 
 
 def render_copy_popup_thumbnail(
-    paths: Path | tuple[Path, ...], bounds: tuple[int, int]
+    paths: Path | tuple[Path, ...], bounds: tuple[int, int], stacked: bool = False,
 ) -> bytes:
+    """PNG of the edition window's large image, never enlarged past the source."""
     buffer = io.BytesIO()
-    with render_popup_image(paths, bounds) as image:
+    with render_popup_image(paths, bounds, stacked=stacked, upscale=False) as image:
         image.save(buffer, format="PNG", optimize=False, compress_level=1)
     return buffer.getvalue()
 
 
 @lru_cache(maxsize=32)
 def _cached_copy_thumbnail(
-    files: tuple[tuple[Path, int, int], ...], bounds: tuple[int, int],
+    files: tuple[tuple[Path, int, int], ...], bounds: tuple[int, int], stacked: bool = False,
 ) -> bytes:
     """Reuse the same preview for copies with identical sources, sizes and file stamps."""
-    return render_copy_popup_thumbnail(tuple(path for path, _, _ in files), bounds)
+    return render_copy_popup_thumbnail(tuple(path for path, _, _ in files), bounds, stacked)
+
+
+def thumbnail_faces(card: dict, width: int) -> tuple[tuple[str, str], ...]:
+    """Per face: the preview already used elsewhere, and a reduced Scryfall image.
+
+    A worker reuses the preview when it is on disk; otherwise it downloads the
+    official reduced size (``small``, 146 px wide, or ``normal``) rather than
+    the full print image.
+    """
+    reduced = "small" if width <= 146 else "normal"
+    faces = []
+    for face, uris in enumerate(generator.image_candidates(card)):
+        if not (uri := preview_uri(card, face)):
+            continue
+        smaller = str(uris.get(reduced) or uris.get("normal") or "")
+        faces.append((uri, smaller if "scryfall.io" in smaller else uri))
+    return tuple(faces)
+
+
+class CopyChoice:
+    """Printing chosen for one copy in the edition window, by candidate index."""
+
+    def __init__(self, indices: Callable[[], list[int]], index: int) -> None:
+        self._indices = indices
+        self._index = index
+
+    def current(self, index: int | None = None) -> int:
+        if index is not None:
+            self._index = index
+        return self._index
+
+    def neighbor(self, delta: int) -> int | None:
+        """Previous or next printing the filters offer, or None at either end."""
+        indices = self._indices()
+        if delta < 0:
+            return next((i for i in reversed(indices) if i < self._index), None)
+        return next((i for i in indices if i > self._index), None)
 
 
 class PreviewJob(NamedTuple):
@@ -985,6 +1071,7 @@ class DeckPrintApp:
         self.pending_preparation = None
         self.resume_items = None
         self.copy_popup_sizes = {}
+        self.copy_popup_ratios: dict[bool, float] = {}
         self.output_dir = tk.StringVar(value=str(user_downloads_path()))
         self.include_tokens = tk.BooleanVar(value=True)
         self.language_fr = tk.BooleanVar(value=True)
@@ -2765,7 +2852,6 @@ class DeckPrintApp:
     def _edition_menu_opened(self, choice: EditionPicker, kind: str, index: int):
         self._hide_list_zoom()
         self.open_variant_choice = choice
-        self._hide_copy_zoom()
         self._schedule_variant_scan(kind, index)
 
     def _schedule_variant_scan(self, kind: str, index: int) -> None:
@@ -3132,12 +3218,13 @@ class DeckPrintApp:
 
     def _center_dialog(
         self, dialog: tk.Toplevel, size: tuple[int, int] | None = None,
+        work: tuple[int, int, int, int] | None = None,
     ) -> tuple[int, int]:
         """Place a dialog in the work area of the main window's monitor."""
         if size is None:
             dialog.update_idletasks()
             size = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
-        left, top, right, bottom = monitor_work_area(self.root)
+        left, top, right, bottom = work or monitor_work_area(self.root)
         width = min(size[0], max(1, right - left - 24))
         height = min(size[1], max(1, bottom - top - 40))
         x = left + (right - left - width) // 2
@@ -4249,26 +4336,28 @@ class DeckPrintApp:
         item["rendered_rect"] = rect
         self._bind_preview_tile(tile, state, kind, item, grid_index, window_id)
 
-    def _add_edition_filters(self, bar):
+    def _add_edition_filters(self, bar, languages_bar=None):
+        """Edition filters; the languages go on their own line when a bar is given."""
         def changed():
-            if state := self.copy_popup_state:
-                indices = self._extension_indices(state["item"], state["extension"])
-                for row in state["rows"]:
-                    self._update_copy_edition_arrows(row, indices)
+            if self.copy_popup_state:
+                self._refresh_copy_gallery()
 
         for label, variable in zip(
             ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
         ):
             ttk.Checkbutton(bar, text=label, variable=variable, command=changed).pack(side="left")
-        ttk.Label(bar, text="Langues des éditions").pack(side="left", padx=(12, 4))
+        languages = bar if languages_bar is None else languages_bar
+        ttk.Label(languages, text="Langues des éditions").pack(
+            side="left", padx=(12 if languages_bar is None else 0, 4)
+        )
         for language, variable in self.edition_languages.items():
             ttk.Checkbutton(
-                bar, text=language.upper(), variable=variable, command=changed,
+                languages, text=language.upper(), variable=variable, command=changed,
             ).pack(side="left")
 
-    def _extension_picker(self, parent, on_select):
-        ttk.Label(parent, text="Extension").pack(side="left", padx=(12, 4))
-        picker = ttk.Combobox(parent, state="readonly", width=25,
+    def _extension_picker(self, parent, on_select, *, label_padding=12, width=25):
+        ttk.Label(parent, text="Extension").pack(side="left", padx=(label_padding, 4))
+        picker = ttk.Combobox(parent, state="readonly", width=width,
                               values=("Toutes les extensions",))
         picker.current(0)
         picker.pack(side="left")
@@ -4346,7 +4435,7 @@ class DeckPrintApp:
             if allowed and choice.current() not in allowed:
                 choice.current(allowed[0])
                 self._queue_copy_popup_preview(index)
-            self._update_copy_edition_arrows(row, indices)
+        self._refresh_copy_gallery(state, reset=True)
 
     def _randomize_copy_editions(self):
         state = self.copy_popup_state
@@ -5010,18 +5099,6 @@ class DeckPrintApp:
             else "disabled"
         )
 
-    def _schedule_single_preview(self):
-        state = self.copy_popup_state
-        if not state or not state["single"]:
-            return
-        if state.get("resize_job"):
-            self.root.after_cancel(state["resize_job"])
-        def resize():
-            state["resize_job"] = None
-            if self.copy_popup_state is state:
-                self._queue_copy_popup_preview(0)
-        state["resize_job"] = self.root.after(80, resize)
-
     def _copy_popup_indices(self) -> list[int]:
         """Candidate indices the open edition window offers with its filters."""
         state = self.copy_popup_state
@@ -5047,155 +5124,347 @@ class DeckPrintApp:
             choice.current(destination)
             self._queue_copy_popup_preview(row_index)
 
-    def _update_copy_edition_arrows(self, row: dict, indices: list[int] | None = None) -> None:
+    def _step_active_copy_edition(self, delta: int) -> None:
+        state = self.copy_popup_state
+        if state is not None:
+            self._step_copy_popup_edition(state["active_copy"], delta)
+
+    def _update_copy_edition_arrows(self, indices: list[int] | None = None) -> None:
+        """Enable « Édition précédente/suivante » for the copy being edited."""
+        state = self.copy_popup_state
+        if state is None:
+            return
         if indices is None:
-            state = self.copy_popup_state
             indices = self._extension_indices(state["item"], state["extension"])
-        current = row["choice"].current()
+        current = state["rows"][state["active_copy"]]["choice"].current()
         for button, enabled in (
-            (row["previous_edition"], bool(indices and indices[0] < current)),
-            (row["next_edition"], bool(indices and indices[-1] > current)),
+            (state["previous_edition"], bool(indices and indices[0] < current)),
+            (state["next_edition"], bool(indices and indices[-1] > current)),
         ):
-            state = "normal" if enabled else "disabled"
-            if button.cget("state") != state:
-                button.configure(state=state)
+            wanted = "normal" if enabled else "disabled"
+            if button.cget("state") != wanted:
+                button.configure(state=wanted)
+
+    def _copy_image_bounds(self, state: dict) -> tuple[int, int]:
+        label = state["image"]
+        return label.winfo_width() - 8, label.winfo_height() - 8
 
     def _queue_copy_popup_preview(self, row_index: int, purpose: str = "preview"):
+        """Record a copy's choice; render the large image of the copy being edited."""
         state = self.copy_popup_state
-        if not state or row_index >= len(state["rows"]):
+        if not state or not 0 <= row_index < len(state["rows"]):
             return
         row = state["rows"][row_index]
-        preview = row["preview"]
         index = row["choice"].current()
         cards = state["item"]["candidates"]
         card = cards[index] if 0 <= index < len(cards) else {}
         printing_id = str(card.get("id") or "")
+        active = row_index == state["active_copy"]
         if row.get("selected_id") != printing_id:
-            self._hide_copy_zoom()
             row["selected_id"] = printing_id
-            self._update_copy_edition_arrows(row)
-            if row_index == 0:
-                self._refresh_copy_popup_details(state["item"])
             row.pop("render_key", None)
-            if row.get("detail_ticket"):
-                row["detail_ticket"].set()
-        uris = card_face_uris(card)
-        if purpose == "detail":
-            canvas = state["detail_canvas"]
-            bounds = (canvas.winfo_width() - 16, canvas.winfo_height() - 16)
-        elif purpose == "zoom":
-            photo = row.get("photo")
-            if not photo:
-                return
-            bounds = (photo.width() * PREVIEW_HOVER_ZOOM, photo.height() * PREVIEW_HOVER_ZOOM)
-        elif state["single"]:
-            bounds = (preview.winfo_width() - 4, preview.winfo_height() - 4)
-        else:
-            # Rows size one card; a double-faced printing gets room for both faces.
-            bounds = faces_bounds(row["bounds"], max(1, len(uris)))
-            row["panel"].configure(width=bounds[0] + 4)
-        key = (printing_id, uris, bounds)
-        if purpose == "preview" and row.get("render_key") == key:
+            self._label_copy_segment(state, row_index)
+            if active:
+                # The click already shows this printing: no hover image to restore.
+                self._end_copy_hover(state, restore=False)
+                state["gallery"].select(index)
+                self._update_copy_edition_arrows()
+                self._refresh_copy_popup_details(state["item"])
+        if not active:
             return
-        slot = purpose + "_ticket"
-        if row.get(slot):
-            row[slot].set()
+        label = state["image"]
+        uris = card_face_uris(card)
+        bounds = self._copy_image_bounds(state)
+        stacked = stack_faces(bounds, len(uris))
+        key = (printing_id, uris, bounds, stacked)
+        if row.get("render_key") == key and row.get("photo") is not None:
+            if state.get("hover_index") is None:
+                label.configure(image=row["photo"], text="")
+            return
+        if row.get("preview_ticket"):
+            row["preview_ticket"].set()
         if not uris:
-            preview.configure(image="", text="Aucun visuel disponible")
+            row["photo"] = None
+            row["render_key"] = key
+            label.configure(image="", text="Aucun visuel disponible")
             return
         if min(bounds) < 1:
             return
-        if purpose == "preview":
-            row["render_key"] = key
-        ticket = row[slot] = threading.Event()
-        paths = tuple(
-            PREVIEW_DIR / f"{hashlib.sha256(uri.encode('utf-8')).hexdigest()}.img" for uri in uris
-        )
+        # The previous image stays on screen until the new one is ready.
+        row["render_key"] = key
+        ticket = row["preview_ticket"] = threading.Event()
+        paths = tuple(generator.preview_image_path(PREVIEW_DIR, uri) for uri in uris)
         self.preview_jobs.put(("copy_popup_image", state["generation"], row_index, purpose,
-                               ticket, uris, paths, bounds))
+                               ticket, uris, paths, bounds, stacked))
 
-    def _show_copy_detail(self, index: int) -> None:
-        state = self.copy_popup_state
-        if not state:
-            return
-        self._hide_copy_zoom()
-        if "detail_canvas" not in state:
-            panel = ttk.Frame(state["body"])
-            panel.pack(side="right", fill="both", expand=True)
-            window = state["window"]
-            self._center_dialog(window, (window.winfo_width() + 520, window.winfo_height()))
-            canvas = tk.Canvas(
-                panel,
-                width=320,
-                height=1,
-                highlightthickness=0,
-                background=self.ui_colors["surface"],
-            )
-            canvas.pack(fill="both", expand=True)
-            state["detail_canvas"] = canvas
-            state["detail_image"] = canvas.create_image(0, 0)
-            canvas.bind("<Configure>", lambda event: self._resize_copy_detail(event, state))
-        state["detail_index"] = index
-        canvas = state["detail_canvas"]
-        canvas.itemconfigure(state["detail_image"], image="")
-        state.pop("detail_photo", None)
-        self._queue_copy_popup_preview(index, "detail")
-
-    def _resize_copy_detail(self, event, state: dict) -> None:
+    def _schedule_copy_image(self, state: dict) -> None:
+        """Redraw the large image once the pane has stopped changing size."""
         if self.copy_popup_state is not state:
             return
-        canvas = state["detail_canvas"]
-        canvas.coords(state["detail_image"], event.width / 2, event.height / 2)
-        if state.get("detail_resize_job"):
-            self.root.after_cancel(state["detail_resize_job"])
+        if state.get("resize_job"):
+            self.root.after_cancel(state["resize_job"])
 
         def resize():
-            state.pop("detail_resize_job", None)
+            state["resize_job"] = None
             if self.copy_popup_state is state:
-                self._queue_copy_popup_preview(state["detail_index"], "detail")
+                self._queue_copy_popup_preview(state["active_copy"])
+                if state.get("hover_index") is not None:
+                    self._queue_copy_hover(state["hover_index"])
 
-        state["detail_resize_job"] = self.root.after(80, resize)
+        state["resize_job"] = self.root.after(COPY_IMAGE_RESIZE_DELAY_MS, resize)
 
-    def _schedule_copy_resize(self, event, state: dict) -> None:
-        if event.widget is state["window"]:
-            if state.get("resize_job"):
-                self.root.after_cancel(state["resize_job"])
-            state["resize_job"] = self.root.after(100, self._resize_copy_rows, state)
+    def _hover_copy_edition(self, index: int | None) -> None:
+        """Preview the hovered printing in the card pane; leaving restores the choice."""
+        state = self.copy_popup_state
+        if state is None:
+            return
+        if state.get("hover_job"):
+            self.root.after_cancel(state["hover_job"])
+            state["hover_job"] = None
+        current = state["rows"][state["active_copy"]]["choice"].current()
+        if index is None or index == current:
+            self._end_copy_hover(state)
+            return
 
-    def _resize_copy_rows(self, state: dict) -> None:
+        def show():
+            state["hover_job"] = None
+            if self.copy_popup_state is state:
+                self._queue_copy_hover(index)
+
+        state["hover_job"] = self.root.after(COPY_HOVER_DELAY_MS, show)
+
+    def _queue_copy_hover(self, index: int) -> None:
+        state = self.copy_popup_state
+        if state is None:
+            return
+        state["hover_index"] = index
+        row_index = state["active_copy"]
+        row = state["rows"][row_index]
+        if row.get("hover_ticket"):
+            row["hover_ticket"].set()
+        label = state["image"]
+        card = state["item"]["candidates"][index]
+        uris = card_face_uris(card)
+        if not uris:
+            label.configure(image="", text="Aucun visuel disponible")
+            return
+        bounds = self._copy_image_bounds(state)
+        if min(bounds) < 1:
+            return
+        stacked = stack_faces(bounds, len(uris))
+        key = state["hover_key"] = (uris, bounds, stacked)
+        cache = state["hover_cache"]
+        if (thumbnail := cache.get(key)) is not None:
+            cache.move_to_end(key)
+            state["hover_photo"] = ImageTk.PhotoImage(data=thumbnail, master=label)
+            label.configure(image=state["hover_photo"], text="")
+            return
+        ticket = row["hover_ticket"] = threading.Event()
+        paths = tuple(generator.preview_image_path(PREVIEW_DIR, uri) for uri in uris)
+        self.preview_jobs.put(("copy_popup_image", state["generation"], row_index, "hover",
+                               ticket, uris, paths, bounds, stacked))
+
+    def _end_copy_hover(self, state: dict, *, restore: bool = True) -> None:
+        if state.get("hover_job"):
+            self.root.after_cancel(state["hover_job"])
+            state["hover_job"] = None
+        if state.get("hover_index") is None:
+            return
+        state["hover_index"] = None
+        state.pop("hover_photo", None)
+        for row in state["rows"]:
+            if row.get("hover_ticket"):
+                row.pop("hover_ticket").set()
+        if restore:
+            photo = state["rows"][state["active_copy"]].get("photo")
+            if photo is not None:
+                state["image"].configure(image=photo, text="")
+
+    def _activate_copy(self, copy_index: int) -> None:
+        """Edit another copy: the list and the large image follow it."""
+        state = self.copy_popup_state
+        if state is None or not 0 <= copy_index < len(state["rows"]):
+            return
+        if state["copy_variable"].get() != copy_index:
+            state["copy_variable"].set(copy_index)
+        if state["active_copy"] == copy_index:
+            return
+        self._end_copy_hover(state, restore=False)
+        previous = state["rows"][state["active_copy"]]
+        if previous.get("preview_ticket"):
+            previous.pop("preview_ticket").set()
+            previous.pop("render_key", None)
+        state["active_copy"] = copy_index
+        state["gallery"].select(state["rows"][copy_index]["choice"].current())
+        self._update_copy_edition_arrows()
+        self._queue_copy_popup_preview(copy_index)
+
+    def _label_copy_segment(self, state: dict, row_index: int) -> None:
+        segments = state.get("copy_segments")
+        if not segments:
+            return
+        cards = state["item"]["candidates"]
+        index = state["rows"][row_index]["choice"].current()
+        code = str(cards[index].get("set") or "").upper() if 0 <= index < len(cards) else ""
+        label = f"Exemplaire {row_index + 1}"
+        segments[row_index].configure(text=f"{label} · {code}" if code else label)
+
+    def _gallery_entries(self, item: dict, indices: list[int]) -> list[GalleryEntry]:
+        cards = item.get("candidates", [])
+        dpis = item.get("candidate_dpis", {})
+        errors = item.get("candidate_dpi_errors", set())
+        entries = []
+        for index in indices:
+            card = cards[index]
+            code = str(card.get("set") or "").upper()
+            name = str(card.get("set_name") or code or "Édition sans nom")
+            language = str(card.get("lang") or "").upper()
+            scryfall = printing_is_scryfall(card)
+            fallback = {"large": " · JPEG large", "normal": " · JPEG normal",
+                        "mixed": " · JPEG"}.get(card.get("image_format"), "")
+            entries.append(GalleryEntry(
+                index,
+                f"{name} ({code})" if code else name,
+                f"#{card.get('collector_number', '?')} · {language}",
+                ("Scryfall" if scryfall else "Gatherer") + fallback,
+                scryfall,
+                candidate_capsule_style(index, dpis, errors, generator.LOW_RESOLUTION_DPI),
+            ))
+        return entries
+
+    def _refresh_copy_gallery(self, state: dict | None = None, *, reset: bool = False) -> None:
+        """Show the printings the filters keep, with their current resolution."""
+        state = state or self.copy_popup_state
+        if state is None or self.copy_popup_state is not state:
+            return
+        item = state["item"]
+        indices = self._extension_indices(item, state["extension"])
+        entries = self._gallery_entries(item, indices)
+        gallery = state["gallery"]
+        selected = state["rows"][state["active_copy"]]["choice"].current()
+        if reset:
+            gallery.set_entries(entries, selected)
+        else:
+            gallery.update_entries(entries)
+        count_text = (
+            "Aucune édition" if not indices
+            else "1 édition" if len(indices) == 1 else f"{len(indices)} éditions"
+        )
+        state["count"].configure(text=count_text)
+        self._update_copy_edition_arrows(indices)
+
+    def _request_gallery_thumbnails(self, order: list[int], bounds: tuple[int, int]) -> None:
+        """Load the thumbnails the list shows, cancelling those scrolled away."""
+        state = self.copy_popup_state
+        if state is None:
+            return
+        state["gallery_visible"] = tuple(order)
+        gallery = state["gallery"]
+        tickets = state["thumb_tickets"]
+        wanted = set(order)
+        for index, (key, ticket) in list(tickets.items()):
+            if index not in wanted or key[1] != bounds:
+                ticket.set()
+                del tickets[index]
+        cards = state["item"]["candidates"]
+        for index in order:
+            if index in tickets or gallery.photos.get(index) is not None:
+                continue
+            faces = thumbnail_faces(cards[index], bounds[0])
+            if not faces:
+                gallery.set_thumbnail(index, None)
+                continue
+            key = faces, bounds
+            if (cached := self.edition_hover_thumbnails.get(key)) is not None:
+                self.edition_hover_thumbnails.move_to_end(key)
+                gallery.set_thumbnail(index, ImageTk.PhotoImage(cached, master=gallery))
+                continue
+            ticket = threading.Event()
+            tickets[index] = key, ticket
+            # Behind the large image and the visible tiles; the four workers bound the load.
+            self.preview_jobs.put(
+                ("gallery_thumbnail", state["generation"], ticket, index, faces, bounds),
+                priority=1,
+            )
+
+    def _gallery_thumbnail_ready(
+        self, generation: object, ticket: threading.Event, index: int,
+        faces: tuple[tuple[str, str], ...], bounds: tuple[int, int],
+        thumbnail: Image.Image | None, error: str = "",
+    ) -> None:
+        if thumbnail is not None:
+            self.edition_hover_thumbnails[(faces, bounds)] = thumbnail
+            while len(self.edition_hover_thumbnails) > EDITION_HOVER_CACHE_SIZE:
+                self.edition_hover_thumbnails.popitem(last=False)
+        state = self.copy_popup_state
+        if state is None or state["generation"] is not generation:
+            return
+        entry = state["thumb_tickets"].get(index)
+        if entry is None or entry[1] is not ticket or ticket.is_set():
+            return
+        del state["thumb_tickets"][index]
+        gallery = state["gallery"]
+        gallery.set_thumbnail(
+            index, None if thumbnail is None else ImageTk.PhotoImage(thumbnail, master=gallery)
+        )
+
+    def _clamp_copy_sash(self, state: dict) -> None:
+        """After a drag, keep both panes usable and remember the new proportion."""
+        panes = state["panes"]
+        width = panes.winfo_width()
+        if width > 1:
+            position = panes.sashpos(0)
+            clamped = clamp_sash(position, width)
+            if clamped != position:
+                panes.sashpos(0, clamped)
+            state["sash_ratio"] = clamped / width
+
+    def _place_copy_sash(self, state: dict) -> None:
         if self.copy_popup_state is not state:
             return
-        window = state["window"]
-        width = max(72, min(window.winfo_width() // 8, window.winfo_height() // 6))
-        height = round(width * 1.4)
-        for i, row in enumerate(state["rows"]):
-            if row["bounds"] != (width, height):
-                row["bounds"] = width, height
-                panel = row["panel"]
-                panel.configure(height=height + row["navigation"].winfo_reqheight() + 8)
-                self._queue_copy_popup_preview(i)
+        panes = state["panes"]
+        width = panes.winfo_width()
+        if width > 1:
+            position = clamp_sash(round(width * state["sash_ratio"]), width)
+            if panes.sashpos(0) != position:
+                panes.sashpos(0, position)
 
-    def _start_copy_zoom(self, index: int):
-        self._hide_copy_zoom()
-        state = self.copy_popup_state
-        if state and self.hover_zoom_enabled.get() and not state["single"] and not self.open_variant_choice:
-            state["hover_index"] = index
-            self._queue_copy_popup_preview(index, "zoom")
-
-    def _hide_copy_zoom(self):
-        state = self.copy_popup_state
-        if not state:
+    def _layout_copy_footer(self, state: dict) -> None:
+        """One row when everything fits, otherwise the actions wrap under the navigation."""
+        if "footer_end" not in state:
             return
-        index = state.pop("hover_index", None)
-        if index is not None:
-            ticket = state["rows"][index].pop("zoom_ticket", None)
-            if ticket:
-                ticket.set()
-        window = state.pop("zoom_window", None)
-        if window:
-            window.destroy()
-        state.pop("zoom_photo", None)
+        footer, start, end = state["footer"], state["footer_start"], state["footer_end"]
+        fits = start.winfo_reqwidth() + end.winfo_reqwidth() + 24 <= footer.winfo_width()
+        place = (0, 2) if fits else (1, 0)
+        if state.get("footer_place") != place:
+            state["footer_place"] = place
+            row, column = place
+            end.grid(row=row, column=column, columnspan=3 if column == 0 else 1,
+                     sticky="e", pady=(0 if fits else 6, 0))
 
+    def _copy_popup_key(self, event) -> str | None:
+        """Enter applies, unless the focus is on a button (Enter then presses it)."""
+        widget = event.widget
+        if isinstance(widget, ttk.Button):
+            widget.invoke()
+        else:
+            self._close_copy_popup(True)
+        return "break"
+
+    def _copy_popup_wheel(self, event) -> str | None:
+        state = self.copy_popup_state
+        if state is None:
+            return None
+        window = state["window"]
+        # The native face and extension menus own the wheel while they are open.
+        grab = window.tk.call("grab", "current", str(window))
+        if grab and window.tk.call("winfo", "class", grab) == "ComboboxPopdown":
+            return None
+        pointed = window.winfo_containing(event.x_root, event.y_root)
+        pane = str(state["list_pane"])
+        if pointed is not None and (str(pointed) + ".").startswith(pane + "."):
+            return state["gallery"].scroll(event)
+        return None
 
     def _adjacent_visible_edition_item(self, current: dict, *, previous=False) -> dict | None:
         sections = self.preview_layout_sections
@@ -5220,11 +5489,13 @@ class DeckPrintApp:
         state["apply_previous"].configure(state="normal" if previous else "disabled")
         printing = state["apply_print"]
         if following is None:
-            printing.grid()
+            printing.pack(side="left", padx=(6, 0), after=state["apply_next"])
             printing.state(["disabled"] if self.continue_button.instate(["disabled"])
                            else ["!disabled"])
         else:
-            printing.grid_remove()
+            printing.pack_forget()
+        if "footer" in state:
+            self._layout_copy_footer(state)
 
     def _apply_copy_and_next(self, _event=None) -> str:
         return self._apply_copy_and_move()
@@ -5281,35 +5552,69 @@ class DeckPrintApp:
             item.get("copy_printing_ids", []),
             (item.get("selected") or {}).get("id"), quantity,
         )
+        single = quantity == 1
         popup = tk.Toplevel(self.root)
         popup_title = (
-            f"Choisir l’édition — {item['name']}" if quantity == 1
+            f"Choisir l’édition — {item['name']}" if single
             else f"Éditions par exemplaire — {item['name']}"
         )
         popup.title(popup_title)
         popup.transient(self.root)
-        size = self.copy_popup_sizes.get(quantity == 1, (860, 700))
-        width, height = self._center_dialog(popup, size)
-        popup.minsize(min(640, width), min(420, height))
+        work = monitor_work_area(self.root)
+        left, top, right, bottom = work
+        # About 80 % of the main window, kept inside the work area by _center_dialog.
+        size = dialog_size(
+            (self.root.winfo_width(), self.root.winfo_height()),
+            (right - left - 24, bottom - top - 40),
+            self.copy_popup_sizes.get(single),
+        )
+        width, height = self._center_dialog(popup, size, work)
+        popup.minsize(min(DIALOG_MIN_SIZE[0], width), min(DIALOG_MIN_SIZE[1], height))
         outer = ttk.Frame(popup, padding=10)
         outer.pack(fill="both", expand=True)
-        filters = ttk.Frame(outer)
-        filters.pack(anchor="w", pady=(0, 6))
-        self._add_edition_filters(filters)
-        extension_bar = ttk.Frame(outer)
-        extension_bar.pack(anchor="w", pady=(0, 6))
-        extension = self._extension_picker(extension_bar, self._apply_popup_extension)
-        extension.set(self.extension_picker.get())
-        self._populate_extensions(extension, (item,))
-        ttk.Button(
-            extension_bar, text="Visuel aléatoire" if quantity == 1 else "Visuels aléatoires",
-            command=self._randomize_copy_editions,
-        ).pack(side="left", padx=(8, 0))
-        details = ttk.Frame(outer)
-        details.pack(fill="x", pady=(0, 4))
+        panes = ttk.PanedWindow(outer, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        card_pane = ttk.Frame(panes, padding=(0, 0, 8, 0))
+        list_pane = ttk.Frame(panes, padding=(8, 0, 0, 0))
+        panes.add(card_pane, weight=3)
+        panes.add(list_pane, weight=2)
+
+        # Card pane: copy selector, large image, then the controls of this printing.
+        copy_variable = tk.IntVar(popup, value=0)
+        segments = []
+        if not single:
+            copies_bar = ttk.Frame(card_pane)
+            copies_bar.pack(fill="x", pady=(0, 6))
+            for copy_index in range(quantity):
+                segment = ttk.Radiobutton(
+                    copies_bar, text=f"Exemplaire {copy_index + 1}", value=copy_index,
+                    variable=copy_variable, style="Columns.TRadiobutton",
+                    command=lambda i=copy_index: self._activate_copy(i),
+                )
+                row, column = divmod(copy_index, COPY_SEGMENTS_PER_ROW)
+                segment.grid(row=row, column=column, sticky="ew", padx=(0, 2), pady=(0, 2))
+                segments.append(segment)
+        image = ttk.Label(card_pane, text="Chargement de l’aperçu…", anchor="center")
+        controls = ttk.Frame(card_pane)
+        controls.pack(side="bottom", fill="x", pady=(6, 0))
+        image.pack(fill="both", expand=True)
+        navigation = ttk.Frame(controls)
+        navigation.pack(fill="x")
+        previous_edition = self._icon_button(
+            navigation, "back", text="Édition précédente", style="Quiet.TButton",
+            command=lambda: self._step_active_copy_edition(-1),
+        )
+        previous_edition.pack(side="left", padx=(0, 4))
+        next_edition = self._icon_button(
+            navigation, "next", text="Édition suivante", style="Quiet.TButton",
+            command=lambda: self._step_active_copy_edition(1),
+        )
+        next_edition.pack(side="left", padx=(0, 12))
+        details = ttk.Frame(navigation)
+        details.pack(side="left", fill="x", expand=True)
         face_choice = ttk.Combobox(
             details, values=("Les deux faces", "Face 1 uniquement", "Face 2 uniquement"),
-            width=23, state="readonly",
+            width=20, state="readonly",
         )
         modes = ("both", "face1", "face2")
         mode = item.get("face_mode", "both")
@@ -5318,170 +5623,133 @@ class DeckPrintApp:
             details, text="Chercher sur Scryfall",
             command=lambda: self._search_scryfall(kind, grid_index),
         )
-        details_label = ttk.Label(outer, wraplength=600, justify="left")
-        body = ttk.Frame(outer)
-        body.pack(fill="both", expand=True)
-        content = ttk.Frame(body)
-        content.pack(side="left", fill="both", expand=True)
-        if quantity == 1:
-            rows_frame = content
-        else:
-            ttk.Checkbutton(
-                outer, text=f"Agrandir au survol (×{PREVIEW_HOVER_ZOOM})", variable=self.hover_zoom_enabled,
-                command=self._hide_copy_zoom,
-            ).pack(anchor="w")
-            canvas = tk.Canvas(content, highlightthickness=0)
-            scrollbar = ttk.Scrollbar(content, orient="vertical", command=canvas.yview)
-            canvas.configure(yscrollcommand=scrollbar.set)
-            scrollbar.pack(side="right", fill="y")
-            canvas.pack(side="left", fill="both", expand=True)
-            rows_frame = ttk.Frame(canvas)
-            win = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
-            rows_frame.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-            canvas.bind("<Configure>", lambda event: canvas.itemconfigure(win, width=event.width))
+        details_label = ttk.Label(controls, wraplength=420, justify="left")
+        controls.bind(
+            "<Configure>",
+            lambda event: details_label.configure(wraplength=max(200, event.width - 8)),
+        )
 
-            def popup_scroll(event):
-                if isinstance(self.open_variant_choice, EditionPicker):
-                    return self.open_variant_choice.scroll_menu(event)
-                # The native face selector owns the wheel while its menu is open.
-                grab = popup.tk.call("grab", "current", str(popup))
-                if grab and popup.tk.call("winfo", "class", grab) == "ComboboxPopdown":
-                    return None
-                self._hide_copy_zoom()
-                steps = -1 if event.num == 4 or event.delta > 0 else 1
-                canvas.yview_scroll(steps, "units")
-                return "break"
+        # List pane: compact filters, the number of printings, then the gallery.
+        filters = ttk.Frame(list_pane)
+        filters.pack(fill="x")
+        flags = ttk.Frame(filters)
+        flags.pack(anchor="w")
+        languages = ttk.Frame(filters)
+        languages.pack(anchor="w", pady=(2, 0))
+        self._add_edition_filters(flags, languages)
+        extension_bar = ttk.Frame(filters)
+        extension_bar.pack(anchor="w", fill="x", pady=(4, 0))
+        extension = self._extension_picker(
+            extension_bar, self._apply_popup_extension, label_padding=0, width=22,
+        )
+        extension.set(self.extension_picker.get())
+        self._populate_extensions(extension, (item,))
+        summary = ttk.Frame(list_pane)
+        summary.pack(fill="x", pady=(6, 4))
+        count = ttk.Label(summary, style="Muted.TLabel")
+        count.pack(side="left")
+        ttk.Button(
+            summary, text="Visuel aléatoire" if single else "Visuels aléatoires",
+            command=self._randomize_copy_editions, style="Quiet.TButton",
+        ).pack(side="right")
+        gallery = EditionGallery(
+            list_pane, self.ui_colors,
+            on_select=lambda index: self._select_copy_edition(
+                self.copy_popup_state["active_copy"], index
+            ),
+            on_hover=self._hover_copy_edition,
+            on_visible=self._request_gallery_thumbnails,
+        )
+        gallery.pack(fill="both", expand=True)
 
-            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                popup.bind(sequence, popup_scroll)
+        # Full-width footer: card navigation on the left, the decision on the right.
+        footer = ttk.Frame(outer)
+        footer.pack(side="bottom", before=panes, fill="x", pady=(8, 0))
+        ttk.Separator(outer, orient="horizontal").pack(
+            side="bottom", before=panes, fill="x", pady=(8, 0)
+        )
+        footer.columnconfigure(1, weight=1)
+        footer_start = ttk.Frame(footer)
+        footer_start.grid(row=0, column=0, sticky="w")
+        footer_end = ttk.Frame(footer)
 
         state = {
-            "window": popup, "body": body, "generation": object(), "item": item,
-            "kind": kind, "grid_index": grid_index, "rows": [], "single": quantity == 1,
+            "window": popup, "generation": object(), "item": item,
+            "kind": kind, "grid_index": grid_index, "rows": [], "single": single,
             "extension": extension, "face_choice": face_choice, "details": details,
             "details_label": details_label, "details_link": details_link,
+            "controls": controls, "panes": panes, "card_pane": card_pane,
+            "list_pane": list_pane, "image": image, "gallery": gallery, "count": count,
+            "previous_edition": previous_edition, "next_edition": next_edition,
+            "copy_variable": copy_variable, "copy_segments": segments, "active_copy": 0,
+            "thumb_tickets": {}, "hover_cache": OrderedDict(), "hover_index": None,
+            "footer": footer, "footer_start": footer_start, "footer_end": footer_end,
+            "candidate_ids": tuple(str(card.get("id", "")) for card in candidates),
+            "sash_ratio": self.copy_popup_ratios.get(single, LEFT_PANE_SHARE),
         }
         self.copy_popup_state = state
-        labels = candidate_labels(
-            candidates, item.get("candidate_dpis", {}), item.get("candidate_dpi_errors", set())
-        )
-        indices = self._extension_indices(item, extension)
         by_id = {str(card.get("id", "")): index for index, card in enumerate(candidates)}
         default_index = by_id.get(str((item.get("selected") or {}).get("id", "")), 0)
         for copy_index in range(quantity):
-            row_frame = ttk.Frame(rows_frame, padding=(4, 6))
-            row_frame.pack(fill="both" if quantity == 1 else "x", expand=quantity == 1)
-            choice = EditionPicker(
-                row_frame, values=labels, width=24, style="Edition.TCombobox", palette=self.ui_colors,
-                rows=lambda: edition_rows(item),
-                indices=lambda: self._extension_indices(item, extension),
-                on_open=lambda picker: self._edition_menu_opened(picker, kind, grid_index),
-                on_close=self._close_variant_popup,
-                on_hover=lambda picker, row: self._edition_menu_hovered(picker, item, row),
-                on_control_enter=self._apply_copy_and_next,
-            )
-            preview_panel = ttk.Frame(row_frame)
-            preview_panel.columnconfigure(0, weight=1)
-            preview_panel.rowconfigure(0, weight=1)
-            preview = ttk.Label(preview_panel, text="Chargement de l’aperçu…", anchor="center")
-            preview.grid(row=0, column=0, sticky="nsew")
-            navigation = ttk.Frame(preview_panel)
-            navigation.grid(row=1, column=0, pady=(4, 0))
-            previous_edition = self._icon_button(
-                navigation, "back", text="Édition précédente", style="Quiet.TButton",
-                command=lambda i=copy_index: self._step_copy_popup_edition(i, -1),
-            )
-            previous_edition.pack(side="left", padx=(0, 4))
-            next_edition = self._icon_button(
-                navigation, "next", text="Édition suivante", style="Quiet.TButton",
-                command=lambda i=copy_index: self._step_copy_popup_edition(i, 1),
-            )
-            next_edition.pack(side="left")
-            if quantity == 1:
-                row_frame.columnconfigure(0, weight=1)
-                row_frame.rowconfigure(1, weight=1)
-                choice.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-                preview_panel.grid(row=1, column=0, sticky="nsew")
-                preview.bind("<Configure>", lambda _: self._schedule_single_preview())
-            else:
-                badge = tk.Canvas(
-                    row_frame,
-                    width=34,
-                    height=34,
-                    highlightthickness=0,
-                    background=self.ui_colors["surface"],
-                )
-                badge.create_oval(
-                    1, 1, 33, 33, outline="", fill=self.ui_colors["accent_soft"]
-                )
-                badge.create_text(
-                    17, 17, text=str(copy_index + 1), fill=self.ui_colors["text"]
-                )
-                badge.grid(row=0, column=0, sticky="w", padx=(0, 8))
-                preview_panel.configure(width=108, height=186)
-                preview_panel.grid_propagate(False)
-                preview_panel.grid(row=0, column=1, padx=(0, 10))
-                choice.grid(row=0, column=2, sticky="ew")
-                row_frame.columnconfigure(2, weight=1)
-                preview.bind("<Enter>", lambda _, i=copy_index: self._start_copy_zoom(i))
-                preview.bind("<Leave>", lambda _: self._hide_copy_zoom())
-            preview.bind("<Button-1>", lambda _, i=copy_index: self._show_copy_detail(i))
             selected_index = by_id.get(ids[copy_index], default_index)
-            choice.current(selected_index)
-            row = {
-                "choice": choice, "preview": preview,
-                "bounds": (104, 146), "panel": preview_panel, "navigation": navigation,
-                "previous_edition": previous_edition, "next_edition": next_edition,
+            state["rows"].append({
+                "choice": CopyChoice(
+                    lambda: self._extension_indices(item, extension), selected_index
+                ),
+                "preview": image,
                 "selected_id": str(candidates[selected_index].get("id", "")),
                 "photo": None,
-            }
-            state["rows"].append(row)
-            self._update_copy_edition_arrows(row, indices)
-            choice.bind("<<ComboboxSelected>>",
-                        lambda _, i=copy_index: self._queue_copy_popup_preview(i))
-            if quantity > 1:
-                ttk.Separator(rows_frame, orient="horizontal").pack(fill="x", padx=4)
-                self._queue_copy_popup_preview(copy_index)
+            })
+            self._label_copy_segment(state, copy_index)
 
-        if quantity > 1:
-            popup.bind("<Configure>", lambda event: self._schedule_copy_resize(event, state))
-
-        buttons = ttk.Frame(outer)
-        # Keep the action groups visible even at the minimum window width.
-        buttons.pack(side="bottom", before=body, fill="x", pady=(8, 0))
-        buttons.columnconfigure(2, weight=1)
-        self._icon_button(
-            buttons, "close", text="Annuler", command=lambda: self._close_copy_popup(False)
-        ).grid(row=1, column=4, sticky="e", padx=(6, 0))
-        self._icon_button(
-            buttons, "check", text="Appliquer", style="Accent.TButton",
-            command=lambda: self._close_copy_popup(True)
-        ).grid(row=1, column=3, sticky="e")
         state["apply_previous"] = self._icon_button(
-            buttons, "back", text="Carte précédente", compound="left", style="Quiet.TButton",
+            footer_start, "back", text="Carte précédente", compound="left", style="Quiet.TButton",
             command=lambda: self._apply_copy_and_move(previous=True),
         )
         state["apply_previous"].action_hint_text = "Appliquer et revenir à la carte précédente"
-        state["apply_previous"].grid(row=0, column=0, sticky="w")
+        state["apply_previous"].pack(side="left")
         self._icon_button(
-            buttons, "remove", text="Retirer de l’impression…",
+            footer_start, "remove", text="Retirer de l’impression…",
             style="TileRemove.TButton", command=self._remove_copy_popup_copies,
-        ).grid(row=1, column=0, sticky="w")
+        ).pack(side="left", padx=(6, 0))
+        self._icon_button(
+            footer_end, "close", text="Annuler", command=lambda: self._close_copy_popup(False)
+        ).pack(side="left")
+        self._icon_button(
+            footer_end, "check", text="Appliquer", style="Accent.TButton",
+            command=lambda: self._close_copy_popup(True)
+        ).pack(side="left", padx=(6, 0))
         state["apply_next"] = self._icon_button(
-            buttons, "next", text="Appliquer et passer à la carte suivante",
-            command=self._apply_copy_and_next, compound="left", style="Quiet.TButton",
+            footer_end, "next", text="Appliquer et passer à la carte suivante",
+            command=self._apply_copy_and_next, compound="left",
         )
-        state["apply_next"].grid(row=0, column=2, sticky="e", padx=(6, 0))
+        state["apply_next"].pack(side="left", padx=(6, 0))
         state["apply_print"] = self._icon_button(
-            buttons, "pdf", text="Passer à l’impression",
-            command=self._apply_copy_and_print, compound="left", style="Quiet.TButton",
+            footer_end, "pdf", text="Passer à l’impression",
+            command=self._apply_copy_and_print, compound="left",
         )
-        state["apply_print"].grid(row=0, column=3, columnspan=2, padx=(6, 0))
         self._update_copy_navigation()
+        footer.bind("<Configure>", lambda _event: self._layout_copy_footer(state))
+        self._layout_copy_footer(state)
+
+        image.bind("<Configure>", lambda _event: self._schedule_copy_image(state))
+        panes.bind("<ButtonRelease-1>", lambda _event: self._clamp_copy_sash(state), add="+")
+        # The panes keep their proportion when the window is resized.
+        panes.bind("<Configure>", lambda _event: self._place_copy_sash(state))
         for sequence in ("<Control-Return>", "<Control-KP_Enter>"):
             popup.bind(sequence, self._apply_copy_and_next)
+        for sequence in ("<Return>", "<KP_Enter>"):
+            popup.bind(sequence, self._copy_popup_key)
+        popup.bind("<Escape>", lambda _event: self._close_copy_popup(False))
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            popup.bind(sequence, self._copy_popup_wheel)
         popup.protocol("WM_DELETE_WINDOW", lambda: self._close_copy_popup(False))
         self._refresh_copy_popup_details(item)
+        popup.update_idletasks()
+        self._place_copy_sash(state)
+        self._refresh_copy_gallery(state, reset=True)
+        self._queue_copy_popup_preview(0)
+        gallery.canvas.focus_set()
         popup.grab_set()
         self._schedule_variant_scan(kind, grid_index)
 
@@ -5489,21 +5757,21 @@ class DeckPrintApp:
         state = self.copy_popup_state
         if state is None:
             return
-        self._hide_copy_zoom()
+        self._end_copy_hover(state, restore=False)
         if state.get("resize_job"):
             self.root.after_cancel(state["resize_job"])
-        if state.get("detail_resize_job"):
-            self.root.after_cancel(state["detail_resize_job"])
+        for _key, ticket in state["thumb_tickets"].values():
+            ticket.set()
+        state["thumb_tickets"].clear()
         for row in state["rows"]:
             if row.get("preview_ticket"):
                 row["preview_ticket"].set()
-            if row.get("detail_ticket"):
-                row["detail_ticket"].set()
-            row["choice"].dismiss()
         self.copy_popup_state = None
         popup = state["window"]
-        if popup.winfo_width() >= 640 and popup.winfo_height() >= 420:
-            self.copy_popup_sizes[state["single"]] = (popup.winfo_width(), popup.winfo_height())
+        width, height = popup.winfo_width(), popup.winfo_height()
+        if width >= DIALOG_MIN_SIZE[0] and height >= DIALOG_MIN_SIZE[1]:
+            self.copy_popup_sizes[state["single"]] = (width, height)
+            self.copy_popup_ratios[state["single"]] = state["sash_ratio"]
         item = state["item"]
         if apply:
             item["face_mode"] = ("both", "face1", "face2")[state["face_choice"].current()]
@@ -5542,45 +5810,53 @@ class DeckPrintApp:
         notes = "\n".join(self._printing_notes(item))
         label = state["details_label"]
         if notes:
-            label.configure(text=notes)
-            label.pack(before=state["body"], fill="x", pady=(0, 4))
-        else:
+            if label.cget("text") != notes:
+                label.configure(text=notes)
+            if not label.winfo_manager():
+                label.pack(fill="x", pady=(4, 0))
+        elif label.winfo_manager():
             label.pack_forget()
         link = state["details_link"]
         if item.get("show_scryfall_link"):
-            link.pack(side="right")
+            if not link.winfo_manager():
+                link.pack(side="right")
         else:
             link.pack_forget()
+        # The face choice applies to every copy: offer it when one shows two faces.
         face_choice = state["face_choice"]
-        selected = state["rows"][0]["choice"].current() if state["rows"] else -1
         cards = item.get("candidates", [])
-        if 0 <= selected < len(cards) and len(card_face_uris(cards[selected])) == 2:
-            face_choice.pack(side="left")
+        two_faces = any(
+            0 <= (index := row["choice"].current()) < len(cards)
+            and len(card_face_uris(cards[index])) == 2
+            for row in state["rows"]
+        )
+        if two_faces:
+            if not face_choice.winfo_manager():
+                face_choice.pack(side="left")
         else:
             face_choice.pack_forget()
-        details = state["details"]
-        if link.winfo_manager() or face_choice.winfo_manager():
-            details.pack(before=state["body"], fill="x", pady=(0, 4))
-        else:
-            details.pack_forget()
 
     def _refresh_copy_popup_candidates(self, item: dict):
         state = self.copy_popup_state
         if state is None or state["item"] is not item:
             return
         self._populate_extensions(state["extension"], (item,))
-        labels = candidate_labels(
-            item["candidates"], item.get("candidate_dpis", {}), item.get("candidate_dpi_errors", set())
-        )
-        indices = self._extension_indices(item, state["extension"])
-        by_id = {str(card.get("id", "")): index for index, card in enumerate(item["candidates"])}
+        candidates = item["candidates"]
+        by_id = {str(card.get("id", "")): index for index, card in enumerate(candidates)}
         for row in state["rows"]:
-            choice = row["choice"]
-            choice.configure(values=labels)
             selected_index = by_id.get(row.get("selected_id", ""))
-            if selected_index is not None and choice.current() != selected_index:
-                choice.current(selected_index)
-            self._update_copy_edition_arrows(row, indices)
+            if selected_index is not None and row["choice"].current() != selected_index:
+                row["choice"].current(selected_index)
+        ids = tuple(str(card.get("id", "")) for card in candidates)
+        reset = ids != state["candidate_ids"]
+        if reset:
+            # New printings shift the indices: forget the thumbnails keyed by index.
+            state["candidate_ids"] = ids
+            for _key, ticket in state["thumb_tickets"].values():
+                ticket.set()
+            state["thumb_tickets"].clear()
+            state["gallery"].clear_thumbnails()
+        self._refresh_copy_gallery(state, reset=reset)
         self._refresh_copy_popup_details(item)
 
     def _show_copy_popup_preview(
@@ -5598,52 +5874,32 @@ class DeckPrintApp:
         row = state["rows"][row_index]
         if row.get(purpose + "_ticket") is not ticket:
             return
-        label = row["preview"]
-        if purpose == "zoom" and (
-            state.get("hover_index") != row_index or not self.hover_zoom_enabled.get()
-        ):
+        row.pop(purpose + "_ticket")
+        label = state["image"]
+        active = row_index == state["active_copy"]
+        hovering = state.get("hover_index") is not None
+        if purpose == "hover":
+            if not active or not hovering:
+                return
+            if error or thumbnail is None:
+                label.configure(image="", text="Aperçu indisponible")
+                return
+            cache = state["hover_cache"]
+            cache[state["hover_key"]] = thumbnail
+            while len(cache) > COPY_HOVER_CACHE_SIZE:
+                cache.popitem(last=False)
+            state["hover_photo"] = ImageTk.PhotoImage(data=thumbnail, master=label)
+            label.configure(image=state["hover_photo"], text="")
             return
         if error or thumbnail is None:
-            if purpose == "preview":
-                row["photo"] = None
+            row["photo"] = None
+            if active and not hovering:
                 label.configure(image="", text="Aperçu indisponible")
-            if state.get("detail_index") == row_index and purpose in (
-                "preview",
-                "detail",
-            ):
-                state["detail_canvas"].itemconfigure(state["detail_image"], image="")
-                state.pop("detail_photo", None)
             return
-        photo = ImageTk.PhotoImage(data=thumbnail, master=label)
-        self._display_copy_photo(state, row_index, purpose, photo)
+        row["photo"] = ImageTk.PhotoImage(data=thumbnail, master=label)
+        if active and not hovering:
+            label.configure(image=row["photo"], text="")
 
-    def _display_copy_photo(self, state: dict, row_index: int, purpose: str, photo):
-        row = state["rows"][row_index]
-        label = row["preview"]
-        if purpose == "preview":
-            row["photo"] = photo
-            if state.get("detail_index") == row_index:
-                self._queue_copy_popup_preview(row_index, "detail")
-            label.configure(image=photo, text="")
-            if state.get("hover_index") == row_index:
-                self._queue_copy_popup_preview(row_index, "zoom")
-            return
-        if purpose == "detail":
-            if state.get("detail_index") == row_index:
-                state["detail_photo"] = photo
-                canvas = state["detail_canvas"]
-                canvas.itemconfigure(state["detail_image"], image=photo)
-            return
-        window = state["zoom_window"] = self._update_zoom_image(
-            state["window"], state.get("zoom_window"), photo
-        )
-        state["zoom_photo"] = photo
-        anchor = (label.winfo_rootx(), label.winfo_rooty(), label.winfo_width(),
-                  label.winfo_height())
-        x, y = hover_preview_position(
-            anchor, (photo.width(), photo.height()), monitor_work_area(label), gap=6,
-        )
-        self._map_zoom_window(window, x, y)
 
     @staticmethod
     def _update_zoom_image(parent, window, photo) -> tk.Toplevel:
@@ -5685,20 +5941,14 @@ class DeckPrintApp:
         dpi, unavailable, pending = self._item_print_quality(item)
         item["effective_dpi"] = dpi
         colors = self.ui_colors
-        fill, foreground = colors["surface_alt"], colors["muted"]
+        # The edition window's list draws the same capsule from the same rule.
+        style = dpi_capsule_style(dpi, unavailable, pending, generator.LOW_RESOLUTION_DPI)
+        text, fill, foreground = style.text, colors[style.fill], colors[style.foreground]
         hint = ""
         if unavailable:
-            text = "DPI ?"
             hint = "Résolution indisponible pour au moins un visuel à imprimer."
-        elif pending or dpi is None:
-            text = "… DPI"
-        elif dpi < generator.LOW_RESOLUTION_DPI:
-            text = f"{dpi:.0f} DPI !"
-            foreground = colors["warning"]
+        elif style.foreground == "warning":
             hint = "Résolution inférieure au seuil de 200 DPI."
-        else:
-            text = f"{dpi:.0f} DPI"
-            fill, foreground = colors["accent_soft"], colors["accent_pressed"]
         key = text, fill, foreground, colors["surface"]
         if getattr(capsule, "dpi_style", None) == key:
             return
@@ -6229,6 +6479,9 @@ class DeckPrintApp:
             or (self.copy_popup_state and self.copy_popup_state["item"] is item)
         ):
             visible = picker.visible_indices
+        elif self.copy_popup_state and self.copy_popup_state["item"] is item:
+            # Measure first the printings the edition window's list shows.
+            visible = self.copy_popup_state.get("gallery_visible", ())
         first = next((i for i, (index, _, _) in enumerate(pending) if index in visible), None)
         index, face, uri = pending.pop(first if first is not None else 0)
         self.preview_jobs.put(("candidate_dpi", self.preview_generation, item["kind"],
@@ -6238,9 +6491,7 @@ class DeckPrintApp:
     def _apply_dpi_highlights(self, item: dict):
         state = self.copy_popup_state
         if state and state["item"] is item:
-            indices = self._extension_indices(item, state["extension"])
-            for row in state["rows"]:
-                self._update_copy_edition_arrows(row, indices)
+            self._refresh_copy_gallery(state)
         picker = self.open_variant_choice
         if isinstance(picker, EditionPicker) and (
             picker is item.get("choice_widget")
@@ -6284,7 +6535,9 @@ class DeckPrintApp:
         while (task := self.preview_jobs.take()) is not None:
             job = task.arguments
             try:
-                if job[1] is not self.preview_generation and job[0] != "copy_popup_image":
+                if job[1] is not self.preview_generation and job[0] not in {
+                    "copy_popup_image", "gallery_thumbnail",
+                }:
                     continue
                 if job[0] == "image":
                     _, generation, kind, grid_index, face_index, uri, path, has_two_faces = job
@@ -6299,7 +6552,8 @@ class DeckPrintApp:
                     )))
 
                 elif job[0] == "copy_popup_image":
-                    _, generation, row_index, purpose, ticket, uris, paths, bounds = job
+                    (_, generation, row_index, purpose, ticket, uris, paths, bounds,
+                     stacked) = job
                     if ticket.is_set():
                         continue
                     for uri, path in zip(uris, paths, strict=True):
@@ -6308,11 +6562,27 @@ class DeckPrintApp:
                         if purpose == "preview" and bounds[0] * bounds[1] <= 100_000:
                             files = tuple((path, stat.st_mtime_ns, stat.st_size)
                                           for path in paths for stat in (path.stat(),))
-                            thumbnail = _cached_copy_thumbnail(files, bounds)
+                            thumbnail = _cached_copy_thumbnail(files, bounds, stacked)
                         else:
-                            thumbnail = render_copy_popup_thumbnail(paths, bounds)
+                            thumbnail = render_copy_popup_thumbnail(paths, bounds, stacked)
                         self.events.put(("copy_popup_preview_ready", (
                             generation, row_index, purpose, ticket, thumbnail, "")))
+                elif job[0] == "gallery_thumbnail":
+                    _, generation, ticket, index, faces, bounds = job
+                    if ticket.is_set():
+                        continue
+                    paths = []
+                    for preview, reduced in faces:
+                        path = generator.preview_image_path(PREVIEW_DIR, preview)
+                        if not path.is_file():
+                            # Not previewed yet: fetch the reduced image, not the print one.
+                            path = generator.preview_image_path(PREVIEW_DIR, reduced)
+                            self._download_preview_file(reduced, path, session)
+                        paths.append(path)
+                    if not ticket.is_set():
+                        thumbnail = render_popup_image(tuple(paths), bounds, upscale=False)
+                        self.events.put(("gallery_thumbnail_ready", (
+                            generation, ticket, index, faces, bounds, thumbnail)))
                 elif job[0] == "edition_hover_image":
                     _, _generation, ticket, uris, paths, bounds = job
                     if ticket.is_set():
@@ -6353,6 +6623,8 @@ class DeckPrintApp:
             self.events.put(("copy_popup_preview_ready", (*job[1:5], None, error)))
         elif job[0] == "edition_hover_image":
             self.events.put(("edition_hover_ready", (job[2], job[3], job[5], None, error)))
+        elif job[0] == "gallery_thumbnail":
+            self.events.put(("gallery_thumbnail_ready", (*job[1:6], None, error)))
         elif job[0] == "quality_dpi":
             self.events.put(("quality_dpi", (job[1], job[2], None)))
         elif job[0] == "format_dpi":
@@ -6943,6 +7215,8 @@ class DeckPrintApp:
                     self._show_copy_popup_preview(*value)
                 elif kind == "edition_hover_ready":
                     self._edition_hover_ready(*value)
+                elif kind == "gallery_thumbnail_ready":
+                    self._gallery_thumbnail_ready(*value)
                 elif kind == "scryfall_printings_ready":
                     generation, *printings = value
                     if generation is self.preview_generation:
