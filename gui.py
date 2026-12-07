@@ -200,10 +200,9 @@ PREVIEW_TYPE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("battle", ("Battle", "Bataille")),
     ("instant", ("Instant", "Éphémère", "Ephemere")),
     ("sorcery", ("Sorcery", "Rituel")),
-    ("kindred", ("Kindred", "Parenté", "Parente")),
     ("plane", ("Plane", "Plan")),
     ("phenomenon", ("Phenomenon", "Phénomène", "Phenomene")),
-    ("scheme", ("Scheme", "Stratagème", "Stratageme")),
+    ("scheme", ("Scheme", "Machination", "Stratagème", "Stratageme")),
     ("conspiracy", ("Conspiracy", "Conspiration")),
     ("dungeon", ("Dungeon", "Donjon")),
     ("vanguard", ("Vanguard", "Avant-garde")),
@@ -219,10 +218,9 @@ PREVIEW_SECTION_LABELS = {
     "artifact": "Artefacts",
     "enchantment": "Enchantements",
     "land": "Terrains",
-    "kindred": "Parenté",
     "plane": "Plans",
     "phenomenon": "Phénomènes",
-    "scheme": "Stratagèmes",
+    "scheme": "Machinations",
     "conspiracy": "Conspirations",
     "dungeon": "Donjons",
     "vanguard": "Avant-garde",
@@ -232,7 +230,7 @@ PREVIEW_SECTION_LABELS = {
 
 PREVIEW_SECTION_ORDER = (
     "commander", "creature", "planeswalker", "battle", "instant", "sorcery",
-    "artifact", "enchantment", "land", "kindred", "plane", "phenomenon",
+    "artifact", "enchantment", "land", "plane", "phenomenon",
     "scheme", "conspiracy", "dungeon", "vanguard", "other", "tokens",
 )
 
@@ -257,8 +255,6 @@ PREVIEW_TYPE_ICONS = {
                          (5, 14), (2, 11), (2, 7), (4, 4), (7, 2)),
                         ((8, 5), (8, 11)), ((5, 8), (11, 8))),
         "land": (((1, 13), (6, 4), (9, 9), (11, 6), (15, 13), (1, 13)), ((4, 8), (8, 8))),
-        "kindred": (((6, 6), (7, 5), (8, 2), (12, 2), (14, 4), (14, 7), (11, 9), (9, 9)),
-                    ((10, 10), (9, 11), (8, 14), (4, 14), (2, 12), (2, 9), (5, 7), (7, 7))),
         "plane": (((5, 3), (11, 3), (13, 5), (13, 10), (10, 13), (5, 13), (3, 10), (3, 6), (5, 3)),
                   ((1, 10), (2, 12), (7, 11), (13, 7), (15, 4), (14, 3))),
         "phenomenon": (((8, 1), (8, 4)), ((8, 12), (8, 15)), ((1, 8), (4, 8)), ((12, 8), (15, 8)),
@@ -482,7 +478,7 @@ def missing_card_image() -> Image.Image:
 
 
 def preview_card_type(card: dict[str, object] | None) -> str:
-    """Prioritize Creature, then use the first other recognized printed type."""
+    """Prioritize Planeswalker, then Creature, then the first recognized type."""
     if not card:
         return "other"
     type_line = ""
