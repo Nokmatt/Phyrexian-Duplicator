@@ -77,6 +77,7 @@ def rect(item: Item) -> Rect:
     return cast(Rect, item["virtual_rect"])
 
 
+@pytest.mark.usefixtures("large_screen")
 @pytest.mark.parametrize("columns", [5, 6, 7, 8])
 def test_grid_can_fit_more_cards_per_row(columns: int) -> None:
     cards = _virtual_items(max(7, columns + 1))
