@@ -1940,10 +1940,13 @@ class DeckPrintApp:
         self.notebook.grid(row=0, column=0, sticky="nsew")
         self.prep_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
         self.pdf_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
+        self.log_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
         self.notebook.add(self.prep_tab, text="1. Préparation")
         self.notebook.add(self.pdf_tab, text="2. Génération du PDF")
+        self.notebook.add(self.log_tab, text="Journal")
         self._build_preparation_tab()
         self._build_pdf_tab()
+        self._build_log_tab()
 
         status = ttk.Frame(outer, style="Status.TFrame", padding=(2, 8, 2, 0))
         status.grid(row=1, column=0, sticky="ew", pady=(5, 0))
@@ -3186,12 +3189,13 @@ class DeckPrintApp:
         )
         self.open_folder_button.pack(side="left", padx=(8, 0))
 
-        log_frame = ttk.LabelFrame(
-            self.pdf_tab, text="Journal de génération", padding=10, style="TLabelframe"
-        )
-        log_frame.grid(row=3, column=0, sticky="nsew")
-        log_frame.rowconfigure(1, weight=1)
-        log_frame.columnconfigure(0, weight=1)
+    def _build_log_tab(self) -> None:
+        """The generation journal, in its own tab."""
+        self.log_tab.columnconfigure(0, weight=1)
+        self.log_tab.rowconfigure(1, weight=1)
+        ttk.Label(self.log_tab, text="Journal de génération", style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        log_frame = self.log_tab
         self.log = tk.Text(
             log_frame, height=14, wrap="word", state="disabled", font=("Consolas", 9),
             background=self.ui_colors["surface_alt"], foreground=self.ui_colors["text"],
@@ -3200,13 +3204,6 @@ class DeckPrintApp:
             highlightthickness=1, highlightbackground=self.ui_colors["border"],
             highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
         )
-        self.log_expanded = False
-        self.log_toggle = self._icon_button(
-            log_frame, "down", text="Agrandir le journal", compound="left",
-            style="Quiet.TButton",
-            command=lambda: self._set_log_expanded(not self.log_expanded),
-        )
-        self.log_toggle.grid(row=0, column=0, sticky="e", pady=(0, 4))
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scrollbar.set)
         self.log.grid(row=1, column=0, sticky="nsew")
@@ -3214,14 +3211,10 @@ class DeckPrintApp:
         self.log_scroll_pending = False
         self.log.bind("<Map>", self._scroll_log_when_shown, add="+")
         scrollbar.grid(row=1, column=1, sticky="ns")
-        self._set_log_expanded(False)
 
-    def _set_log_expanded(self, expanded: bool) -> None:
-        self.log_expanded = expanded
-        self.pdf_tab.rowconfigure(3, weight=int(expanded))
-        self.log.configure(height=14 if expanded else 4)
-        self.log_toggle.configure(text="Réduire le journal" if expanded else "Agrandir le journal")
-        self._set_action_icon(self.log_toggle, "up" if expanded else "down")
+    def _show_log(self) -> None:
+        """A failure points to the journal: show its tab, on its last entries."""
+        self.notebook.select(self.log_tab)
         self.log.see("end")
 
     def _set_settings_expanded(self, expanded: bool) -> None:
@@ -7475,7 +7468,7 @@ class DeckPrintApp:
                     elif cancelled:
                         self._end_progress("Génération arrêtée.", success=False)
                     else:
-                        self._set_log_expanded(True)
+                        self._show_log()
                         self._end_progress(
                             "Aucun PDF produit. Consulte le journal." if code == 0 else
                             f"Échec de génération (code {code}). Consulte le journal.", success=False
@@ -7488,7 +7481,7 @@ class DeckPrintApp:
                     self.process = None
                     self.last_pdf = None
                     self.prepare_button.configure(state="normal")
-                    self._set_log_expanded(True)
+                    self._show_log()
                     self._end_progress("Impossible de lancer le générateur. Consulte le journal.", success=False)
                     self._update_export_buttons()
                     self._append_log("ERREUR : " + value)

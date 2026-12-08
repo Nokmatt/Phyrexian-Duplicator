@@ -388,29 +388,36 @@ def test_startup_prompt_is_skipped_without_work_or_for_unreadable_files(
         error.assert_not_called()
 
 
-def test_generation_log_is_compact_and_expands_on_failure() -> None:
+def test_generation_log_has_its_own_tab_shown_on_failure() -> None:
     with _hidden_app() as app:
-        assert int(app.log.cget("height")) == 4
-        app.log_toggle.invoke()
-        assert int(app.log.cget("height")) == 14
-        app.continue_button.invoke()
-        assert app.log_expanded
-        app.log_toggle.invoke()
+        notebook = cast(ttk.Notebook, dynamic_attribute(app, "notebook"))
+        log_tab = cast(ttk.Frame, dynamic_attribute(app, "log_tab"))
+        tabs = cast(Callable[[], tuple[str, ...]], dynamic_attribute(notebook, "tabs"))
+        assert tabs()[-1] == str(log_tab)
+        # The Notebook.tab stub is partially untyped: same Tk command, typed.
+        title = notebook.tk.call(str(notebook), "tab", str(log_tab), "-text")
+        assert str(title) == "Journal"
+        # The journal is no longer on the PDF screen.
+        assert str(app.log.winfo_parent()) == str(log_tab)
+
+        def current() -> str:
+            return str(notebook.tk.call(str(notebook), "select"))
+
         append = cast(Callable[[str], None], dynamic_attribute(app, "_append_log"))
-        append("A compact log entry")
-        assert "A compact log entry" in app.log.get("1.0", "end")
-        assert not app.log_expanded
+        append("A log entry")
+        assert "A log entry" in app.log.get("1.0", "end")
+        assert current() != str(log_tab)
         events = dynamic_attribute(app, "events")
         put = cast(Callable[[tuple[str, str]], None], dynamic_attribute(events, "put"))
         put(("error", "generator unavailable"))
         poll = cast(Callable[[], None], dynamic_attribute(app, "_poll_events"))
         poll()
-        assert app.log_expanded
+        assert current() == str(log_tab)
         assert "generator unavailable" in app.log.get("1.0", "end")
 
 
 def test_log_filled_while_hidden_shows_its_last_line_when_shown() -> None:
-    """Rempli pendant que l’onglet PDF est caché, le journal s’ouvre sur sa fin."""
+    """Rempli pendant que son onglet est caché, le journal s’ouvre sur sa fin."""
     with _hidden_app() as app:
         app.root.deiconify()
         notebook = cast(ttk.Notebook, dynamic_attribute(app, "notebook"))
@@ -425,7 +432,7 @@ def test_log_filled_while_hidden_shows_its_last_line_when_shown() -> None:
         for index in range(200):
             append(f"Hidden log entry {index}")
         assert not app.log.winfo_ismapped()
-        select("pdf_tab")
+        select("log_tab")
         app.root.update()
         assert app.log.winfo_ismapped()
         assert app.log.bbox("end-1c linestart") is not None
@@ -434,7 +441,7 @@ def test_log_filled_while_hidden_shows_its_last_line_when_shown() -> None:
         app.root.update()
         select("prep_tab")
         app.root.update()
-        select("pdf_tab")
+        select("log_tab")
         app.root.update()
         assert app.log.bbox("1.0") is not None
         assert app.log.bbox("end-1c linestart") is None
