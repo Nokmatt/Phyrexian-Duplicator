@@ -6459,7 +6459,11 @@ class DeckPrintApp:
         self._render_quality_details(findings)
         if self.preview_review_all:
             review_items = {id(item) for item, _, _ in findings}
-            if self.preview_review_items != review_items:
+            if not findings and not pending:
+                # Every visual to check is fixed: drop the filter, back to the PDF.
+                self._leave_preview_review()
+                self.notebook.select(self.pdf_tab)
+            elif self.preview_review_items != review_items:
                 self.preview_review_items = review_items
                 self._relayout_preview_if_ready()
         for item, dpi, failed in findings:

@@ -384,3 +384,40 @@ def test_pdf_actions_are_large_and_the_quality_check_comes_first() -> None:
 
         assert row_in_tab(app.quality_details) < row_in_tab(app.generate_button)
 
+
+def test_quality_review_returns_to_the_pdf_once_nothing_is_left() -> None:
+    with _hidden_app() as app:
+        cards = _virtual_items(2)
+        _install_virtual_items(app, cards)
+        refresh = cast(
+            Callable[[], None], dynamic_attribute(app, "_refresh_print_quality")
+        )
+        review = cast(
+            Callable[..., None], dynamic_attribute(app, "_show_preview_review")
+        )
+        notebook = cast(gui.ttk.Notebook, dynamic_attribute(app, "notebook"))
+
+        def current() -> str:
+            return str(notebook.tk.call(str(notebook), "select"))
+
+        app.image_dpis["https://images.example/0.png"] = 150
+        app.image_dpis["https://images.example/1.png"] = 150
+        _search(app, "texte gardé")
+        with patch.object(app, "_maybe_search_placeholder_editions"):
+            refresh()
+            review([cards[0], cards[1]], update_findings=True)
+            assert current() == str(app.prep_tab)
+            assert _visible_items(app) == {id(cards[0]), id(cards[1])}
+
+            # One fixed: the filter follows, the preparation screen stays.
+            app.image_dpis["https://images.example/0.png"] = 300
+            refresh()
+            assert _visible_items(app) == {id(cards[1])}
+            assert current() == str(app.prep_tab)
+
+            # None left: the filter goes and the PDF screen comes back.
+            app.image_dpis["https://images.example/1.png"] = 300
+            refresh()
+        assert current() == str(app.pdf_tab)
+        assert dynamic_attribute(app, "preview_review_items") is None
+        assert app.preview_search_text.get() == "texte gardé"
