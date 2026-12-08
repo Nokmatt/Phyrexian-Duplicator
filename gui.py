@@ -1110,6 +1110,8 @@ class DeckPrintApp:
         self.closed = False
         self.export_pdf_path: Path | None = None
         self.clearing_cache = False
+        self.cache_size_running = False
+        self.cache_size_again = False
         self.session_path = session_path
         self.pending_preparation = None
         self.resume_items = None
@@ -1950,6 +1952,7 @@ class DeckPrintApp:
         self._build_preparation_tab()
         self._build_pdf_tab()
         self._build_log_tab()
+        self._refresh_cache_size()
 
         status = ttk.Frame(outer, style="Status.TFrame", padding=(2, 8, 2, 0))
         status.grid(row=1, column=0, sticky="ew", pady=(5, 0))
@@ -2004,6 +2007,10 @@ class DeckPrintApp:
             settings_actions, "remove", text="Supprimer le cache", command=self._clear_cache,
             style="Quiet.TButton",
         )
+        # Size of what the trash button deletes, measured off the UI thread.
+        self.cache_size_label = ttk.Label(settings_actions, style="Muted.TLabel")
+        self.cache_size_label.action_hint_text = "Taille du cache et des visuels des cartes"
+        self.cache_size_label.bindtags(("DeckAction", *self.cache_size_label.bindtags()))
         self.save_deck_button = self._icon_button(
             settings_actions, "save", text="Enregistrer le deck", command=self._export_session,
             style="Quiet.TButton",
@@ -2019,10 +2026,11 @@ class DeckPrintApp:
             command=lambda: self._set_settings_expanded(not self.settings_content.winfo_manager()),
         )
         for column, button in enumerate((
-            self.clear_cache_button, self.save_deck_button, self.open_deck_button,
-            self.settings_toggle_button,
+            self.clear_cache_button, self.cache_size_label, self.save_deck_button,
+            self.open_deck_button, self.settings_toggle_button,
         )):
             button.grid(row=0, column=column, padx=(0 if column == 0 else 4, 0))
+        self.cache_size_label.grid_configure(padx=(6, 10))
         self.settings_content = ttk.Frame(source_section, style="App.TFrame")
         self.settings_content.grid(row=1, column=0, sticky="ew")
         self.settings_content.columnconfigure(0, weight=1)
@@ -3402,10 +3410,36 @@ class DeckPrintApp:
 
         threading.Thread(target=clear, daemon=True).start()
 
+    def _refresh_cache_size(self) -> None:
+        """Measure the cache on a worker thread; the label follows when it is done."""
+        if self.cache_size_running:
+            self.cache_size_again = True
+            return
+        self.cache_size_running = True
+
+        def measure() -> None:
+            try:
+                size: int | None = cache_cleanup.directory_size((PREVIEW_DIR, IMAGES_DIR))
+            except OSError:
+                size = None
+            self.events.put(("cache_size", size))
+
+        threading.Thread(target=measure, name="cache-size", daemon=True).start()
+
+    def _cache_size_measured(self, size: int | None) -> None:
+        self.cache_size_running = False
+        text = "" if size is None else cache_cleanup.format_size(size)
+        if self.cache_size_label.cget("text") != text:
+            self.cache_size_label.configure(text=text)
+        if self.cache_size_again:
+            self.cache_size_again = False
+            self._refresh_cache_size()
+
     def _cache_cleared(self, result: cache_cleanup.CleanupResult | Exception) -> None:
         self.clearing_cache = False
         self.clear_cache_button.configure(state="normal")
         self._update_export_buttons()
+        self._refresh_cache_size()
         if isinstance(result, Exception):
             message = f"Suppression du cache interrompue : {result}"
             self.status.set(message)
@@ -4245,6 +4279,7 @@ class DeckPrintApp:
         self._append_log(message)
 
     def _finish_preparation(self) -> None:
+        self._refresh_cache_size()
         self.preparation_cancel = None
         self.stop_preparation_button.grid_remove()
         self.checking_preparation = False
@@ -7454,12 +7489,15 @@ class DeckPrintApp:
                         )
                 elif kind == "cache_cleared":
                     self._cache_cleared(value)
+                elif kind == "cache_size":
+                    self._cache_size_measured(value)
                 elif kind == "log":
                     pending_logs.append(value)
                     if self.export_cancel is None or not self.export_cancel.is_set():
                         self._update_export_progress(value)
                 elif kind == "done":
                     self.preview_jobs.resume()
+                    self._refresh_cache_size()
                     code, reported_pdf = value
                     cancelled = self.export_cancel is not None and self.export_cancel.is_set()
                     self.export_cancel = None
