@@ -53,6 +53,7 @@ from src.app import deck_session, windows_shell
 from src.app.core.edition_gallery import (
     DIALOG_MIN_SIZE,
     LEFT_PANE_SHARE,
+    art_crop_box,
     candidate_capsule_style,
     clamp_sash,
     dialog_size,
@@ -896,6 +897,16 @@ def _cached_copy_thumbnail(
 ) -> bytes:
     """Reuse the same preview for copies with identical sources, sizes and file stamps."""
     return render_copy_popup_thumbnail(tuple(path for path, _, _ in files), bounds, stacked)
+
+
+def render_art_crop(path: Path, bounds: tuple[int, int]) -> Image.Image:
+    """The illustration of a card image, filling ``bounds``."""
+    with Image.open(path) as source:
+        image = preview_rgb(source).convert("RGB")
+    with image:
+        art = image.crop(art_crop_box(image.size, bounds))
+    with art:
+        return art.resize(bounds, Image.Resampling.LANCZOS)
 
 
 def thumbnail_faces(card: dict, width: int) -> tuple[tuple[str, str], ...]:
@@ -5436,7 +5447,9 @@ class DeckPrintApp:
         for index in order:
             if index in tickets or index in copy_list.photos:
                 continue
-            faces = thumbnail_faces(cards[index], bounds[0])
+            # The front face alone: its illustration stands for the printing.
+            # The bounds are not card-shaped, so these keys never meet the gallery's.
+            faces = thumbnail_faces(cards[index], bounds[0])[:1]
             key = faces, bounds
             if not faces or key in state["thumb_failed"]:
                 copy_list.set_thumbnail(index, None)
@@ -6771,7 +6784,10 @@ class DeckPrintApp:
                             self._download_preview_file(reduced, path, session)
                         paths.append(path)
                     if not ticket.is_set():
-                        thumbnail = render_popup_image(tuple(paths), bounds, upscale=False)
+                        if job[0] == "copy_list_thumbnail":
+                            thumbnail = render_art_crop(paths[0], bounds)
+                        else:
+                            thumbnail = render_popup_image(tuple(paths), bounds, upscale=False)
                         self.events.put((f"{job[0]}_ready", (
                             generation, ticket, index, faces, bounds, thumbnail)))
                 elif job[0] == "edition_hover_image":

@@ -491,7 +491,8 @@ def test_copy_list_shows_the_thumbnail_of_each_chosen_printing(
         copies = copy_list_of(state)
         wait_for(app.root, lambda: bool(copies.photos.get(0)))
         width, height = photo_size(copies.photos[0])
-        assert width <= 40 and height <= 56
+        # The illustration alone, filling the art-shaped box.
+        assert (width, height) == (56, 41)
         images = [
             item
             for item in copies.canvas.find_withtag("row")

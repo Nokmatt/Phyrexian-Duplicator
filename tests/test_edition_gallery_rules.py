@@ -8,6 +8,7 @@ from src.app.core.edition_gallery import (
     DIALOG_DEFAULT_SIZE,
     DIALOG_MIN_SIZE,
     CapsuleStyle,
+    art_crop_box,
     candidate_capsule_style,
     clamp_sash,
     copy_list_target,
@@ -136,3 +137,14 @@ def test_the_copy_list_moves_up_and_down_only() -> None:
     assert copy_list_target(3, "End", 10, page_rows=4) == 9
     assert copy_list_target(3, "Left", 10, page_rows=4) is None
     assert copy_list_target(3, "Right", 10, page_rows=4) is None
+
+
+def test_the_art_crop_keeps_the_illustration_at_the_thumbnail_shape() -> None:
+    left, top, right, bottom = art_crop_box((488, 680), (56, 41))
+    # Inside the illustration frame: below the title, above the type line.
+    assert 488 * 0.08 <= left < right <= 488 * 0.92
+    assert 680 * 0.11 <= top < bottom <= 680 * 0.56
+    assert abs((right - left) / (bottom - top) - 56 / 41) < 0.02
+    # A taller box trims the sides instead.
+    left, top, right, bottom = art_crop_box((488, 680), (40, 40))
+    assert abs((right - left) - (bottom - top)) <= 1

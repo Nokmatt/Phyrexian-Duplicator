@@ -485,7 +485,8 @@ class EditionGallery(ttk.Frame):
 # Vertical list of the copies, left of the large image.
 COPY_ROW_HEIGHT = 64
 COPY_ROW_PAD = 4
-COPY_THUMB_BOUNDS = (40, round(40 * CARD_RATIO))
+# Illustration only, at about the shape of the card's art frame.
+COPY_THUMB_BOUNDS = (56, 41)
 COPY_LIST_WIDTH = 180
 
 

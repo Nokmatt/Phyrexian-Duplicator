@@ -870,3 +870,15 @@ def test_hovering_a_double_faced_edition_previews_both_faces(tmp_path: Path) -> 
         frame = cast(tk.Toplevel, picker.preview).nametowidget("frame")
         assert int(frame.cget("width")) == bounds[0]
         picker.canvas.event_generate("<Escape>")
+
+
+def test_art_crop_thumbnail_shows_only_the_illustration(tmp_path: Path) -> None:
+    card = Image.new("RGB", (488, 680), "white")
+    # The illustration frame, a little wider than the crop, is red.
+    card.paste((200, 30, 30), (30, 60, 458, 400))
+    path = tmp_path / "card.png"
+    card.save(path)
+    with gui.render_art_crop(path, (56, 41)) as thumbnail:
+        assert thumbnail.size == (56, 41)
+        colors = cast(list[tuple[int, tuple[int, int, int]]], thumbnail.getcolors())
+        assert colors == [(56 * 41, (200, 30, 30))]
