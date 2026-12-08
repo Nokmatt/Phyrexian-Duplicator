@@ -151,5 +151,11 @@ def configure_window(
                 user.DestroyIcon(handle)
             icons.clear()
 
-    root.bind("<Map>", on_map, add="+")
-    root.bind("<Destroy>", on_destroy, add="+")
+    # A binding on the toplevel also runs for every widget inside it, each
+    # map or destroy calling back into Python: a tag only the toplevel
+    # carries limits these handlers to the window itself.
+    tag = f"PhyrexianShell{root.winfo_id()}"
+    own, *inherited = root.bindtags()
+    root.bindtags((own, tag, *inherited))
+    root.bind_class(tag, "<Map>", on_map, add="+")
+    root.bind_class(tag, "<Destroy>", on_destroy, add="+")

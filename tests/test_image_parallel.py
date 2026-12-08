@@ -191,6 +191,25 @@ def test_preview_queue_defers_blocked_host_work_without_blocking_ready_jobs() ->
     assert jobs.take() is None and jobs.qsize() == 0
 
 
+def test_wait_for_work_leaves_the_job_queued_and_returns_on_close() -> None:
+    """Un aperçu attend son premier travail sans le prendre, ni bloquer la fermeture."""
+    jobs = gui.PreviewJobs()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(jobs.wait_for_work)
+        time.sleep(0.05)
+        assert not waiting.done()
+        jobs.put(("visible",), priority=0)
+        waiting.result(timeout=5)
+        assert jobs.qsize() == 1
+        taken = jobs.take()
+        assert taken is not None and taken.arguments == ("visible",)
+
+        stopped = pool.submit(jobs.wait_for_work)
+        jobs.close()
+        stopped.result(timeout=5)
+    assert jobs.closed
+
+
 def test_paused_queue_preserves_priority_and_close_discards_waiting_work() -> None:
     jobs = gui.PreviewJobs()
     jobs.pause()

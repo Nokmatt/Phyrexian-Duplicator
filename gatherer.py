@@ -5,9 +5,17 @@ their embedded page data, then downloads images from Gatherer's own image host.
 """
 from __future__ import annotations
 
+# Python 3.15+ loads these on first use (PEP 810), which keeps them off the
+# application's startup path; older versions ignore the list.
+__lazy_modules__ = [
+    "concurrent.futures", "requests", "reportlab", "reportlab.lib.pagesizes",
+    "reportlab.lib.utils", "reportlab.pdfbase", "reportlab.pdfgen",
+]
+
 import argparse
 import csv
 import filecmp
+import functools
 import hashlib
 import json
 import math
@@ -30,6 +38,8 @@ import requests
 from PIL import Image
 from reportlab import rl_config
 from reportlab.lib.pagesizes import A4
+from reportlab.lib.utils import _digester as _rl_digester
+from reportlab.pdfbase import pdfdoc
 from reportlab.pdfgen import canvas
 
 BASE = "https://gatherer.wizards.com"
@@ -1731,6 +1741,71 @@ def download_card(card, image_dir: Path, session: requests.Session,
     return (files if not errors else []), "; ".join(errors)
 
 
+PDF_IMAGE_WORKERS = min(8, os.cpu_count() or 1)
+PDF_IMAGE_MASK = "auto"
+
+
+@functools.cache
+def _written_once_image_class() -> type[pdfdoc.PDFImageXObject]:
+    """The image XObject class that frees its compressed pixels once formatted.
+
+    ``Canvas.save`` formats every object exactly once into the list of file
+    pieces it then joins; keeping the stream here as well would hold a third
+    copy of every image until the file is written. The class is built on the
+    first export so that importing this module does not load ReportLab.
+    """
+
+    class WrittenOnceImageXObject(pdfdoc.PDFImageXObject):
+        def format(self, document):
+            formatted = super().format(document)
+            self.streamContent = b""
+            return formatted
+
+    return WrittenOnceImageXObject
+
+
+def _prepare_pdf_image(source: str) -> pdfdoc.PDFImageXObject:
+    """Decode and Flate-compress one image exactly as ``drawImage`` would.
+
+    ``Canvas.drawImage`` names a filename source after the digest of the
+    filename and mask, then builds this same ``PDFImageXObject``. Its PNG
+    decode and ``zlib.compress`` release the GIL, so worker threads load
+    several images at once with unchanged bytes.
+    """
+    name = _rl_digester(f"{source}{PDF_IMAGE_MASK}".encode())
+    image = _written_once_image_class()(name, source, mask=PDF_IMAGE_MASK)
+    image.name = name
+    return image
+
+
+def _register_pdf_image(pdf: canvas.Canvas, image: pdfdoc.PDFImageXObject) -> None:
+    """Register a prepared image exactly as ``drawImage`` does on first use.
+
+    Called right before the first ``drawImage`` of that file, so objects keep
+    the numbers, order and bytes of a serial export; ``drawImage`` then finds
+    the XObject already registered and only places it. A canvas without a
+    ReportLab document (a test double) keeps drawing from the filename.
+    """
+    document = getattr(pdf, "_doc", None)
+    if not isinstance(document, pdfdoc.PDFDocument):
+        return
+    registered = document.getXObjectName(image.name)
+    if registered in document.idToObject:
+        return
+    pdf._setXObjects(image)
+    document.Reference(image, registered)
+    document.addForm(image.name, image)
+    smask = getattr(image, "_smask", None)
+    if smask:
+        mask_name = document.getXObjectName(smask.name)
+        if mask_name not in document.idToObject:
+            pdf._setXObjects(smask)
+            image.smask = document.Reference(smask, mask_name)
+        else:
+            image.smask = pdfdoc.PDFObjectReference(mask_name)
+        del image._smask
+
+
 def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, calibration=False):
     missing = [
         row["input_name"]
@@ -1756,11 +1831,19 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
     page_w, page_h = A4
     grid_w, grid_h = 3 * CARD_W + 2 * CARD_GAP, 3 * CARD_H + 2 * CARD_GAP
     x0, y0 = (page_w - grid_w) / 2, (page_h - grid_h) / 2
+    # Each distinct file is decoded and compressed once by worker threads, in
+    # drawing order; the page loop registers each result before its first use.
+    # The pool starts no thread before its first task, inside the try below.
+    pool = ThreadPoolExecutor(max_workers=PDF_IMAGE_WORKERS, thread_name_prefix="pdf-image")
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{output.stem}-", suffix=".tmp", dir=output.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
+        prepared = {
+            filename: pool.submit(_prepare_pdf_image, str(image_dir / filename))
+            for filename in dict.fromkeys(filename for _, filename in cards)
+        }
         pdf = canvas.Canvas(str(temporary), pagesize=A4, pageCompression=1, pdfVersion=(1, 6))
         pdf.setTitle("Phyrexian Duplicator")
         pdf.setViewerPreference("PrintScaling", "None")
@@ -1773,8 +1856,11 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
                 y = page_h - y0 - CARD_H - row * (CARD_H + CARD_GAP)
                 # ReportLab caches XObjects by filename, avoiding another pixel
                 # decode and hash for every duplicate copy of the same image.
+                image = prepared.pop(filename, None)
+                if image is not None:
+                    _register_pdf_image(pdf, image.result())
                 pdf.drawImage(str(image_dir / filename), x, y, CARD_W, CARD_H,
-                              preserveAspectRatio=False, mask="auto")
+                              preserveAspectRatio=False, mask=PDF_IMAGE_MASK)
                 pdf.setStrokeGray(.25)
                 pdf.setLineWidth(.35)
                 mark = 5
@@ -1828,6 +1914,7 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
                         continue
                     raise
     finally:
+        pool.shutdown(cancel_futures=True)
         temporary.unlink(missing_ok=True)
 
     return final_path, (f"PDF généré : {final_path} ({len(cards)} faces). "
@@ -2208,6 +2295,14 @@ def run_cli() -> int:
         return main()
     finally:
         rl_config.useA85 = previous
+
+
+# ``from gatherer import *`` (generator.py) would load the lazily imported
+# modules at once: they are left out here and generator.py imports them itself.
+_LAZY_NAMES = frozenset({
+    "ThreadPoolExecutor", "as_completed", "requests", "rl_config", "A4", "canvas", "pdfdoc",
+})
+__all__ = [name for name in globals() if not name.startswith("_") and name not in _LAZY_NAMES]
 
 
 if __name__ == "__main__":

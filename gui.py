@@ -2,6 +2,10 @@
 """Two-step desktop interface for preparing and printing an MTG deck."""
 from __future__ import annotations
 
+# Python 3.15+ loads these on first use (PEP 810), off the startup path;
+# older versions ignore the list.
+__lazy_modules__ = ["concurrent.futures", "glob", "requests", "webbrowser"]
+
 from bisect import bisect_left, bisect_right
 import glob
 import hashlib
@@ -50,7 +54,7 @@ from src.app.core.edition_gallery import (
     stack_faces,
 )
 from src.app.core.mana_cost import mana_symbols
-from src.app.infra import cache_cleanup
+from src.app.infra import cache_cleanup, perf_trace
 
 BASE_DIR = Path(__file__).resolve().parent
 APP_NAME = "Phyrexian Duplicator"
@@ -58,7 +62,19 @@ APP_NAME = "Phyrexian Duplicator"
 # user's local data folder instead, so the cache survives between launches.
 FROZEN = bool(getattr(sys, "frozen", False))
 GENERATE_FLAG = "--generate-pdf"
-WORK_DIR = (user_data_path(APP_NAME, appauthor=False) / "output") if FROZEN else BASE_DIR / "output"
+# PHYREXIAN_DATA_DIR replaces every user folder (work files, saved decks,
+# session, default PDF folder), e.g. with an empty one for the benchmarks.
+DATA_DIR_ENV = "PHYREXIAN_DATA_DIR"
+# Resolved at once: the PDF generator runs from another working folder.
+DATA_DIR_OVERRIDE = (
+    Path(os.environ[DATA_DIR_ENV]).expanduser().resolve()
+    if os.environ.get(DATA_DIR_ENV) else None
+)
+WORK_DIR = (
+    DATA_DIR_OVERRIDE / "output" if DATA_DIR_OVERRIDE is not None
+    else (user_data_path(APP_NAME, appauthor=False) / "output") if FROZEN
+    else BASE_DIR / "output"
+)
 CACHE_DIR = WORK_DIR / "cache"
 PREVIEW_DIR = CACHE_DIR / "previews"
 # Full-size card images the generator downloads for the PDF.
@@ -78,6 +94,17 @@ DECKLIST_EXAMPLE = "Commander: Atraxa, Praetors' Voice\n1 Sol Ring\n4 Island"
 PREVIEW_IMAGE_LOCKS = 64
 PREVIEW_TILE_OVERSCAN_ROWS = 2
 PREVIEW_ROW_ESTIMATE = 420
+# Timed by name when PHYREXIAN_PERF=1 (see src/app/infra/perf_trace.py).
+PERF_TRACED_METHODS = (
+    "_install_preparation", "_install_added_cards", "_append_prepared_item",
+    "_refresh_prepared_sections", "_relayout_preview_grid", "_sync_virtual_tiles",
+    "_add_preview_tile", "_fit_rows_to_tiles", "_show_preview", "_paint_preview_face",
+    "_show_copy_popup_preview", "_edition_hover_ready", "_gallery_thumbnail_ready",
+    "_add_scryfall_printings", "_add_placeholder_editions", "_record_image_dpi",
+    "_refresh_print_quality", "_offer_format_fallback", "_refresh_candidate_labels",
+    "_set_progress", "_end_progress", "_append_log", "_update_export_progress",
+    "_cache_cleared", "_clear_preview", "_apply_theme", "_open_copy_editions",
+)
 PREVIEW_LIST_ROW_ESTIMATE = 48
 PREVIEW_LIST_MIN_WIDTH = 330
 LIST_THUMBNAIL_DIVISOR = 8
@@ -947,6 +974,12 @@ class PreviewJobs:
                 self._condition.wait(timeout)
             return None
 
+    def wait_for_work(self) -> None:
+        """Block until a job is queued (or the queue is closed), without taking it."""
+        with self._condition:
+            while not (self._closed or self._jobs or self._delayed):
+                self._condition.wait()
+
     def qsize(self) -> int:
         with self._condition:
             return len(self._jobs) + len(self._delayed)
@@ -1029,6 +1062,9 @@ def recommend_printing(item: dict, minimum: float, measurements: dict[str, float
 
 class DeckPrintApp:
     def __init__(self, root: tk.Tk, *, session_path: Path | None = None):
+        # Both calls return at once unless PHYREXIAN_PERF=1.
+        perf_trace.install()
+        perf_trace.instrument_methods(self, PERF_TRACED_METHODS)
         self.root = root
         self.root.title("Phyrexian Duplicator")
         icon = BASE_DIR / "assets" / "phyrexian-duplicator-red"
@@ -1073,7 +1109,10 @@ class DeckPrintApp:
         self.resume_items = None
         self.copy_popup_sizes = {}
         self.copy_popup_ratios: dict[bool, float] = {}
-        self.output_dir = tk.StringVar(value=str(user_downloads_path()))
+        self.output_dir = tk.StringVar(value=str(
+            DATA_DIR_OVERRIDE / "downloads" if DATA_DIR_OVERRIDE is not None
+            else user_downloads_path()
+        ))
         self.include_tokens = tk.BooleanVar(value=True)
         self.language_fr = tk.BooleanVar(value=True)
         self.language_en = tk.BooleanVar(value=True)
@@ -2193,9 +2232,8 @@ class DeckPrintApp:
         self.preview_horizontal_scrollbar = ttk.Scrollbar(
             preview_frame, orient="horizontal", command=self.preview_canvas.xview
         )
-        self.preview_canvas.configure(
-            xscrollcommand=self.preview_horizontal_scrollbar.set
-        )
+        self.preview_xscroll_view: tuple[str, str] | None = None
+        self.preview_canvas.configure(xscrollcommand=self._on_preview_xview)
         self.preview_horizontal_scrollbar.grid(
             row=3, column=0, sticky="ew"
         )
@@ -2698,6 +2736,13 @@ class DeckPrintApp:
         self._update_sticky_preview_heading()
         self._schedule_virtual_tile_sync()
 
+    def _on_preview_xview(self, first: str, last: str) -> None:
+        # The canvas reports both views after every vertical scroll; redrawing
+        # the horizontal scrollbar's stretched thumb image costs milliseconds.
+        if (first, last) != self.preview_xscroll_view:
+            self.preview_xscroll_view = first, last
+            self.preview_horizontal_scrollbar.set(first, last)
+
     def _update_sticky_preview_heading(self):
         if not self.preview_section_headers or not self.preview_canvas.winfo_exists():
             self.preview_sticky_frame.place_forget()
@@ -3159,6 +3204,9 @@ class DeckPrintApp:
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scrollbar.set)
         self.log.grid(row=1, column=0, sticky="nsew")
+        # Entries added while the journal was hidden: scroll once it is shown.
+        self.log_scroll_pending = False
+        self.log.bind("<Map>", self._scroll_log_when_shown, add="+")
         scrollbar.grid(row=1, column=1, sticky="ns")
         self._set_log_expanded(False)
 
@@ -3404,6 +3452,10 @@ class DeckPrintApp:
         return True
 
     def _default_decks_directory(self) -> Path:
+        if DATA_DIR_OVERRIDE is not None:
+            directory = DATA_DIR_OVERRIDE / "decks"
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory
         root = Path(sys.executable).resolve().parent if FROZEN else BASE_DIR
         directory = root / "decks"
         try:
@@ -6552,6 +6604,10 @@ class DeckPrintApp:
             return current is not None
 
     def _preview_worker(self):
+        # The first job, not the start-up, loads requests (lazily imported).
+        self.preview_jobs.wait_for_work()
+        if self.preview_jobs.closed:
+            return
         session = requests.Session()
         session.headers.update(generator.HEADERS)
         try:
@@ -7379,8 +7435,19 @@ class DeckPrintApp:
     def _append_log(self, text: str):
         self.log.configure(state="normal")
         self.log.insert("end", text + "\n")
-        self.log.see("end")
+        # Hidden (other tab, minimised window), « see » costs tens of ms per call:
+        # the <Map> binding scrolls to the end once the journal is shown again.
+        if self.log.winfo_ismapped():
+            self.log.see("end")
+        else:
+            self.log_scroll_pending = True
         self.log.configure(state="disabled")
+
+    def _scroll_log_when_shown(self, _event: tk.Event | None = None) -> None:
+        # Without new entries, the journal keeps the position the user left.
+        if self.log_scroll_pending:
+            self.log_scroll_pending = False
+            self.log.see("end")
 
     def _open_pdf(self):
         if self.last_pdf and self.last_pdf.is_file():
@@ -7456,7 +7523,8 @@ def main():
     if sys.platform == "win32":
         windows_shell.set_process_identity()
     root = tk.Tk()
-    DeckPrintApp(root, session_path=user_data_path(APP_NAME, appauthor=False) / "last-deck.json")
+    data_dir = DATA_DIR_OVERRIDE or user_data_path(APP_NAME, appauthor=False)
+    DeckPrintApp(root, session_path=data_dir / "last-deck.json")
     root.mainloop()
 
 

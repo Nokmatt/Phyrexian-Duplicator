@@ -299,7 +299,9 @@ def test_thumbnail_downloads_the_reduced_scryfall_image(tmp_path: Path) -> None:
             state = deck.open_dialog(app)
             gallery = gallery_of(state)
             wait_for(app.root, lambda: gallery.photos.get(3) is not None)
-        assert downloads == [small]
+        # The large preview of the selected printing may load as well: only
+        # the new printing's downloads tell how its thumbnail was fetched.
+        assert [uri for uri in downloads if "/x/new." in uri] == [small]
         width, height = photo_size(gallery.photos[3])
         assert width <= 146 and height <= 204
         finish_dialog(state, "Annuler")

@@ -452,3 +452,20 @@ def test_pdf_defaults_to_actual_size_with_optional_calibration(
     found = any(y1 == y2 and abs((x2 - x1) * 25.4 / 72 - 50) < 0.001
                 for x1, y1, x2, y2 in args_seen)
     assert found is calibration
+
+
+def test_unreadable_image_fails_without_leftover_file_or_worker(tmp_path: Path) -> None:
+    """Une image illisible arrête l’export sans laisser de fichier ni de thread."""
+    import threading
+
+    image_dir, rows = _fixture_pdf_inputs(tmp_path)
+    (image_dir / "broken.png").write_bytes(b"not an image")
+    rows.append({"input_name": "Broken", "image_files": ["broken.png"], "quantity": 1})
+    output = tmp_path / "out" / "deck.pdf"
+    output.parent.mkdir()
+
+    with pytest.raises(OSError):
+        _build_pdf(image_dir, rows, output)
+
+    assert list(output.parent.iterdir()) == []
+    assert not [t for t in threading.enumerate() if t.name.startswith("pdf-image")]
