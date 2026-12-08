@@ -99,8 +99,9 @@ def test_modern_theme_styles_keep_primary_actions_and_card_controls():
         assert app.palette == "phyrexian"
         assert app.palette_button.cget("text") == "Mode classique"
         assert app.prepare_button.cget("style") == "Compact.Accent.TButton"
-        assert app.generate_button.cget("style") == "Accent.TButton"
-        assert style.lookup("Accent.TButton", "background") == app.ui_colors["accent"]
+        assert app.generate_button.cget("style") == "Large.Accent.TButton"
+        accent = style.lookup("Large.Accent.TButton", "background")
+        assert accent == app.ui_colors["accent"]
         assert (
             style.lookup("Edition.TCombobox", "fieldbackground")
             == app.ui_colors["surface_alt"]
