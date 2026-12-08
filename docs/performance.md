@@ -182,3 +182,87 @@ Les mesures restent en mémoire (200 000 au plus) ; seul le banc les lit.
   lieu entre les tours.
 - Les mesures dépendent de la machine, de sa charge et de l’écran du bureau
   invisible : compare des résultats obtenus sur le même poste.
+
+## Campagne d’optimisation de décembre 2026
+
+### Protocole
+
+- Référence : le commit `a3a64f4` (code de `main` plus le banc, les filets
+  de qualité et les mises à jour de dépendances), comparé à
+  `feat/optimisation`, sur le même poste (Windows 11, Ryzen 9 7900X3D,
+  Python 3.15.2, Tk 9.0), sur le bureau invisible, sans autre charge.
+- Banc hors ligne complet (`all --attribute`, 3 tours) et `prepare-rich`,
+  lancés en alternance avant, après, avant, après ; le scénario `pdf` a été
+  relancé seul deux fois de plus de chaque côté.
+- Decks Moxfield réels : un lien différent par exécution, jamais réutilisé ;
+  decks 3, 5 et 7 sur l’ancien code, 4 et 8 sur le nouveau (l’exécution du
+  deck 6 a été interrompue après sa requête Moxfield : le lien n’a pas été
+  relancé).
+- Qualité : `tests/test_pdf_quality.py`, `tests/test_image_fingerprints.py`
+  et `tests/test_end_to_end.py` comparent les flux d’images du PDF octet par
+  octet, le rendu des pages pixel par pixel et les images affichées ; aucune
+  empreinte n’a été régénérée.
+
+### Résultats (médianes des deux passages alternés)
+
+| Mesure | Avant | Après | Écart |
+|---|---:|---:|---:|
+| Démarrage jusqu’à la fenêtre utilisable | 518 ms | 385 ms | −26 % |
+| Import de `gui` | 224 ms | 100 ms | −56 % |
+| Préparation de 100 cartes (fin) | 3,4 s | 2,1 s | −37 % |
+| Thread de l’interface occupé pendant la préparation | 2,3 s | 0,75 s | −67 % |
+| `prepare-rich` : interface occupée (total) | 8,2 s | 1,4 s | −83 % |
+| Passage en vue grille / liste | 320 / 460 ms | 269 / 390 ms | −18 % |
+| 8 colonnes | 416 / 344 ms | 289 / 251 ms | −29 % |
+| Réouverture d’un deck enregistré | 631 ms | 487 ms | −20 % |
+| Défilement 250 cartes, grille 8 (occupé par cran, médiane) | 73 ms | 44 ms | −39 % |
+| Défilement 250 cartes, grille 7 | 64 ms | 35 ms | −45 % |
+| Défilement 250 cartes, liste | 118–143 ms | 103–105 ms | −20 % |
+| Export PDF de 100 cartes | 9,8 s | 3,3–4,0 s | −60 % |
+| Mémoire maximale du générateur PDF | 557 Mo | 396 Mo | −29 % |
+
+Decks Moxfield réels (un deck par ligne, decks différents) :
+
+| Deck | Code | Interface occupée | Plus long blocage | Mise en place | Export PDF | Mémoire PDF |
+|---|---|---:|---:|---:|---:|---:|
+| 3 | avant | 14,2 s | 259 ms | 259 ms | 7,4 s | 416 Mo |
+| 5 | avant | 12,5 s | 237 ms | 237 ms | 6,3 s | 361 Mo |
+| 7 | avant | 16,3 s | 245 ms | 244 ms | 5,6 s | 295 Mo |
+| 4 | après | 7,5 s | 94 ms | 61 ms | 2,5 s | 277 Mo |
+| 8 | après | 8,2 s | 100 ms | 57 ms | 2,5 s | 286 Mo |
+
+Taille et nombre de pages des PDF du banc : identiques avant et après.
+
+### Optimisations retenues
+
+- `perf: load requests, reportlab and other unneeded modules after startup`
+  et `perf: keep ReportLab off the startup path…` : imports paresseux
+  (PEP 810, `__lazy_modules__`, ignoré avant Python 3.15) ; les threads
+  d’aperçu créent leur session HTTP à leur premier travail.
+- `perf: scroll the hidden generation log only once it is shown` : chaque
+  `see("end")` sur le journal remesurait tout le texte ; avec les milliers de
+  lignes d’un vrai deck, le coût croissait comme le carré du journal.
+- `perf: run the window icon handlers for the toplevel only` : les liaisons
+  `<Map>`/`<Destroy>` de la fenêtre s’exécutaient pour chaque widget.
+- `perf: skip redundant horizontal scrollbar updates of the preview` : la
+  barre horizontale redessinait son image étirée à chaque cran vertical.
+- `perf: prepare PDF images in parallel worker threads` et
+  `perf: free each PDF image stream once it is written into the file` :
+  décodage et compression des images du PDF en parallèle, octets identiques.
+
+### Écartées ou sans gain
+
+- Décodage PNG par Tk au lieu de Pillow (pixels identiques, plus lent).
+- Enregistrement du deck en arrière-plan (changerait le moment des messages).
+- Thème, palette, panneau de filtres : le coût est le travail de Tk lui-même.
+- Import paresseux de `requests` dans le générateur PDF : 1 à 3 %.
+- Taille de la marge de tuiles (`PREVIEW_TILE_OVERSCAN_ROWS`) : sans effet.
+
+### Budgets non atteints
+
+- Défilement : 16 ms au p95 par cran avec 250 cartes. Le code Python ne prend
+  que 3 à 12 ms par cran ; le reste est le travail de Tk pour afficher
+  (5–6 ms) ou déplacer (1–3 ms) chaque tuile, qui dépend du nombre de widgets
+  par tuile. L’atteindre demanderait de changer la structure des tuiles.
+- Aucun blocage de plus de 50 ms : il en reste pendant le défilement des
+  listes et au début de chaque export PDF (le même nombre avant et après).
