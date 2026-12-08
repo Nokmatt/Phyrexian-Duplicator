@@ -82,6 +82,19 @@ def keyboard_target(
     return max(0, min(count - 1, moves[key]))
 
 
+LIST_KEYS = frozenset({"Up", "Down", "Prior", "Next", "Home", "End"})
+
+
+def copy_list_target(current: int, key: str, count: int, page_rows: int) -> int | None:
+    """Copy selected after ``key`` in the vertical list of copies.
+
+    Left and Right do not move in a single column: they stay with the window.
+    """
+    if key not in LIST_KEYS:
+        return None
+    return keyboard_target(current, key, count, 1, page_rows)
+
+
 def dialog_size(
     owner: tuple[int, int],
     work_area: tuple[int, int],
