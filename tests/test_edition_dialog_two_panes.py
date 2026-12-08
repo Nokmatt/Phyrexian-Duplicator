@@ -19,7 +19,7 @@ import pytest
 from PIL import Image
 
 import gui
-from edition_gallery import EditionGallery
+from edition_gallery import CopyList, CopyRow, EditionGallery
 from tests.support import dynamic_attribute
 from tests.test_edition_previews import (
     LocalDeck,
@@ -35,6 +35,25 @@ State = dict[str, object]
 
 def gallery_of(state: State) -> EditionGallery:
     return cast(EditionGallery, state["gallery"])
+
+
+def copy_list_of(state: State) -> CopyList:
+    return cast(CopyList, state["copy_list"])
+
+
+def row_point(copies: CopyList, copy_index: int) -> tuple[int, int]:
+    """Coordonnées (fenêtre du canvas) du milieu d’une ligne d’exemplaire."""
+    left, top, right, bottom = copies.row_box(copy_index)
+    offset = copies.canvas.canvasy(0)
+    return round((left + right) / 2), round((top + bottom) / 2 - offset)
+
+
+def drawn_texts(canvas: tk.Canvas, tag: str) -> list[str]:
+    return [
+        item_option(canvas, item, "text")
+        for item in canvas.find_withtag(tag)
+        if item_type(canvas, item) == "text"
+    ]
 
 
 def cell_point(gallery: EditionGallery, position: int) -> tuple[int, int]:
@@ -407,12 +426,10 @@ def test_every_size_keeps_the_card_the_list_and_the_footer_visible(
         if size[0] >= 1600:
             assert gallery.columns == 3
         assert gallery.winfo_viewable() and gallery.canvas.winfo_height() > 100
-        segments = cast(list[ttk.Radiobutton], state["copy_segments"])
-        assert [segment.cget("text") for segment in segments] == [
-            "Exemplaire 1",
-            "Exemplaire 2",
-            "Exemplaire 3",
-        ]
+        copies = copy_list_of(state)
+        assert copies.winfo_viewable() and copies.canvas.winfo_height() > 100
+        # The list stays left of the large image, inside the card pane.
+        assert copies.winfo_rootx() + copies.winfo_width() <= image.winfo_rootx()
         pending: list[tk.Misc] = [cast(ttk.Frame, state["footer"])]
         while pending:
             widget = pending.pop()
@@ -425,16 +442,22 @@ def test_every_size_keeps_the_card_the_list_and_the_footer_visible(
         finish_dialog(state, "Annuler")
 
 
-def test_copy_tabs_edit_one_copy_at_a_time(tmp_path: Path) -> None:
+def test_copy_list_edits_one_copy_at_a_time(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 3)
     deck.cards[0].update(set="dom")
     deck.cards[1].update(set="m19")
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
-        segments = cast(list[ttk.Radiobutton], state["copy_segments"])
-        assert segments[0].cget("text") == "Exemplaire 1 · DOM"
-        segments[2].invoke()
-        assert state["active_copy"] == 2
+        copies = copy_list_of(state)
+        app.root.update()
+        assert copies.title.cget("text") == "Exemplaires (3)"
+        assert copies.rows == [CopyRow(0, "DOM")] * 3
+        # Each row: the copy's number alone in its badge, then the set code.
+        assert drawn_texts(copies.canvas, "row") == ["1", "DOM", "2", "DOM", "3", "DOM"]
+
+        x, y = row_point(copies, 2)
+        copies.canvas.event_generate("<Button-1>", x=x, y=y)
+        assert state["active_copy"] == 2 and copies.selected == 2
         gallery = gallery_of(state)
         gallery.choose(1)
         assert [row["selected_id"] for row in popup_rows(state)] == [
@@ -442,11 +465,77 @@ def test_copy_tabs_edit_one_copy_at_a_time(tmp_path: Path) -> None:
             "front",
             "two",
         ]
-        assert segments[2].cget("text") == "Exemplaire 3 · M19"
-        segments[0].invoke()
-        assert gallery.selected == 0
+        app.root.update()
+        assert copies.rows[2] == CopyRow(1, "M19")
+        assert drawn_texts(copies.canvas, "row")[-2:] == ["3", "M19"]
+
+        # The keyboard moves in the list; Left and Right do not.
+        copies.canvas.focus_force()
+        app.root.update()
+        copies.canvas.event_generate("<Home>")
+        assert state["active_copy"] == 0 and gallery.selected == 0
+        copies.canvas.event_generate("<Down>")
+        assert state["active_copy"] == 1
+        copies.canvas.event_generate("<Right>")
+        assert state["active_copy"] == 1
         finish_dialog(state, "Appliquer")
         assert deck.item["copy_printing_ids"] == ["front", "front", "two"]
+
+
+def test_copy_list_shows_the_thumbnail_of_each_chosen_printing(
+    tmp_path: Path,
+) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        copies = copy_list_of(state)
+        wait_for(app.root, lambda: bool(copies.photos.get(0)))
+        width, height = photo_size(copies.photos[0])
+        # The illustration alone, filling the art-shaped box.
+        assert (width, height) == (56, 41)
+        images = [
+            item
+            for item in copies.canvas.find_withtag("row")
+            if item_type(copies.canvas, item) == "image"
+        ]
+        assert len(images) == 2
+        # Another printing for one copy brings its own thumbnail.
+        gallery_of(state).choose(1)
+        wait_for(app.root, lambda: bool(copies.photos.get(1)))
+        finish_dialog(state, "Annuler")
+
+
+def test_wheel_over_the_copy_list_scrolls_it_not_the_gallery(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 30)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        window = cast(tk.Toplevel, state["window"])
+        copies = copy_list_of(state)
+        gallery = gallery_of(state)
+        app.root.update()
+        before = scrolled(gallery)
+        with patch.object(window, "winfo_containing", return_value=copies.canvas):
+            copies.canvas.event_generate("<MouseWheel>", delta=-120)
+        yview = cast(
+            Callable[[], tuple[float, float]], dynamic_attribute(copies.canvas, "yview")
+        )
+        assert yview()[0] > 0
+        assert scrolled(gallery) == before
+        # Selecting the last copy keeps its row in view.
+        copies.canvas.focus_force()
+        app.root.update()
+        copies.canvas.event_generate("<End>")
+        assert state["active_copy"] == 29
+        assert yview()[1] > 0.99
+        finish_dialog(state, "Annuler")
+
+
+def test_a_single_copy_has_no_list(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        assert state["copy_list"] is None
+        finish_dialog(state, "Annuler")
 
 
 def test_filters_update_the_list_and_its_count(tmp_path: Path) -> None:

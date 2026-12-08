@@ -1,4 +1,4 @@
-"""Virtualized edition gallery of the « Choisir l’édition » window.
+"""Virtualized edition gallery and copy list of the « Choisir l’édition » window.
 
 Only the visible cells (plus one row of margin) exist as canvas items, so a
 card with hundreds of printings keeps a bounded number of Tk objects. The
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from src.app.core.edition_gallery import (
     CapsuleStyle,
+    copy_list_target,
     gallery_columns,
     keyboard_target,
     thumbnail_order,
@@ -478,4 +479,297 @@ class EditionGallery(ttk.Frame):
         )
         if target is not None and target != current:
             self.choose(self.entries[target].candidate)
+        return "break"
+
+
+# Vertical list of the copies, left of the large image.
+COPY_ROW_HEIGHT = 64
+COPY_ROW_PAD = 4
+# Illustration only, at about the shape of the card's art frame.
+COPY_THUMB_BOUNDS = (56, 41)
+COPY_LIST_WIDTH = 180
+
+
+class CopyRow(NamedTuple):
+    """One copy of the card: its printing and that printing's set code."""
+
+    candidate: int
+    code: str
+
+
+class CopyList(ttk.Frame):
+    """Scrolling list of the copies: thumbnail, number badge and set code."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        palette: Mapping[str, str],
+        *,
+        on_select: Callable[[int], None],
+        on_visible: Callable[[list[int]], None],
+    ) -> None:
+        super().__init__(parent, width=COPY_LIST_WIDTH)
+        self.palette = palette
+        self.on_select = on_select
+        self.on_visible = on_visible
+        self.rows: list[CopyRow] = []
+        self.selected = 0
+        self.hovered: int | None = None
+        self.photos: dict[int, ImageTk.PhotoImage | None] = {}
+        self._paint_job: str | None = None
+        self._reported: tuple[int, ...] | None = None
+        self.badge_font = font.Font(root=self, family="Segoe UI", size=9, weight="bold")
+        self.code_font = font.Font(root=self, family="Segoe UI", size=10)
+        self.title = ttk.Label(self, style="Muted.TLabel")
+        self.title.pack(side="top", anchor="w", pady=(0, 4))
+        self.canvas = tk.Canvas(
+            self,
+            width=COPY_LIST_WIDTH,
+            highlightthickness=2,
+            borderwidth=0,
+            takefocus=1,
+            background=palette["surface"],
+            highlightbackground=palette["surface"],
+            highlightcolor=palette["accent"],
+        )
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda _event: self._layout())
+        self.canvas.bind("<Motion>", self._motion)
+        self.canvas.bind("<Leave>", self._leave)
+        self.canvas.bind("<Button-1>", self._click)
+        for key in ("Up", "Down", "Prior", "Next", "Home", "End"):
+            self.canvas.bind(f"<{key}>", self._key)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.canvas.bind(sequence, self.scroll)
+        self.bind("<Destroy>", self._destroyed, add="+")
+
+    def _destroyed(self, event: tk.Event[tk.Misc]) -> None:
+        if event.widget is self and self._paint_job is not None:
+            self.after_cancel(self._paint_job)
+            self._paint_job = None
+
+    # Data -----------------------------------------------------------------
+
+    def set_rows(self, rows: list[CopyRow]) -> None:
+        self.rows = rows
+        self.title.configure(text=f"Exemplaires ({len(rows)})")
+        self._layout()
+
+    def set_row(self, copy_index: int, row: CopyRow) -> None:
+        """Another printing for this copy: new code, thumbnail asked again."""
+        if self.rows[copy_index] != row:
+            self.rows[copy_index] = row
+            self._reported = None
+            self.schedule_repaint()
+
+    def select(self, copy_index: int) -> None:
+        """Mark the copy being edited without calling back."""
+        if self.selected != copy_index:
+            self.selected = copy_index
+            self.reveal(copy_index)
+            self.schedule_repaint()
+
+    def set_thumbnail(self, candidate: int, photo: ImageTk.PhotoImage | None) -> None:
+        self.photos[candidate] = photo
+        if any(row.candidate == candidate for row in self.rows):
+            self.schedule_repaint()
+
+    # Geometry ---------------------------------------------------------------
+
+    def _layout(self) -> None:
+        width = max(1, self.canvas.winfo_width())
+        height = len(self.rows) * COPY_ROW_HEIGHT + COPY_ROW_PAD
+        self.canvas.configure(scrollregion=(0, 0, width, max(height, 1)))
+        self.repaint()
+
+    def row_box(self, copy_index: int) -> tuple[int, int, int, int]:
+        inset = int(self.canvas.cget("highlightthickness"))
+        top = COPY_ROW_PAD + copy_index * COPY_ROW_HEIGHT
+        right = max(inset + 1, self.canvas.winfo_width() - 2 * inset - COPY_ROW_PAD)
+        return COPY_ROW_PAD, top, right, top + COPY_ROW_HEIGHT - COPY_ROW_PAD
+
+    def page_rows(self) -> int:
+        return max(1, self.canvas.winfo_height() // COPY_ROW_HEIGHT)
+
+    def reveal(self, copy_index: int) -> None:
+        if not 0 <= copy_index < len(self.rows):
+            return
+        _left, top, _right, bottom = self.row_box(copy_index)
+        total = float(self.canvas.cget("scrollregion").split()[-1] or 1)
+        view_top = self.canvas.canvasy(0)
+        view_height = self.canvas.winfo_height()
+        if top < view_top:
+            self.canvas.yview_moveto(max(0, top - COPY_ROW_PAD) / total)
+        elif bottom > view_top + view_height:
+            self.canvas.yview_moveto(
+                max(0, bottom + COPY_ROW_PAD - view_height) / total
+            )
+
+    def _yview(self, *args: str) -> None:
+        # Same as the gallery: Tk 9 scrollbars send fractional steps.
+        self.canvas.tk.call(str(self.canvas), "yview", *args)
+        self.schedule_repaint()
+
+    def scroll(self, event: tk.Event[tk.Misc]) -> str:
+        steps = -1 if event.num == 4 or event.delta > 0 else 1
+        self.canvas.yview_scroll(steps * 2, "units")
+        self.schedule_repaint()
+        return "break"
+
+    # Painting ---------------------------------------------------------------
+
+    def schedule_repaint(self) -> None:
+        if self._paint_job is None:
+            self._paint_job = self.after_idle(self.repaint)
+
+    def visible_rows(self, margin_rows: int = 1) -> range:
+        return visible_cells(
+            self.canvas.canvasy(0),
+            self.canvas.winfo_height(),
+            COPY_ROW_HEIGHT,
+            len(self.rows),
+            1,
+            margin_rows=margin_rows,
+        )
+
+    def repaint(self) -> None:
+        if self._paint_job is not None:
+            self.after_cancel(self._paint_job)
+            self._paint_job = None
+        self.canvas.delete("row")
+        drawn = self.visible_rows()
+        for copy_index in drawn:
+            self._paint_row(copy_index)
+        candidates = tuple(dict.fromkeys(self.rows[index].candidate for index in drawn))
+        wanted = {row.candidate for row in self.rows}
+        for candidate in [index for index in self.photos if index not in wanted]:
+            del self.photos[candidate]
+        if candidates != self._reported:
+            self._reported = candidates
+            self.on_visible(list(candidates))
+
+    def _paint_row(self, copy_index: int) -> None:
+        row = self.rows[copy_index]
+        colors = self.palette
+        canvas = self.canvas
+        left, top, right, bottom = self.row_box(copy_index)
+        selected = copy_index == self.selected
+        if selected:
+            fill = colors["accent_soft"]
+        elif copy_index == self.hovered:
+            fill = colors["tab_hover"]
+        else:
+            fill = colors["surface_alt"]
+        canvas.create_rectangle(
+            left,
+            top,
+            right,
+            bottom,
+            fill=fill,
+            outline=colors["accent"] if selected else colors["border"],
+            width=2 if selected else 1,
+            tags="row",
+        )
+        thumb_w, thumb_h = COPY_THUMB_BOUNDS
+        middle = (top + bottom) / 2
+        thumb_left = left + 6
+        photo = self.photos.get(row.candidate, False)
+        if photo:
+            # Same direct Tk command as the gallery keeps the module fully typed.
+            canvas.tk.call(
+                str(canvas),
+                "create",
+                "image",
+                thumb_left + thumb_w / 2,
+                middle,
+                "-image",
+                str(photo),
+                "-tags",
+                "row",
+            )
+        else:
+            canvas.create_rectangle(
+                thumb_left,
+                middle - thumb_h / 2,
+                thumb_left + thumb_w,
+                middle + thumb_h / 2,
+                outline=colors["border"],
+                dash=(2, 2),
+                tags="row",
+            )
+        # Number badge: a thick line with round caps, as the DPI capsules.
+        badge_left = thumb_left + thumb_w + 12
+        number = canvas.create_text(
+            badge_left,
+            middle,
+            anchor="w",
+            text=str(copy_index + 1),
+            fill=colors["surface"] if selected else colors["text"],
+            font=self.badge_font,
+            tags="row",
+        )
+        x0, y0, x1, y1 = canvas.bbox(number)
+        height = y1 - y0 + 4
+        width = max(x1 - x0, height)
+        center = x0 + (x1 - x0) / 2
+        badge = canvas.create_line(
+            center - width / 2 + height / 2 - 2,
+            middle,
+            center + width / 2 - height / 2 + 2,
+            middle,
+            fill=colors["accent"] if selected else colors["border"],
+            width=height,
+            capstyle="round",
+            tags="row",
+        )
+        canvas.tag_lower(badge, number)
+        if row.code:
+            canvas.create_text(
+                x1 + height / 2 + 10,
+                middle,
+                anchor="w",
+                text=row.code,
+                fill=colors["text"],
+                font=self.code_font,
+                tags="row",
+            )
+
+    # Interaction --------------------------------------------------------------
+
+    def index_at(self, y: int) -> int | None:
+        canvas_y = self.canvas.canvasy(y) - COPY_ROW_PAD / 2
+        copy_index = int(canvas_y // COPY_ROW_HEIGHT)
+        return copy_index if canvas_y >= 0 and copy_index < len(self.rows) else None
+
+    def _motion(self, event: tk.Event[tk.Misc]) -> None:
+        copy_index = self.index_at(event.y)
+        if copy_index != self.hovered:
+            self.hovered = copy_index
+            self.schedule_repaint()
+
+    def _leave(self, _event: tk.Event[tk.Misc]) -> None:
+        if self.hovered is not None:
+            self.hovered = None
+            self.schedule_repaint()
+
+    def _click(self, event: tk.Event[tk.Misc]) -> None:
+        self.canvas.focus_set()
+        copy_index = self.index_at(event.y)
+        if copy_index is not None:
+            self.choose(copy_index)
+
+    def choose(self, copy_index: int) -> None:
+        """Edit ``copy_index`` as the user would, calling back."""
+        self.select(copy_index)
+        self.on_select(copy_index)
+
+    def _key(self, event: tk.Event[tk.Misc]) -> str:
+        target = copy_list_target(
+            self.selected, event.keysym, len(self.rows), self.page_rows()
+        )
+        if target is not None and target != self.selected:
+            self.choose(target)
         return "break"

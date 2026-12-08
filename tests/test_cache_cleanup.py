@@ -177,3 +177,50 @@ def test_preparing_or_exporting_waits_for_the_cache_cleanup() -> None:
             browse_session()
         browse.assert_not_called()
         app.clearing_cache = False
+
+
+def test_directory_size_adds_nested_files_and_skips_missing_folders(
+    tmp_path: Path,
+) -> None:
+    previews, images = tmp_path / "previews", tmp_path / "images"
+    (previews / "nested").mkdir(parents=True)
+    images.mkdir()
+    (previews / "a.img").write_bytes(b"x" * 10)
+    (previews / "nested" / "b.img").write_bytes(b"x" * 5)
+    (images / "card.png").write_bytes(b"x" * 100)
+    folders = (previews, images, tmp_path / "missing")
+    assert cache_cleanup.directory_size(folders) == 115
+
+
+def _wait_for_cache_size(app: gui.DeckPrintApp, text: str) -> None:
+    poll = cast(Callable[[], None], dynamic_attribute(app, "_poll_events"))
+    for _ in range(300):
+        poll()
+        if app.cache_size_label.cget("text") == text:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"taille affichée : {app.cache_size_label.cget('text')!r}")
+
+
+def test_cache_size_shows_beside_the_trash_button_and_follows_a_cleanup(
+    tmp_path: Path,
+) -> None:
+    previews, images = tmp_path / "cache" / "previews", tmp_path / "images"
+    previews.mkdir(parents=True)
+    images.mkdir()
+    (previews / "a.img").write_bytes(b"x" * 3 * 1024 * 1024)
+    (images / "b.png").write_bytes(b"x" * 1024 * 1024)
+    with (
+        patch.object(gui, "PREVIEW_DIR", previews),
+        patch.object(gui, "IMAGES_DIR", images),
+        patch.object(gui.messagebox, "askyesno", return_value=True),
+        _hidden_app() as app,
+    ):
+        _wait_for_cache_size(app, "4,0 Mo")
+        label = app.cache_size_label
+        assert label.winfo_parent() == app.clear_cache_button.winfo_parent()
+        column = int(label.grid_info()["column"])
+        assert column == int(app.clear_cache_button.grid_info()["column"]) + 1
+        app.clear_cache_button.invoke()
+        _drain_events(app)
+        _wait_for_cache_size(app, "0 octets")

@@ -1493,16 +1493,6 @@
     {
      "size": [20, 20],
      "mode": "RGBA",
-     "sha256": "3c6c2da038245901e566988cd63444e336360874b439acd9957b51dd4024bf0d"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
-     "sha256": "ca56d5b50eeb2d69a46485e265871299368154d894cd7b30be45fd1a98d7c909"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
      "sha256": "fbef259d6c09cc934af122cb6d6f37d9440b99624431a3e022e9246eae5ce12b"
     },
     {
@@ -1751,16 +1741,6 @@
      "size": [20, 20],
      "mode": "RGBA",
      "sha256": "69b38afa0b8e6c95979d9df73abfba136258c5e7686e149d116d7e8e4232f99d"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
-     "sha256": "3022b3ba5d6fdabbf1b3278311678846e5198bac887cad1514f06b40da5c0ad1"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
-     "sha256": "8fa7c79eaaf8c616feececf7968fcefa4ad76792df3de553c8a6a6d568a07c7a"
     },
     {
      "size": [20, 20],
@@ -2027,16 +2007,6 @@
     {
      "size": [20, 20],
      "mode": "RGBA",
-     "sha256": "de9676e10a66404090b1ca56f824cc1d8e7dfc4b9492d4de42041e110cd2b86e"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
-     "sha256": "f673f6585e3a5b258e339aebfdfcba6654db0f3424c08254393ff4deb7c40419"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
      "sha256": "c522e2d095883530afd7037152bdfc589b87093d3cdafb84485b4866b03b6be7"
     },
     {
@@ -2289,16 +2259,6 @@
     {
      "size": [20, 20],
      "mode": "RGBA",
-     "sha256": "9d9f68f611d8c3ad20fe59a192b541f543d38124a32e78eb4b157637174ba3cc"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
-     "sha256": "18b3cbb7ec3cf283f7086c8bee661dc60718ad654e527c1580601683a98e8d50"
-    },
-    {
-     "size": [20, 20],
-     "mode": "RGBA",
      "sha256": "cc94f77cfb283e10ccb2a1b2f7d7240aecbd92e52150ac55157290b81c7b8aa2"
     },
     {
@@ -2332,7 +2292,7 @@
  "regenerate": "PD_UPDATE_FINGERPRINTS=1 + pytest; see tests/quality_guards.py",
  "environment": {
   "pillow": "13.0.0",
-  "reportlab": "5.1.2",
+  "reportlab": "5.1.3",
   "pypdfium2": "5.15.2"
  }
 }

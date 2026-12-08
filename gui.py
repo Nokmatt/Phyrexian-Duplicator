@@ -41,12 +41,19 @@ from PIL import Image, ImageDraw, ImageTk
 from platformdirs import user_data_path, user_downloads_path
 
 import generator
-from edition_gallery import EditionGallery, GalleryEntry
+from edition_gallery import (
+    COPY_THUMB_BOUNDS,
+    CopyList,
+    CopyRow,
+    EditionGallery,
+    GalleryEntry,
+)
 from edition_picker import EditionPicker, EditionRow, hover_preview_position, monitor_work_area
 from src.app import deck_session, windows_shell
 from src.app.core.edition_gallery import (
     DIALOG_MIN_SIZE,
     LEFT_PANE_SHARE,
+    art_crop_box,
     candidate_capsule_style,
     clamp_sash,
     dialog_size,
@@ -100,6 +107,7 @@ PERF_TRACED_METHODS = (
     "_refresh_prepared_sections", "_relayout_preview_grid", "_sync_virtual_tiles",
     "_add_preview_tile", "_fit_rows_to_tiles", "_show_preview", "_paint_preview_face",
     "_show_copy_popup_preview", "_edition_hover_ready", "_gallery_thumbnail_ready",
+    "_copy_list_thumbnail_ready",
     "_add_scryfall_printings", "_add_placeholder_editions", "_record_image_dpi",
     "_refresh_print_quality", "_offer_format_fallback", "_refresh_candidate_labels",
     "_set_progress", "_end_progress", "_append_log", "_update_export_progress",
@@ -113,11 +121,10 @@ PREVIEW_HOVER_ZOOM = 3
 EDITION_HOVER_CACHE_SIZE = 48
 # Thumbnails of the edition window's list (about 90 KB each).
 GALLERY_THUMBNAIL_CACHE_SIZE = 96
-# Edition window: redraw delays, hover previews kept, copy tabs per row.
+# Edition window: redraw delays and hover previews kept.
 COPY_IMAGE_RESIZE_DELAY_MS = 100
 COPY_HOVER_DELAY_MS = 90
 COPY_HOVER_CACHE_SIZE = 12
-COPY_SEGMENTS_PER_ROW = 6
 PREVIEW_CARD_MIN_WIDTH = 239
 PREVIEW_DENSE_CARD_MIN_WIDTH = 233
 def safe_pdf_name(value: str, default: str) -> str:
@@ -892,6 +899,16 @@ def _cached_copy_thumbnail(
     return render_copy_popup_thumbnail(tuple(path for path, _, _ in files), bounds, stacked)
 
 
+def render_art_crop(path: Path, bounds: tuple[int, int]) -> Image.Image:
+    """The illustration of a card image, filling ``bounds``."""
+    with Image.open(path) as source:
+        image = preview_rgb(source).convert("RGB")
+    with image:
+        art = image.crop(art_crop_box(image.size, bounds))
+    with art:
+        return art.resize(bounds, Image.Resampling.LANCZOS)
+
+
 def thumbnail_faces(card: dict, width: int) -> tuple[tuple[str, str], ...]:
     """Per face: the preview already used elsewhere, and a reduced Scryfall image.
 
@@ -1104,6 +1121,8 @@ class DeckPrintApp:
         self.closed = False
         self.export_pdf_path: Path | None = None
         self.clearing_cache = False
+        self.cache_size_running = False
+        self.cache_size_again = False
         self.session_path = session_path
         self.pending_preparation = None
         self.resume_items = None
@@ -1457,6 +1476,9 @@ class DeckPrintApp:
             foreground=[("disabled", colors["muted"]), ("!disabled", colors["warning"])],
             bordercolor=[("focus", colors["warning"])],
         )
+        # The PDF screen's main actions: larger than the other buttons.
+        for large in ("Large.TButton", "Large.Accent.TButton", "Large.Quality.TButton"):
+            style.configure(large, padding=(20, 12), font=("Segoe UI", 11, "bold"))
         style.configure("Columns.TFrame", background=colors["surface_alt"], padding=2)
         style.layout("Columns.TRadiobutton", style.layout("TButton"))
         style.configure(
@@ -1934,10 +1956,14 @@ class DeckPrintApp:
         self.notebook.grid(row=0, column=0, sticky="nsew")
         self.prep_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
         self.pdf_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
+        self.log_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
         self.notebook.add(self.prep_tab, text="1. Préparation")
         self.notebook.add(self.pdf_tab, text="2. Génération du PDF")
+        self.notebook.add(self.log_tab, text="Journal")
         self._build_preparation_tab()
         self._build_pdf_tab()
+        self._build_log_tab()
+        self._refresh_cache_size()
 
         status = ttk.Frame(outer, style="Status.TFrame", padding=(2, 8, 2, 0))
         status.grid(row=1, column=0, sticky="ew", pady=(5, 0))
@@ -1992,6 +2018,10 @@ class DeckPrintApp:
             settings_actions, "remove", text="Supprimer le cache", command=self._clear_cache,
             style="Quiet.TButton",
         )
+        # Size of what the trash button deletes, measured off the UI thread.
+        self.cache_size_label = ttk.Label(settings_actions, style="Muted.TLabel")
+        self.cache_size_label.action_hint_text = "Taille du cache et des visuels des cartes"
+        self.cache_size_label.bindtags(("DeckAction", *self.cache_size_label.bindtags()))
         self.save_deck_button = self._icon_button(
             settings_actions, "save", text="Enregistrer le deck", command=self._export_session,
             style="Quiet.TButton",
@@ -2007,10 +2037,11 @@ class DeckPrintApp:
             command=lambda: self._set_settings_expanded(not self.settings_content.winfo_manager()),
         )
         for column, button in enumerate((
-            self.clear_cache_button, self.save_deck_button, self.open_deck_button,
-            self.settings_toggle_button,
+            self.clear_cache_button, self.cache_size_label, self.save_deck_button,
+            self.open_deck_button, self.settings_toggle_button,
         )):
             button.grid(row=0, column=column, padx=(0 if column == 0 else 4, 0))
+        self.cache_size_label.grid_configure(padx=(6, 10))
         self.settings_content = ttk.Frame(source_section, style="App.TFrame")
         self.settings_content.grid(row=1, column=0, sticky="ew")
         self.settings_content.columnconfigure(0, weight=1)
@@ -3152,40 +3183,45 @@ class DeckPrintApp:
         ttk.Label(filename, text="Nom du PDF").pack(side="left", padx=(0, 8))
         ttk.Entry(filename, textvariable=self.pdf_name).pack(side="left", fill="x", expand=True)
 
-        ttk.Label(output, textvariable=self.quality_status, style="SurfaceMuted.TLabel").grid(
-            row=3, column=0, sticky="w", pady=(8, 0)
+        # Resolution check right above the generation, where it cannot be missed.
+        quality = ttk.Frame(self.pdf_tab, style="App.TFrame")
+        quality.grid(row=2, column=0, sticky="ew", pady=(4, 10))
+        quality.columnconfigure(0, weight=1)
+        ttk.Label(quality, textvariable=self.quality_status, style="Muted.TLabel").grid(
+            row=0, column=0, sticky="w"
         )
         self.quality_details = self._icon_button(
-            output, "warning", text="Voir les visuels à vérifier", command=self._open_quality_details,
-            style="Quality.TButton", compound="left",
+            quality, "warning", text="Voir les visuels à vérifier", command=self._open_quality_details,
+            style="Large.Quality.TButton", compound="left",
         )
-        self.quality_details.grid(row=3, column=1, sticky="e", padx=(8, 0), pady=(8, 0))
+        self.quality_details.grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.quality_details.grid_remove()
 
         actions = ttk.Frame(self.pdf_tab, style="App.TFrame")
-        actions.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        actions.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         self.generate_button = self._icon_button(
-            actions, "pdf", text="Générer le PDF", command=self.generate,
-            state="disabled", style="Accent.TButton", compound="left",
+            actions, "pdf", text="Générer le PDF d’impression", command=self.generate,
+            state="disabled", style="Large.Accent.TButton", compound="left",
         )
         self.generate_button.pack(side="left")
         self.open_pdf_button = self._icon_button(
-            actions, "file-open", text="Ouvrir le PDF", command=self._open_pdf,
-            state="disabled", style="TButton",
+            actions, "file-open", text="Ouvrir le PDF généré", command=self._open_pdf,
+            state="disabled", style="Large.TButton", compound="left",
         )
-        self.open_pdf_button.pack(side="left", padx=(8, 0))
+        self.open_pdf_button.pack(side="left", padx=(10, 0))
         self.open_folder_button = self._icon_button(
-            actions, "folder-open", text="Ouvrir le dossier", command=self._open_folder,
-            state="disabled", style="TButton",
+            actions, "folder-open", text="Ouvrir le dossier du PDF", command=self._open_folder,
+            state="disabled", style="Large.TButton", compound="left",
         )
-        self.open_folder_button.pack(side="left", padx=(8, 0))
+        self.open_folder_button.pack(side="left", padx=(10, 0))
 
-        log_frame = ttk.LabelFrame(
-            self.pdf_tab, text="Journal de génération", padding=10, style="TLabelframe"
-        )
-        log_frame.grid(row=3, column=0, sticky="nsew")
-        log_frame.rowconfigure(1, weight=1)
-        log_frame.columnconfigure(0, weight=1)
+    def _build_log_tab(self) -> None:
+        """The generation journal, in its own tab."""
+        self.log_tab.columnconfigure(0, weight=1)
+        self.log_tab.rowconfigure(1, weight=1)
+        ttk.Label(self.log_tab, text="Journal de génération", style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        log_frame = self.log_tab
         self.log = tk.Text(
             log_frame, height=14, wrap="word", state="disabled", font=("Consolas", 9),
             background=self.ui_colors["surface_alt"], foreground=self.ui_colors["text"],
@@ -3194,13 +3230,6 @@ class DeckPrintApp:
             highlightthickness=1, highlightbackground=self.ui_colors["border"],
             highlightcolor=self.ui_colors["accent"], padx=10, pady=8,
         )
-        self.log_expanded = False
-        self.log_toggle = self._icon_button(
-            log_frame, "down", text="Agrandir le journal", compound="left",
-            style="Quiet.TButton",
-            command=lambda: self._set_log_expanded(not self.log_expanded),
-        )
-        self.log_toggle.grid(row=0, column=0, sticky="e", pady=(0, 4))
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scrollbar.set)
         self.log.grid(row=1, column=0, sticky="nsew")
@@ -3208,14 +3237,10 @@ class DeckPrintApp:
         self.log_scroll_pending = False
         self.log.bind("<Map>", self._scroll_log_when_shown, add="+")
         scrollbar.grid(row=1, column=1, sticky="ns")
-        self._set_log_expanded(False)
 
-    def _set_log_expanded(self, expanded: bool) -> None:
-        self.log_expanded = expanded
-        self.pdf_tab.rowconfigure(3, weight=int(expanded))
-        self.log.configure(height=14 if expanded else 4)
-        self.log_toggle.configure(text="Réduire le journal" if expanded else "Agrandir le journal")
-        self._set_action_icon(self.log_toggle, "up" if expanded else "down")
+    def _show_log(self) -> None:
+        """A failure points to the journal: show its tab, on its last entries."""
+        self.notebook.select(self.log_tab)
         self.log.see("end")
 
     def _set_settings_expanded(self, expanded: bool) -> None:
@@ -3396,10 +3421,36 @@ class DeckPrintApp:
 
         threading.Thread(target=clear, daemon=True).start()
 
+    def _refresh_cache_size(self) -> None:
+        """Measure the cache on a worker thread; the label follows when it is done."""
+        if self.cache_size_running:
+            self.cache_size_again = True
+            return
+        self.cache_size_running = True
+
+        def measure() -> None:
+            try:
+                size: int | None = cache_cleanup.directory_size((PREVIEW_DIR, IMAGES_DIR))
+            except OSError:
+                size = None
+            self.events.put(("cache_size", size))
+
+        threading.Thread(target=measure, name="cache-size", daemon=True).start()
+
+    def _cache_size_measured(self, size: int | None) -> None:
+        self.cache_size_running = False
+        text = "" if size is None else cache_cleanup.format_size(size)
+        if self.cache_size_label.cget("text") != text:
+            self.cache_size_label.configure(text=text)
+        if self.cache_size_again:
+            self.cache_size_again = False
+            self._refresh_cache_size()
+
     def _cache_cleared(self, result: cache_cleanup.CleanupResult | Exception) -> None:
         self.clearing_cache = False
         self.clear_cache_button.configure(state="normal")
         self._update_export_buttons()
+        self._refresh_cache_size()
         if isinstance(result, Exception):
             message = f"Suppression du cache interrompue : {result}"
             self.status.set(message)
@@ -4239,6 +4290,7 @@ class DeckPrintApp:
         self._append_log(message)
 
     def _finish_preparation(self) -> None:
+        self._refresh_cache_size()
         self.preparation_cancel = None
         self.stop_preparation_button.grid_remove()
         self.checking_preparation = False
@@ -5221,7 +5273,8 @@ class DeckPrintApp:
         if row.get("selected_id") != printing_id:
             row["selected_id"] = printing_id
             row.pop("render_key", None)
-            self._label_copy_segment(state, row_index)
+            if state["copy_list"] is not None:
+                state["copy_list"].set_row(row_index, self._copy_row(state, row_index))
             if active:
                 # A click on the hovered cell already shows this printing; a key
                 # press elsewhere must not leave the hovered one on screen.
@@ -5355,8 +5408,8 @@ class DeckPrintApp:
         state = self.copy_popup_state
         if state is None or not 0 <= copy_index < len(state["rows"]):
             return
-        if state["copy_variable"].get() != copy_index:
-            state["copy_variable"].set(copy_index)
+        if state["copy_list"] is not None:
+            state["copy_list"].select(copy_index)
         if state["active_copy"] == copy_index:
             return
         self._end_copy_hover(state, restore=False)
@@ -5369,15 +5422,71 @@ class DeckPrintApp:
         self._update_copy_edition_arrows()
         self._queue_copy_popup_preview(copy_index)
 
-    def _label_copy_segment(self, state: dict, row_index: int) -> None:
-        segments = state.get("copy_segments")
-        if not segments:
-            return
+    @staticmethod
+    def _copy_row(state: dict, row_index: int) -> CopyRow:
+        """The printing chosen for one copy, as the list of copies shows it."""
         cards = state["item"]["candidates"]
         index = state["rows"][row_index]["choice"].current()
         code = str(cards[index].get("set") or "").upper() if 0 <= index < len(cards) else ""
-        label = f"Exemplaire {row_index + 1}"
-        segments[row_index].configure(text=f"{label} · {code}" if code else label)
+        return CopyRow(index, code)
+
+    def _request_copy_list_thumbnails(self, order: list[int]) -> None:
+        """Load the thumbnails of the copies in view, shared with the gallery cache."""
+        state = self.copy_popup_state
+        if state is None or state["copy_list"] is None:
+            return
+        copy_list = state["copy_list"]
+        tickets = state["copy_thumb_tickets"]
+        wanted = set(order)
+        for index, (_key, ticket) in list(tickets.items()):
+            if index not in wanted:
+                ticket.set()
+                del tickets[index]
+        cards = state["item"]["candidates"]
+        bounds = COPY_THUMB_BOUNDS
+        for index in order:
+            if index in tickets or index in copy_list.photos:
+                continue
+            # The front face alone: its illustration stands for the printing.
+            # The bounds are not card-shaped, so these keys never meet the gallery's.
+            faces = thumbnail_faces(cards[index], bounds[0])[:1]
+            key = faces, bounds
+            if not faces or key in state["thumb_failed"]:
+                copy_list.set_thumbnail(index, None)
+                continue
+            if (cached := self.gallery_thumbnails.get(key)) is not None:
+                self.gallery_thumbnails.move_to_end(key)
+                copy_list.set_thumbnail(index, ImageTk.PhotoImage(cached, master=copy_list))
+                continue
+            ticket = threading.Event()
+            tickets[index] = key, ticket
+            self.preview_jobs.put(
+                ("copy_list_thumbnail", state["generation"], ticket, index, faces, bounds),
+                priority=1,
+            )
+
+    def _copy_list_thumbnail_ready(
+        self, generation: object, ticket: threading.Event, index: int,
+        faces: tuple[tuple[str, str], ...], bounds: tuple[int, int],
+        thumbnail: Image.Image | None, error: str = "",
+    ) -> None:
+        if thumbnail is not None:
+            self.gallery_thumbnails[(faces, bounds)] = thumbnail
+            while len(self.gallery_thumbnails) > GALLERY_THUMBNAIL_CACHE_SIZE:
+                self.gallery_thumbnails.popitem(last=False)
+        state = self.copy_popup_state
+        if state is None or state["generation"] is not generation:
+            return
+        if thumbnail is None and not ticket.is_set():
+            state["thumb_failed"].add((faces, bounds))
+        entry = state["copy_thumb_tickets"].get(index)
+        if entry is None or entry[1] is not ticket or ticket.is_set():
+            return
+        del state["copy_thumb_tickets"][index]
+        copy_list = state["copy_list"]
+        copy_list.set_thumbnail(
+            index, None if thumbnail is None else ImageTk.PhotoImage(thumbnail, master=copy_list)
+        )
 
     def _gallery_entries(self, item: dict, indices: list[int]) -> list[GalleryEntry]:
         cards = item.get("candidates", [])
@@ -5537,8 +5646,14 @@ class DeckPrintApp:
         if grab and window.tk.call("winfo", "class", grab) == "ComboboxPopdown":
             return None
         pointed = window.winfo_containing(event.x_root, event.y_root)
+        if pointed is None:
+            return None
+        if (copy_list := state["copy_list"]) is not None and (
+            str(pointed) + "."
+        ).startswith(str(copy_list) + "."):
+            return copy_list.scroll(event)
         pane = str(state["list_pane"])
-        if pointed is not None and (str(pointed) + ".").startswith(pane + "."):
+        if (str(pointed) + ".").startswith(pane + "."):
             return state["gallery"].scroll(event)
         return None
 
@@ -5655,23 +5770,21 @@ class DeckPrintApp:
         panes.add(card_pane, weight=3)
         panes.add(list_pane, weight=2)
 
-        # Card pane: copy selector, large image, then the controls of this printing.
-        copy_variable = tk.IntVar(popup, value=0)
-        segments = []
+        # Card pane: the list of copies, then the large image and the controls of
+        # the copy being edited.
+        copy_list = None
+        card_body = card_pane
         if not single:
-            copies_bar = ttk.Frame(card_pane)
-            copies_bar.pack(fill="x", pady=(0, 6))
-            for copy_index in range(quantity):
-                segment = ttk.Radiobutton(
-                    copies_bar, text=f"Exemplaire {copy_index + 1}", value=copy_index,
-                    variable=copy_variable, style="Columns.TRadiobutton",
-                    command=lambda i=copy_index: self._activate_copy(i),
-                )
-                row, column = divmod(copy_index, COPY_SEGMENTS_PER_ROW)
-                segment.grid(row=row, column=column, sticky="ew", padx=(0, 2), pady=(0, 2))
-                segments.append(segment)
-        image = ttk.Label(card_pane, text="Chargement de l’aperçu…", anchor="center")
-        controls = ttk.Frame(card_pane)
+            copy_list = CopyList(
+                card_pane, self.ui_colors,
+                on_select=self._activate_copy,
+                on_visible=self._request_copy_list_thumbnails,
+            )
+            copy_list.pack(side="left", fill="y", padx=(0, 10))
+            card_body = ttk.Frame(card_pane)
+            card_body.pack(side="left", fill="both", expand=True)
+        image = ttk.Label(card_body, text="Chargement de l’aperçu…", anchor="center")
+        controls = ttk.Frame(card_body)
         controls.pack(side="bottom", fill="x", pady=(6, 0))
         image.pack(fill="both", expand=True)
         navigation = ttk.Frame(controls)
@@ -5757,7 +5870,7 @@ class DeckPrintApp:
             "controls": controls, "panes": panes, "card_pane": card_pane,
             "list_pane": list_pane, "image": image, "gallery": gallery, "count": count,
             "previous_edition": previous_edition, "next_edition": next_edition,
-            "copy_variable": copy_variable, "copy_segments": segments, "active_copy": 0,
+            "copy_list": copy_list, "copy_thumb_tickets": {}, "active_copy": 0,
             "thumb_tickets": {}, "thumb_failed": set(), "hover_cache": OrderedDict(),
             "hover_index": None,
             "footer": footer, "footer_start": footer_start, "footer_end": footer_end,
@@ -5777,7 +5890,8 @@ class DeckPrintApp:
                 "selected_id": str(candidates[selected_index].get("id", "")),
                 "photo": None,
             })
-            self._label_copy_segment(state, copy_index)
+        if copy_list is not None:
+            copy_list.set_rows([self._copy_row(state, i) for i in range(quantity)])
 
         state["apply_previous"] = self._icon_button(
             footer_start, "back", text="Carte précédente", compound="left", style="Quiet.TButton",
@@ -5837,9 +5951,10 @@ class DeckPrintApp:
         self._end_copy_hover(state, restore=False)
         if state.get("resize_job"):
             self.root.after_cancel(state["resize_job"])
-        for _key, ticket in state["thumb_tickets"].values():
-            ticket.set()
-        state["thumb_tickets"].clear()
+        for tickets in (state["thumb_tickets"], state["copy_thumb_tickets"]):
+            for _key, ticket in tickets.values():
+                ticket.set()
+            tickets.clear()
         for row in state["rows"]:
             if row.get("preview_ticket"):
                 row["preview_ticket"].set()
@@ -6392,7 +6507,11 @@ class DeckPrintApp:
         self._render_quality_details(findings)
         if self.preview_review_all:
             review_items = {id(item) for item, _, _ in findings}
-            if self.preview_review_items != review_items:
+            if not findings and not pending:
+                # Every visual to check is fixed: drop the filter, back to the PDF.
+                self._leave_preview_review()
+                self.notebook.select(self.pdf_tab)
+            elif self.preview_review_items != review_items:
                 self.preview_review_items = review_items
                 self._relayout_preview_if_ready()
         for item, dpi, failed in findings:
@@ -6422,7 +6541,7 @@ class DeckPrintApp:
         else:
             self.waiting_export_checks = False
             self._update_export_buttons()
-            self._end_progress("Visuels vérifiés. Clique sur « Générer le PDF ».", success=True)
+            self._end_progress("Visuels vérifiés. Clique sur « Générer le PDF d’impression ».", success=True)
 
     def _open_quality_details(self) -> None:
         if self.quality_dialog is not None:
@@ -6621,7 +6740,7 @@ class DeckPrintApp:
             job = task.arguments
             try:
                 if job[1] is not self.preview_generation and job[0] not in {
-                    "copy_popup_image", "gallery_thumbnail",
+                    "copy_popup_image", "gallery_thumbnail", "copy_list_thumbnail",
                 }:
                     continue
                 if job[0] == "image":
@@ -6652,7 +6771,7 @@ class DeckPrintApp:
                             thumbnail = render_copy_popup_thumbnail(paths, bounds, stacked)
                         self.events.put(("copy_popup_preview_ready", (
                             generation, row_index, purpose, ticket, thumbnail, "")))
-                elif job[0] == "gallery_thumbnail":
+                elif job[0] in {"gallery_thumbnail", "copy_list_thumbnail"}:
                     _, generation, ticket, index, faces, bounds = job
                     if ticket.is_set():
                         continue
@@ -6665,8 +6784,11 @@ class DeckPrintApp:
                             self._download_preview_file(reduced, path, session)
                         paths.append(path)
                     if not ticket.is_set():
-                        thumbnail = render_popup_image(tuple(paths), bounds, upscale=False)
-                        self.events.put(("gallery_thumbnail_ready", (
+                        if job[0] == "copy_list_thumbnail":
+                            thumbnail = render_art_crop(paths[0], bounds)
+                        else:
+                            thumbnail = render_popup_image(tuple(paths), bounds, upscale=False)
+                        self.events.put((f"{job[0]}_ready", (
                             generation, ticket, index, faces, bounds, thumbnail)))
                 elif job[0] == "edition_hover_image":
                     _, _generation, ticket, uris, paths, bounds = job
@@ -6708,8 +6830,8 @@ class DeckPrintApp:
             self.events.put(("copy_popup_preview_ready", (*job[1:5], None, error)))
         elif job[0] == "edition_hover_image":
             self.events.put(("edition_hover_ready", (job[2], job[3], job[5], None, error)))
-        elif job[0] == "gallery_thumbnail":
-            self.events.put(("gallery_thumbnail_ready", (*job[1:6], None, error)))
+        elif job[0] in {"gallery_thumbnail", "copy_list_thumbnail"}:
+            self.events.put((f"{job[0]}_ready", (*job[1:6], None, error)))
         elif job[0] == "quality_dpi":
             self.events.put(("quality_dpi", (job[1], job[2], None)))
         elif job[0] == "format_dpi":
@@ -7302,6 +7424,8 @@ class DeckPrintApp:
                     self._edition_hover_ready(*value)
                 elif kind == "gallery_thumbnail_ready":
                     self._gallery_thumbnail_ready(*value)
+                elif kind == "copy_list_thumbnail_ready":
+                    self._copy_list_thumbnail_ready(*value)
                 elif kind == "scryfall_printings_ready":
                     generation, *printings = value
                     if generation is self.preview_generation:
@@ -7381,12 +7505,15 @@ class DeckPrintApp:
                         )
                 elif kind == "cache_cleared":
                     self._cache_cleared(value)
+                elif kind == "cache_size":
+                    self._cache_size_measured(value)
                 elif kind == "log":
                     pending_logs.append(value)
                     if self.export_cancel is None or not self.export_cancel.is_set():
                         self._update_export_progress(value)
                 elif kind == "done":
                     self.preview_jobs.resume()
+                    self._refresh_cache_size()
                     code, reported_pdf = value
                     cancelled = self.export_cancel is not None and self.export_cancel.is_set()
                     self.export_cancel = None
@@ -7406,7 +7533,7 @@ class DeckPrintApp:
                     elif cancelled:
                         self._end_progress("Génération arrêtée.", success=False)
                     else:
-                        self._set_log_expanded(True)
+                        self._show_log()
                         self._end_progress(
                             "Aucun PDF produit. Consulte le journal." if code == 0 else
                             f"Échec de génération (code {code}). Consulte le journal.", success=False
@@ -7419,7 +7546,7 @@ class DeckPrintApp:
                     self.process = None
                     self.last_pdf = None
                     self.prepare_button.configure(state="normal")
-                    self._set_log_expanded(True)
+                    self._show_log()
                     self._end_progress("Impossible de lancer le générateur. Consulte le journal.", success=False)
                     self._update_export_buttons()
                     self._append_log("ERREUR : " + value)

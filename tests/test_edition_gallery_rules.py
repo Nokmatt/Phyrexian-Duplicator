@@ -8,8 +8,10 @@ from src.app.core.edition_gallery import (
     DIALOG_DEFAULT_SIZE,
     DIALOG_MIN_SIZE,
     CapsuleStyle,
+    art_crop_box,
     candidate_capsule_style,
     clamp_sash,
+    copy_list_target,
     dialog_size,
     dpi_capsule_style,
     gallery_columns,
@@ -125,3 +127,24 @@ def test_candidate_capsule_reads_the_measurements_of_that_printing() -> None:
     errors = frozenset({3})
     texts = [candidate_capsule_style(i, dpis, errors, 200).text for i in range(4)]
     assert texts == ["320 DPI", "… DPI", "120 DPI !", "DPI ?"]
+
+
+def test_the_copy_list_moves_up_and_down_only() -> None:
+    assert copy_list_target(3, "Down", 10, page_rows=4) == 4
+    assert copy_list_target(3, "Up", 10, page_rows=4) == 2
+    assert copy_list_target(3, "Next", 10, page_rows=4) == 7
+    assert copy_list_target(3, "Prior", 10, page_rows=4) == 0
+    assert copy_list_target(3, "End", 10, page_rows=4) == 9
+    assert copy_list_target(3, "Left", 10, page_rows=4) is None
+    assert copy_list_target(3, "Right", 10, page_rows=4) is None
+
+
+def test_the_art_crop_keeps_the_illustration_at_the_thumbnail_shape() -> None:
+    left, top, right, bottom = art_crop_box((488, 680), (56, 41))
+    # Inside the illustration frame: below the title, above the type line.
+    assert 488 * 0.08 <= left < right <= 488 * 0.92
+    assert 680 * 0.11 <= top < bottom <= 680 * 0.56
+    assert abs((right - left) / (bottom - top) - 56 / 41) < 0.02
+    # A taller box trims the sides instead.
+    left, top, right, bottom = art_crop_box((488, 680), (40, 40))
+    assert abs((right - left) - (bottom - top)) <= 1

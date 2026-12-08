@@ -26,6 +26,30 @@ def clear_directories(directories: Iterable[Path]) -> CleanupResult:
     return CleanupResult(files=totals[0], freed_bytes=totals[1], failures=totals[2])
 
 
+def directory_size(directories: Iterable[Path]) -> int:
+    """Bytes of the files under each directory, without following links."""
+    total = 0
+    pending = [d for d in directories if d.is_dir() and not _is_link(d)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as scan:
+                entries = list(scan)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_junction() or entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                else:
+                    total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                # Removed or locked meanwhile: it simply does not count.
+                continue
+    return total
+
+
 def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 

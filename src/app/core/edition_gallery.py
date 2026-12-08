@@ -82,6 +82,44 @@ def keyboard_target(
     return max(0, min(count - 1, moves[key]))
 
 
+LIST_KEYS = frozenset({"Up", "Down", "Prior", "Next", "Home", "End"})
+
+
+# Illustration of a standard card frame, as fractions of the card's width and height.
+ART_BOX = (0.085, 0.115, 0.915, 0.555)
+
+
+def art_crop_box(
+    size: tuple[int, int], bounds: tuple[int, int]
+) -> tuple[int, int, int, int]:
+    """Part of a ``size`` card image showing its illustration, shaped like ``bounds``.
+
+    The illustration area is trimmed on its long side, around its centre, so the
+    crop fills ``bounds`` without stretching.
+    """
+    width, height = size
+    left, right = ART_BOX[0] * width, ART_BOX[2] * width
+    top, bottom = ART_BOX[1] * height, ART_BOX[3] * height
+    target = bounds[0] / max(1, bounds[1])
+    if (right - left) / (bottom - top) > target:
+        trim = ((right - left) - (bottom - top) * target) / 2
+        left, right = left + trim, right - trim
+    else:
+        trim = ((bottom - top) - (right - left) / target) / 2
+        top, bottom = top + trim, bottom - trim
+    return round(left), round(top), round(right), round(bottom)
+
+
+def copy_list_target(current: int, key: str, count: int, page_rows: int) -> int | None:
+    """Copy selected after ``key`` in the vertical list of copies.
+
+    Left and Right do not move in a single column: they stay with the window.
+    """
+    if key not in LIST_KEYS:
+        return None
+    return keyboard_target(current, key, count, 1, page_rows)
+
+
 def dialog_size(
     owner: tuple[int, int],
     work_area: tuple[int, int],
