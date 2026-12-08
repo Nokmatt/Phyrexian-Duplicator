@@ -1463,6 +1463,9 @@ class DeckPrintApp:
             foreground=[("disabled", colors["muted"]), ("!disabled", colors["warning"])],
             bordercolor=[("focus", colors["warning"])],
         )
+        # The PDF screen's main actions: larger than the other buttons.
+        for large in ("Large.TButton", "Large.Accent.TButton", "Large.Quality.TButton"):
+            style.configure(large, padding=(20, 12), font=("Segoe UI", 11, "bold"))
         style.configure("Columns.TFrame", background=colors["surface_alt"], padding=2)
         style.layout("Columns.TRadiobutton", style.layout("TButton"))
         style.configure(
@@ -3161,33 +3164,37 @@ class DeckPrintApp:
         ttk.Label(filename, text="Nom du PDF").pack(side="left", padx=(0, 8))
         ttk.Entry(filename, textvariable=self.pdf_name).pack(side="left", fill="x", expand=True)
 
-        ttk.Label(output, textvariable=self.quality_status, style="SurfaceMuted.TLabel").grid(
-            row=3, column=0, sticky="w", pady=(8, 0)
+        # Resolution check right above the generation, where it cannot be missed.
+        quality = ttk.Frame(self.pdf_tab, style="App.TFrame")
+        quality.grid(row=2, column=0, sticky="ew", pady=(4, 10))
+        quality.columnconfigure(0, weight=1)
+        ttk.Label(quality, textvariable=self.quality_status, style="Muted.TLabel").grid(
+            row=0, column=0, sticky="w"
         )
         self.quality_details = self._icon_button(
-            output, "warning", text="Voir les visuels à vérifier", command=self._open_quality_details,
-            style="Quality.TButton", compound="left",
+            quality, "warning", text="Voir les visuels à vérifier", command=self._open_quality_details,
+            style="Large.Quality.TButton", compound="left",
         )
-        self.quality_details.grid(row=3, column=1, sticky="e", padx=(8, 0), pady=(8, 0))
+        self.quality_details.grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.quality_details.grid_remove()
 
         actions = ttk.Frame(self.pdf_tab, style="App.TFrame")
-        actions.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        actions.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         self.generate_button = self._icon_button(
-            actions, "pdf", text="Générer le PDF", command=self.generate,
-            state="disabled", style="Accent.TButton", compound="left",
+            actions, "pdf", text="Générer le PDF d’impression", command=self.generate,
+            state="disabled", style="Large.Accent.TButton", compound="left",
         )
         self.generate_button.pack(side="left")
         self.open_pdf_button = self._icon_button(
-            actions, "file-open", text="Ouvrir le PDF", command=self._open_pdf,
-            state="disabled", style="TButton",
+            actions, "file-open", text="Ouvrir le PDF généré", command=self._open_pdf,
+            state="disabled", style="Large.TButton", compound="left",
         )
-        self.open_pdf_button.pack(side="left", padx=(8, 0))
+        self.open_pdf_button.pack(side="left", padx=(10, 0))
         self.open_folder_button = self._icon_button(
-            actions, "folder-open", text="Ouvrir le dossier", command=self._open_folder,
-            state="disabled", style="TButton",
+            actions, "folder-open", text="Ouvrir le dossier du PDF", command=self._open_folder,
+            state="disabled", style="Large.TButton", compound="left",
         )
-        self.open_folder_button.pack(side="left", padx=(8, 0))
+        self.open_folder_button.pack(side="left", padx=(10, 0))
 
     def _build_log_tab(self) -> None:
         """The generation journal, in its own tab."""
@@ -6482,7 +6489,7 @@ class DeckPrintApp:
         else:
             self.waiting_export_checks = False
             self._update_export_buttons()
-            self._end_progress("Visuels vérifiés. Clique sur « Générer le PDF ».", success=True)
+            self._end_progress("Visuels vérifiés. Clique sur « Générer le PDF d’impression ».", success=True)
 
     def _open_quality_details(self) -> None:
         if self.quality_dialog is not None:

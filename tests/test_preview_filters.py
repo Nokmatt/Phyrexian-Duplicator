@@ -352,3 +352,35 @@ def test_quality_action_is_hidden_when_all_visuals_pass() -> None:
         app.image_dpis["https://images.example/0.png"] = 300
         refresh()
         assert app.quality_details.winfo_manager() == ""
+
+
+def test_pdf_actions_are_large_and_the_quality_check_comes_first() -> None:
+    with _hidden_app() as app:
+        buttons = {
+            app.generate_button: (
+                "Générer le PDF d’impression",
+                "Large.Accent.TButton",
+            ),
+            app.open_pdf_button: ("Ouvrir le PDF généré", "Large.TButton"),
+            app.open_folder_button: ("Ouvrir le dossier du PDF", "Large.TButton"),
+            app.quality_details: (
+                "Voir les visuels à vérifier",
+                "Large.Quality.TButton",
+            ),
+        }
+        style = gui.ttk.Style(app.root)
+        for button, (text, name) in buttons.items():
+            assert (button.cget("text"), str(button.cget("style"))) == (text, name)
+            assert str(button.cget("compound")) == "left"
+            assert style.lookup(name, "font") != style.lookup("TButton", "font")
+        assert (
+            style.lookup("Large.Quality.TButton", "background")
+            == app.ui_colors["warning_soft"]
+        )
+
+        def row_in_tab(widget: gui.ttk.Button) -> int:
+            parent = app.root.nametowidget(widget.winfo_parent())
+            return int(parent.grid_info()["row"])
+
+        assert row_in_tab(app.quality_details) < row_in_tab(app.generate_button)
+
