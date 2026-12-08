@@ -715,6 +715,7 @@ def test_language_choices_filter_grid_arrows_and_dialog(
         assert app.language_fr.get() and app.language_en.get()
 
 
+@pytest.mark.usefixtures("large_screen")
 def test_large_image_follows_resize_and_the_copy_being_edited(tmp_path: Path) -> None:
     """La grande carte suit la taille du panneau et l’exemplaire choisi."""
     deck = LocalDeck(tmp_path, 2)

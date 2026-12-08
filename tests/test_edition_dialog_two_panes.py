@@ -96,6 +96,7 @@ def drawn_items(gallery: EditionGallery) -> int:
     return len(gallery.canvas.find_withtag("cell"))
 
 
+@pytest.mark.usefixtures("large_screen")
 def test_two_panes_share_the_width_and_remember_the_sash(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
@@ -401,6 +402,7 @@ def test_wheel_over_the_list_pane_scrolls_the_list(tmp_path: Path) -> None:
         finish_dialog(state, "Annuler")
 
 
+@pytest.mark.usefixtures("large_screen")
 @pytest.mark.parametrize("size", [(760, 520), (860, 700), (1600, 900)])
 def test_every_size_keeps_the_card_the_list_and_the_footer_visible(
     tmp_path: Path, size: tuple[int, int]
