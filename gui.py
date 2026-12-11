@@ -6551,10 +6551,16 @@ class DeckPrintApp:
             self._set_progress(percent, f"{message} · {checked}/{total} contrôlés · {pending} en attente")
         elif preparing:
             self._finish_preparation()
-        else:
-            self.waiting_export_checks = False
-            self._update_export_buttons()
-            self._end_progress("Visuels vérifiés. Clique sur « Générer le PDF d’impression ».", success=True)
+        elif self.waiting_export_checks:
+            generation = self.preview_generation
+            def resume_export():
+                if self.closed or not self.waiting_export_checks or self.preview_generation is not generation:
+                    return
+                self.waiting_export_checks = False
+                self._end_progress("Visuels vérifiés. Génération du PDF…", success=True)
+                self._update_export_buttons()
+                self.generate()
+            self.root.after_idle(resume_export)
 
     def _open_quality_details(self) -> None:
         if self.quality_dialog is not None:
@@ -7189,6 +7195,8 @@ class DeckPrintApp:
         self.auto_pdf_name = default
 
     def generate(self):
+        if self.waiting_export_checks:
+            return
         if self._cache_is_clearing():
             return
         if (not self.prepared or self.adding_cards or not self._has_printable_items()

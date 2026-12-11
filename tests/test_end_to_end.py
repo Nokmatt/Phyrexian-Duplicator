@@ -228,3 +228,72 @@ def test_decklist_to_pdf_offline(
             hashlib.sha256(stored.read_bytes()).digest()
             == hashlib.sha256(source_bytes(uri)).digest()
         )
+
+
+def test_restored_deck_exports_after_one_click(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reprise d'un deck puis génération réelle après les mesures de qualité."""
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(gui, "CACHE_DIR", cache)
+    monkeypatch.setattr(gui, "PREVIEW_DIR", cache / "previews")
+    catalog = fake_catalog()
+    output = tmp_path / "pdf"
+    saved = tmp_path / "deck.json"
+    with (
+        patch.object(gui.generator, "GathererCatalog", return_value=catalog),
+        patch.object(gui.generator, "scryfall_printings_for_name", no_scryfall),
+        patch.object(gui.generator, "prefetch_scryfall_printings", no_scryfall),
+        patch.object(gui.generator, "download_image", fake_download_image),
+        patch.object(gatherer, "download_image", fake_download_image),
+        patch.object(gui.DeckPrintApp, "_maybe_search_placeholder_editions"),
+    ):
+        with _hidden_app() as app:
+            app.deck_text.insert("1.0", DECKLIST)
+            app.prepare()
+            assert app.worker is not None
+            app.worker.join(10)
+            assert not app.worker.is_alive()
+            wait_for(app.root, lambda: (drain(app), app.prepared)[1])
+            app.output_dir.set(str(output))
+            save = cast(
+                Callable[[Path], bool], dynamic_attribute(app, "_save_session_file")
+            )
+            assert save(saved)
+
+        with _hidden_app() as restored:
+            restore = cast(
+                Callable[[Path], None],
+                dynamic_attribute(restored, "_restore_session_file"),
+            )
+            restore(saved)
+            assert restored.prepared
+            with (
+                patch.object(
+                    restored, "_quality_findings", return_value=([], 1)
+                ) as quality,
+                patch.object(restored, "_queue_item_quality"),
+                patch.object(gui.threading, "Thread") as thread,
+            ):
+                restored.generate()
+                thread.assert_not_called()
+                quality.return_value = ([], 0)
+                refresh = cast(
+                    Callable[[], None],
+                    dynamic_attribute(restored, "_refresh_print_quality"),
+                )
+                refresh()
+                restored.root.update()
+                thread.assert_called_once()
+                argv, env, inputs = thread.call_args.kwargs["args"]
+                run = cast(Callable[..., None], thread.call_args.kwargs["target"])
+                with patch.object(
+                    gui.subprocess, "Popen", return_value=Mock(stdout=[])
+                ):
+                    run(argv, env, inputs)
+            with (
+                patch.object(sys, "argv", argv[1:]),
+                patch.object(gatherer, "GathererCatalog", return_value=catalog),
+            ):
+                assert gatherer.run_cli() == 0
+    assert (output / "deck-a4.pdf").is_file()
