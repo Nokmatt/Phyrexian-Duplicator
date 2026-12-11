@@ -429,3 +429,67 @@ def test_quality_refresh_can_precede_layout_of_unavailable_card() -> None:
         )
         refresh()
         assert "1 visuel(s) indisponible(s)" in app.quality_status.get()
+
+
+@pytest.mark.parametrize(
+    "low_quality,accepted", [(False, True), (True, True), (True, False)]
+)
+def test_export_resumes_after_pending_quality_checks(
+    tmp_path: Path, low_quality: bool, accepted: bool
+) -> None:
+    """Un clic suffit, y compris si un avertissement doit être confirmé."""
+    with _hidden_app() as app:
+        app.prepared = True
+        app.quality_enabled = True
+        app.output_dir.set(str(tmp_path))
+        app.rows = [{"input_name": "Card", "quantity": 1}]
+        selected = make_printing("pending", "fr")
+        item = {"name": "Card", "quantity": 1, "selected": selected}
+        app.card_items = [item]
+        app.token_items = []
+        with (
+            patch.object(app, "_quality_findings", return_value=([], 1)) as quality,
+            patch.object(app, "_queue_item_quality"),
+            patch.object(gui.threading, "Thread") as worker,
+            patch.object(gui.messagebox, "askyesno", return_value=accepted) as confirm,
+        ):
+            app.generate()
+            worker.assert_not_called()
+            findings = [(item, 106.0, False)] if low_quality else []
+            quality.return_value = (findings, 0)
+            refresh = cast(
+                Callable[[], None], dynamic_attribute(app, "_refresh_print_quality")
+            )
+            refresh()
+            app.root.update()
+            assert worker.call_count == int(not low_quality or accepted)
+            assert confirm.call_count == int(low_quality)
+
+
+def test_stopping_quality_checks_cancels_pending_export(tmp_path: Path) -> None:
+    """Un arrêt après la fin des mesures annule aussi le rappel différé."""
+    with _hidden_app() as app:
+        app.prepared = True
+        app.quality_enabled = True
+        app.output_dir.set(str(tmp_path))
+        app.rows = [{"input_name": "Card", "quantity": 1}]
+        app.card_items = [
+            {"name": "Card", "quantity": 1, "selected": make_printing("pending", "fr")}
+        ]
+        with (
+            patch.object(app, "_quality_findings", return_value=([], 1)) as quality,
+            patch.object(app, "_queue_item_quality"),
+            patch.object(gui.threading, "Thread") as worker,
+        ):
+            app.generate()
+            quality.return_value = ([], 0)
+            refresh = cast(
+                Callable[[], None], dynamic_attribute(app, "_refresh_print_quality")
+            )
+            refresh()
+            stop = cast(
+                Callable[[], None], dynamic_attribute(app, "_stop_visual_checks")
+            )
+            stop()
+            app.root.update()
+            worker.assert_not_called()
