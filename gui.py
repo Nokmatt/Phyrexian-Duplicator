@@ -3178,6 +3178,19 @@ class DeckPrintApp:
             style="SurfaceMuted.TLabel",
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
+        self.pdf_duplex = tk.BooleanVar(master=self.root, value=False)
+        ttk.Checkbutton(output, text="Imprimer en recto verso", variable=self.pdf_duplex).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        duplex_hint = ttk.Label(
+            output, text="Recto verso : A4, taille réelle (100 %), retournement sur le bord long.",
+            style="SurfaceMuted.TLabel",
+        )
+        duplex_hint.grid(row=4, column=0, columnspan=2, sticky="w")
+        duplex_hint.grid_remove()
+        self.pdf_duplex.trace_add(
+            "write", lambda *_: duplex_hint.grid() if self.pdf_duplex.get() else duplex_hint.grid_remove()
+        )
+
         filename = ttk.Frame(output)
         filename.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(filename, text="Nom du PDF").pack(side="left", padx=(0, 8))
@@ -7291,6 +7304,8 @@ class DeckPrintApp:
                    "--pdf-path", str(pdf_path),
                    "--prepared-deck", str(prepared_path), "--selections", str(selection_path),
                    "--languages", ",".join(sorted(self.prepared_languages))]
+        if self.pdf_duplex.get():
+            command.append("--duplex")
         if active_tokens or self.prepared_include_tokens:
             command.append("--include-tokens")
         env = os.environ.copy()
