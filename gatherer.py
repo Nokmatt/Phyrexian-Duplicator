@@ -1806,7 +1806,8 @@ def _register_pdf_image(pdf: canvas.Canvas, image: pdfdoc.PDFImageXObject) -> No
         del image._smask
 
 
-def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, calibration=False):
+def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, calibration=False,
+              duplex=False, card_back: Path | None = None):
     missing = [
         row["input_name"]
         for row in rows
@@ -1828,6 +1829,19 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
         )
     if not cards:
         return None, "Aucune image disponible; PDF non généré."
+    physical_cards = []
+    if duplex:
+        for row in rows:
+            copies = row.get("copy_image_files")
+            image_sets = copies if copies is not None else [row["image_files"]] * int(row["quantity"])
+            for image_files in image_sets:
+                if len(image_files) > 2:
+                    return None, "PDF non généré : plus de deux faces pour une carte."
+                back = image_files[1] if len(image_files) == 2 else card_back
+                if back is None:
+                    return None, "PDF non généré : dos Magic indisponible."
+                physical_cards.append((row["input_name"], image_files[0], str(back)))
+        cards = [(name, front) for name, front, _back in physical_cards]
     page_w, page_h = A4
     grid_w, grid_h = 3 * CARD_W + 2 * CARD_GAP, 3 * CARD_H + 2 * CARD_GAP
     x0, y0 = (page_w - grid_w) / 2, (page_h - grid_h) / 2
@@ -1842,12 +1856,16 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
     try:
         prepared = {
             filename: pool.submit(_prepare_pdf_image, str(image_dir / filename))
-            for filename in dict.fromkeys(filename for _, filename in cards)
+            for filename in dict.fromkeys(
+                [filename for _, filename in cards]
+                + ([back for _, _, back in physical_cards] if duplex else [])
+            )
         }
         pdf = canvas.Canvas(str(temporary), pagesize=A4, pageCompression=1, pdfVersion=(1, 6))
         pdf.setTitle("Phyrexian Duplicator")
         pdf.setViewerPreference("PrintScaling", "None")
-        pages = (len(cards) + 8) // 9
+        sheets = (len(cards) + 8) // 9
+        pages = sheets * (2 if duplex else 1)
         for page_no, start in enumerate(range(0, len(cards), 9), 1):
             page_cards = cards[start:start + 9]
             for i, (_, filename) in enumerate(page_cards):
@@ -1889,7 +1907,20 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
                 pdf.drawString(x + length + 6, y - 2, "50 mm à 100 %")
             pdf.showPage()
             if progress_callback:
-                progress_callback(page_no, pages)
+                progress_callback(page_no * 2 - 1 if duplex else page_no, pages)
+            if duplex:
+                for i, (_name, _front, filename) in enumerate(physical_cards[start:start + 9]):
+                    col, row = i % 3, i // 3
+                    x = page_w - (x0 + col * (CARD_W + CARD_GAP)) - CARD_W
+                    y = page_h - y0 - CARD_H - row * (CARD_H + CARD_GAP)
+                    image = prepared.pop(filename, None)
+                    if image is not None:
+                        _register_pdf_image(pdf, image.result())
+                    pdf.drawImage(str(image_dir / filename), x, y, CARD_W, CARD_H,
+                                  preserveAspectRatio=False, mask=PDF_IMAGE_MASK)
+                pdf.showPage()
+                if progress_callback:
+                    progress_callback(page_no * 2, pages)
         pdf.save()
 
         try:
@@ -1917,6 +1948,9 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
         pool.shutdown(cancel_futures=True)
         temporary.unlink(missing_ok=True)
 
+    if duplex:
+        return final_path, (f"PDF généré : {final_path} ({len(cards)} cartes, {sheets} feuilles, "
+                            f"{pages} pages). Imprimer à 100 %, recto verso, bord long.")
     return final_path, (f"PDF généré : {final_path} ({len(cards)} faces). "
                         "Imprimer à 100 % / taille réelle.")
 
@@ -1930,6 +1964,7 @@ def main():
     parser.add_argument("--prepared-deck")
     parser.add_argument("--no-pdf", action="store_true")
     parser.add_argument("--calibration", action="store_true", help="Ajoute un repère de calibration de 50 mm.")
+    parser.add_argument("--duplex", action="store_true", help="Imprime les cartes en recto verso, bord long.")
     parser.add_argument("--include-tokens", action="store_true")
     parser.add_argument("--selections")
     parser.add_argument("--languages", default="fr,en", help="Langues autorisées, séparées par des virgules : fr,en")
@@ -2232,7 +2267,8 @@ def main():
         else row["quantity"] * len(row.get("image_files", []))
         for row in rows
     )
-    pdf_pages = (faces + 8) // 9 if not missing and not args.no_pdf else 0
+    physical_count = sum(int(row["quantity"]) for row in rows)
+    pdf_pages = ((physical_count + 8) // 9 * 2 if args.duplex else (faces + 8) // 9) if not missing and not args.no_pdf else 0
     post_total = 4 + pdf_pages + (1 if not args.no_pdf else 0)
     post_done = 0
     print(f"[POST 0/{post_total}] Écriture des rapports de génération…", flush=True)
@@ -2271,8 +2307,25 @@ def main():
                 print("[PDF] Enregistrement du fichier sur le disque…", flush=True)
         destination = args.pdf_path or out / "deck-a4.pdf"
         destination.parent.mkdir(parents=True, exist_ok=True)
+        card_back = None
+        if args.duplex:
+            needs_back = any(
+                len(copy) == 1
+                for row in rows
+                for copy in (row.get("copy_image_files") or [row["image_files"]] * int(row["quantity"]))
+            )
+            if needs_back:
+                card_back = (cache / "magic-card-back.png").resolve()
+                error = download_image(
+                    "https://backs.scryfall.io/png/0/a/0aeebaf5-8c7d-4636-9e82-8c27447861f7.png",
+                    card_back, session, logger=logger, purpose="dos Magic", defer_requests=False,
+                )
+                if error:
+                    print(f"PDF non généré : téléchargement du dos Magic impossible : {error}", flush=True)
+                    return 1
         pdf, message = build_pdf(rows, images, destination,
-                                 progress_callback=on_pdf_page, calibration=args.calibration)
+                                 progress_callback=on_pdf_page, calibration=args.calibration,
+                                 duplex=args.duplex, card_back=card_back)
         print(message, flush=True)
         if pdf:
             print(f"[PDF_PATH] {pdf.resolve()}", flush=True)

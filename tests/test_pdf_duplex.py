@@ -1,0 +1,84 @@
+"""Vérifier l'alignement physique et le contenu du PDF recto verso."""
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+
+import pytest
+from PIL import Image, ImageDraw
+
+import gatherer
+from tests.quality_guards import pdfium
+
+build_pdf = cast(Callable[..., tuple[Path | None, str]], gatherer.__dict__["build_pdf"])
+
+
+@pytest.mark.parametrize("count", [1, 9, 10])
+def test_duplex_mirrors_occupied_slots_and_preserves_images(
+    tmp_path: Path, count: int
+) -> None:
+    images = tmp_path / "images"
+    images.mkdir()
+    colors = (("front.png", "red"), ("other.png", "green"), ("back.png", "blue"))
+    for name, color in colors:
+        image = Image.new("RGB", (300, 420), color)
+        ImageDraw.Draw(image).rectangle((0, 0, 50, 50), fill="white")
+        image.save(images / name)
+    copies = [["front.png"] for _ in range(count)]
+    copies[0] = ["front.png", "other.png"]
+    if count > 1:
+        copies[1] = ["other.png"]
+    rows = [{"input_name": "Carte", "quantity": count, "image_files": copies[0],
+             "copy_image_files": copies}]
+    output = tmp_path / "deck.pdf"
+    progress: list[tuple[int, int]] = []
+    def report(page: int, total: int) -> None:
+        progress.append((page, total))
+
+    path, _ = build_pdf(rows, images, output, duplex=True,
+                        card_back=images / "back.png", progress_callback=report)
+    assert path == output
+    doc = pdfium.PdfDocument(str(output))
+    pages = (count + 8) // 9 * 2
+    assert len(doc) == pages
+    assert progress == [(i, pages) for i in range(1, pages + 1)]
+    grid_width = 3 * gatherer.CARD_W + 2 * gatherer.CARD_GAP
+    grid_height = 3 * gatherer.CARD_H + 2 * gatherer.CARD_GAP
+    x0 = (gatherer.A4[0] - grid_width) / 2
+    y0 = (gatherer.A4[1] - grid_height) / 2
+
+    def pixel(page_number: int, column: int, row: int) -> tuple[int, ...]:
+        page = doc[page_number].render(scale=1).to_pil().convert("RGB")
+        x = round(x0 + column * (gatherer.CARD_W + gatherer.CARD_GAP)
+                  + gatherer.CARD_W / 2)
+        y = round(y0 + row * (gatherer.CARD_H + gatherer.CARD_GAP)
+                  + gatherer.CARD_H / 2)
+        return cast(tuple[int, ...], page.getpixel((x, y)))
+
+    assert pixel(0, 0, 0) == (255, 0, 0)
+    assert pixel(1, 2, 0) == (0, 128, 0)
+    # Le repère blanc en haut à gauche prouve que l'image n'est pas inversée.
+    reverse = doc[1].render(scale=1).to_pil().convert("RGB")
+    x = round(x0 + 2 * (gatherer.CARD_W + gatherer.CARD_GAP) + 10)
+    y = round(y0 + 10)
+    assert reverse.getpixel((x, y)) == (255, 255, 255)
+    if count > 1:
+        assert pixel(0, 1, 0) == (0, 128, 0)
+        assert pixel(1, 1, 0) == (0, 0, 255)
+    if count == 1:
+        assert pixel(1, 0, 0) == (255, 255, 255)
+    if count == 10:
+        assert pixel(2, 0, 0) == (255, 0, 0)
+        assert pixel(3, 2, 0) == (0, 0, 255)
+        assert pixel(3, 0, 0) == (255, 255, 255)
+    doc.close()
+
+
+def test_missing_back_does_not_replace_existing_pdf(tmp_path: Path) -> None:
+    output = tmp_path / "existing.pdf"
+    output.write_bytes(b"existing")
+    rows = [{"input_name": "Carte", "quantity": 1, "image_files": ["front.png"]}]
+    path, message = build_pdf(rows, tmp_path, output, duplex=True)
+    assert path is None
+    assert "dos Magic" in message
+    assert output.read_bytes() == b"existing"
