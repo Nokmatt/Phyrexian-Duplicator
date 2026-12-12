@@ -625,7 +625,8 @@ def preview_card_type(card: dict[str, object] | None) -> str:
             match = re.search(rf"\b{re.escape(alias)}\b", type_line, re.IGNORECASE)
             if match:
                 matches.append((match.start(), section))
-    return min(matches)[1] if matches else "other"
+    primary = [match for match in matches if match[1] != "kindred"]
+    return min(primary or matches)[1] if matches else "other"
 
 
 def has_token_type(printing: dict[str, object]) -> bool:
