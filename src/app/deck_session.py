@@ -191,7 +191,8 @@ def _valid_partial(value: object, *, indexed: bool) -> bool:
 
 def load_session(path: Path) -> dict[str, object]:
     """Read a session and validate every field the application consumes."""
-    payload = _mapping(json.loads(path.read_text(encoding="utf-8")))
+    raw = path.read_text(encoding="utf-8")
+    payload = _mapping(json.loads(raw))
     if payload is None or payload.get("version") != VERSION:
         raise ValueError("Format de sauvegarde non reconnu.")
     deck = payload.get("deck")
@@ -211,6 +212,16 @@ def load_session(path: Path) -> dict[str, object]:
     for key, indexed in (("partial_cards", True), ("partial_tokens", False)):
         if key in payload and not _valid_partial(payload[key], indexed=indexed):
             raise ValueError("La préparation enregistrée est invalide.")
+    return _restore_session_assets(payload, path, raw)
+
+
+def _restore_session_assets(
+    payload: dict[str, object], path: Path, raw: str,
+) -> dict[str, object]:
+    # Ordinary saves need no second traversal of all their editions. An external
+    # JSON writer may Unicode-escape any character of the asset marker.
+    if "custom-asset:" not in raw and r"\u" not in raw:
+        return payload
     return cast(
         dict[str, object],
         _assets(payload, path.parent / (path.stem + "_assets"), writing=False),

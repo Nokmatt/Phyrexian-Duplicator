@@ -1,34 +1,113 @@
 """Read the saved-deck library without depending on the GUI."""
 
+import json
 import re
+from collections.abc import Callable
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import cast
 
 from src.app import deck_session
 
 Card = dict[str, object]
+DeckRecord = tuple[Path, Card | None, tuple[str, ...]]
+_INDEX_VERSION = 1
+
+
+def _read_index(path: Path | None) -> dict[str, object]:
+    if path is not None:
+        try:
+            index: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if isinstance(index, dict):
+            data = cast(dict[str, object], index)
+            if data.get("version") == _INDEX_VERSION:
+                entries = data.get("entries")
+                if isinstance(entries, dict):
+                    return cast(dict[str, object], entries)
+    return {}
+
+
+def _write_index(path: Path, entries: dict[str, object]) -> None:
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump({"version": _INDEX_VERSION, "entries": entries}, stream)
+        temporary.replace(path)
+    except OSError:
+        pass  # The library still works if its index cannot be saved.
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _stamp(path: Path) -> list[int]:
+    stat = path.stat()
+    stamp = [stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size]
+    try:
+        # Session assets are stored flat. Adding or removing one invalidates the index.
+        assets = path.with_name(path.stem + "_assets").stat()
+    except FileNotFoundError:
+        return stamp
+    return [*stamp, assets.st_mtime_ns, assets.st_ctime_ns]
+
+
+def _read_record(path: Path, cached: object) -> tuple[DeckRecord, dict[str, object]]:
+    stamp = _stamp(path)
+    if isinstance(cached, dict):
+        entry = cast(dict[str, object], cached)
+        cover, colors = entry.get("cover"), entry.get("colors")
+        if (
+            entry.get("stamp") == stamp
+            and (cover is None or isinstance(cover, dict))
+            and isinstance(colors, list)
+            and all(isinstance(color, str) for color in cast(list[object], colors))
+        ):
+            record = path, cast(Card | None, cover), tuple(cast(list[str], colors))
+            return record, entry
+    data = deck_session.load_session(path)
+    deck = cast(Card | None, data.get("deck")) or {}
+    saved_cover = data.get("cover")
+    cover = cast(Card, saved_cover) if isinstance(saved_cover, dict) else None
+    if cover is None:
+        cover = commander_cover(deck)
+    colors = deck_colors(deck)
+    entry: dict[str, object] = {"stamp": stamp, "cover": cover, "colors": list(colors)}
+    return (path, cover, colors), entry
 
 
 def load_saved_decks(
-    directory: Path,
-) -> tuple[list[tuple[Path, Card | None, tuple[str, ...]]], int]:
-    """Return valid sessions and their first commander's selected printing."""
-    records: list[tuple[Path, Card | None, tuple[str, ...]]] = []
+    directory: Path, *, index_path: Path | None = None,
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[list[DeckRecord], int]:
+    """List saved decks, reusing summaries for unchanged JSON and companion folders."""
+    previous = _read_index(index_path)
+    updated: dict[str, object] = {}
+    records: list[DeckRecord] = []
     invalid = 0
-    for path in sorted(directory.glob("*.json"), key=lambda item: item.name.casefold()):
+    paths = sorted(directory.glob("*.json"), key=lambda path: path.name.casefold())
+    if progress is not None:
+        progress(0, len(paths))
+    for number, path in enumerate(paths, 1):
         try:
-            data = deck_session.load_session(path)
-        except (OSError, ValueError, UnicodeError):
+            record, entry = _read_record(path, previous.get(str(path)))
+        except (OSError, ValueError):
             invalid += 1
-            continue
-        deck = cast(Card | None, data.get("deck")) or {}
-        saved_cover = data.get("cover")
-        selected = (
-            cast(Card, saved_cover)
-            if isinstance(saved_cover, dict)
-            else commander_cover(deck)
-        )
-        records.append((path, selected, deck_colors(deck)))
+        else:
+            updated[str(path)] = entry
+            records.append(record)
+        if progress is not None:
+            progress(number, len(paths))
+    if index_path is not None and previous != updated:
+        _write_index(index_path, updated)
     return records, invalid
 
 

@@ -82,6 +82,7 @@ Si le dossier `decks` ne peut pas être créé à l’endroit prévu, l’applic
 | 🟦 **Images d’impression** | **Travail** → `images\` | Images récupérées ou copiées pour fabriquer le PDF. Les téléchargements interrompus peuvent laisser un fichier `.part` dans le même dossier que l’image visée. |
 | 🟦 **Métadonnées Gatherer** | **Travail** → `cache\gatherer\` | Réponses JSON des recherches et des fiches de cartes. |
 | 🟦 **Métadonnées Scryfall** | **Travail** → `cache\scryfall\` | Réponses JSON pour les cartes, éditions, tokens et noms alternatifs. |
+| 🟦 **Index des decks enregistrés** | **Travail** → `cache\saved-decks-index.json` | Résumés des sauvegardes pour accélérer l’ouverture de Gestion des decks. L’index est recréé au besoin à partir des JSON des decks. |
 | 🟦 **Dos Magic, journal et export en cours** | **Travail** → `cache\` | `magic-card-back.png` pour le dos classique, `api.log` pour les requêtes, `gui_prepared_deck.json` et `gui_selections.json` pour transmettre le deck et les choix au générateur PDF. |
 | 🟨 **Rapports d’export** | **Travail** | `tokens.json`, `report.csv`, `report.json` et `summary.json`. |
 | 🟨 **PDF final** | **Export** | PDF prêt à imprimer. Le fichier temporaire de composition est créé dans le même dossier que le PDF final. |

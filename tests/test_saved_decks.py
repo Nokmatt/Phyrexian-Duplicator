@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from pathlib import Path
 from queue import Empty, Queue
+from threading import Event
 from typing import cast
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from tests.test_deck_session import (
     _prepared_result,  # pyright: ignore[reportPrivateUsage]  # Fixture de sauvegarde.
     _session_payload,  # pyright: ignore[reportPrivateUsage]  # Fixture de sauvegarde.
 )
+from tests.test_edition_previews import wait_for
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]  # Fixture Tk commune.
 )
@@ -43,6 +45,7 @@ def test_saved_decks_list_and_commander_image(tmp_path: Path) -> None:
         Image.new("RGB", (300, 420), "blue").save(dest, format="PNG")
 
     with (
+        patch.object(gui, "CACHE_DIR", tmp_path / "cache"),
         patch.object(gui, "PREVIEW_DIR", tmp_path / "previews"),
         patch.object(
             gui.DeckPrintApp, "_default_decks_directory", return_value=tmp_path
@@ -238,6 +241,7 @@ def test_saved_deck_grid_uses_compact_tiles_and_larger_cover(tmp_path: Path) -> 
         Image.new("RGB", (400, 560), "blue").save(dest, format="PNG")
 
     with (
+        patch.object(gui, "CACHE_DIR", tmp_path / "cache"),
         patch.object(gui, "PREVIEW_DIR", tmp_path / "previews"),
         patch.object(
             gui.DeckPrintApp, "_default_decks_directory", return_value=tmp_path
@@ -344,3 +348,111 @@ def test_color_icons_appear_in_both_saved_deck_views(tmp_path: Path) -> None:
             tile = app.saved_decks_body.winfo_children()[0]
             button = tile.winfo_children()[-1]
             assert button.cget("image")
+
+
+def test_library_index_reuses_summaries_and_updates_only_changed_decks(
+    tmp_path: Path,
+) -> None:
+    decks = tmp_path / "decks"
+    first, second = decks / "Premier.json", decks / "Second.json"
+    index = tmp_path / "cache" / "saved-decks-index.json"
+    payload = _session_payload(deck=_prepared_result())
+    for path in (first, second):
+        deck_session.save_session(path, payload)
+    expected = saved_decks.load_saved_decks(decks, index_path=index)
+    with patch.object(
+        deck_session, "load_session", wraps=deck_session.load_session
+    ) as load:
+        assert saved_decks.load_saved_decks(decks, index_path=index) == expected
+        load.assert_not_called()
+        deck_session.save_session(first, dict(payload, source="Deck modifié"))
+        second.unlink()
+        records, invalid = saved_decks.load_saved_decks(decks, index_path=index)
+        assert invalid == 0 and [record[0] for record in records] == [first]
+        load.assert_called_once_with(first)
+
+
+def test_library_shows_progress_until_the_cover_is_loaded(tmp_path: Path) -> None:
+    decks = tmp_path / "decks"
+    result = _prepared_result()
+    cast(list[dict[str, object]], result["rows"])[0]["board"] = "commander"
+    deck_session.save_session(decks / "A.json", _session_payload(deck=result))
+    deck_session.save_session(decks / "B.json", _session_payload(deck=result))
+    release = Event()
+
+    def load_cover(_uri: str) -> None:
+        assert release.wait(5)
+
+    with (
+        patch.object(gui, "CACHE_DIR", tmp_path / "cache"),
+        patch.object(gui.DeckPrintApp, "_default_decks_directory", return_value=decks),
+        patch.object(gui.DeckPrintApp, "_load_saved_deck_cover", side_effect=load_cover)
+        as cover,
+        _hidden_app() as app,
+    ):
+        select = cast(
+            Callable[[object], object], dynamic_attribute(app.notebook, "select")
+        )
+        bar = cast(gui.ttk.Progressbar, dynamic_attribute(app, "saved_decks_progress"))
+        try:
+            select(app.decks_tab)
+            wait_for(
+                app.root, lambda: "couvertures · 0/2" in app.saved_decks_message.get()
+            )
+            assert bar.winfo_manager() == "pack"
+            assert len(app.saved_decks_body.winfo_children()) == 2
+        finally:
+            release.set()
+        wait_for(app.root, lambda: not bar.winfo_manager())
+        assert app.saved_decks_message.get() == "2 deck(s) enregistré(s)."
+        cover.assert_called_once_with("https://images.example/elf-a.png")
+
+
+def test_long_deck_names_fit_in_both_views(tmp_path: Path) -> None:
+    title = "W" * 170
+    with _hidden_app() as app:
+        app.root.deiconify()
+        select = cast(
+            Callable[[object], object], dynamic_attribute(app.notebook, "select")
+        )
+        with patch.object(app, "_refresh_saved_decks"):
+            select(app.decks_tab)
+            app.root.update()
+        generation = object()
+        app.saved_decks_generation = generation
+        record = {
+            "path": tmp_path / "deck.json", "title": title, "uri": None, "image": None,
+            "colors": ("W", "U", "B", "R", "G"),
+        }
+        cast(Callable[..., None], dynamic_attribute(app, "_saved_decks_loaded"))(
+            generation, [record], 0, None
+        )
+        for mode in ("grid", "list"):
+            app.saved_decks_view.set(mode)
+            cast(Callable[[], None], dynamic_attribute(app, "_render_saved_decks"))()
+            app.root.update()
+            tile = app.saved_decks_body.winfo_children()[0]
+            button = tile.winfo_children()[-1]
+            assert str(button.cget("text")).endswith("…")
+            assert dynamic_attribute(button, "action_hint_text") == title
+            assert button.winfo_reqwidth() <= button.winfo_width()
+            assert button.winfo_x() + button.winfo_width() <= tile.winfo_width()
+
+
+def test_library_index_invalidates_when_an_image_is_removed(tmp_path: Path) -> None:
+    decks = tmp_path / "decks"
+    image = tmp_path / "image.png"
+    Image.new("RGB", (40, 56), "blue").save(image)
+    path = decks / "Deck.json"
+    index = tmp_path / "cache" / "saved-decks-index.json"
+    deck_session.save_session(path, _session_payload(custom_back=image.as_uri()))
+    # Accept a third-party JSON writer that Unicode-escapes the asset reference.
+    raw = path.read_text(encoding="utf-8")
+    escaped = raw.replace("custom-asset:", r"\u0063ustom-asset:")
+    path.write_text(escaped, encoding="utf-8")
+    records, invalid = saved_decks.load_saved_decks(decks, index_path=index)
+    assert len(records) == 1 and invalid == 0
+    for asset in (decks / "Deck_assets").iterdir():
+        asset.unlink()
+    (decks / "Deck_assets").rmdir()
+    assert saved_decks.load_saved_decks(decks, index_path=index) == ([], 1)
