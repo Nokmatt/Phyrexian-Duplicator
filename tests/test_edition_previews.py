@@ -25,6 +25,7 @@ from edition_picker import (
     hover_preview_position,
     popup_geometry,
 )
+from src.app.core.edition_gallery import stack_faces
 from tests.support import dynamic_attribute
 from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
 
@@ -740,7 +741,10 @@ def test_large_image_follows_resize_and_the_copy_being_edited(tmp_path: Path) ->
         assert [first["selected_id"], second["selected_id"]] == ["front", "two"]
         wait_for(app.root, lambda: second.get("photo") is not None)
         assert shown(image) == str(second["photo"])
-        assert photo_size(second["photo"])[0] > photo_size(second["photo"])[1]
+        # A narrow card pane can stack the faces even in an enlarged window.
+        width, height = photo_size(second["photo"])
+        bounds = image.winfo_width() - 8, image.winfo_height() - 8
+        assert (width < height) == stack_faces(bounds, 2)
 
         window.geometry(f"{gui.DIALOG_MIN_SIZE[0]}x{gui.DIALOG_MIN_SIZE[1]}")
         wait_for(

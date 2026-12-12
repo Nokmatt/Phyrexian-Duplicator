@@ -21,7 +21,9 @@ exe = EXE(  # noqa: F821
     [],
     name="Phyrexian-Duplicator",
     icon=str(ROOT / "assets" / "phyrexian-duplicator-red.ico"),
-    console=False,
+    # The GUI reads progress and the final PDF path from its child process.
+    console=True,
+    hide_console="hide-early",
     upx=False,
     version=None,
 )
