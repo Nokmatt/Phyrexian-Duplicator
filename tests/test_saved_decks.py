@@ -42,7 +42,14 @@ def test_saved_decks_list_and_commander_image(tmp_path: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (300, 420), "blue").save(dest, format="PNG")
 
-    with _hidden_app() as app, patch.object(gui.generator, "download_image", download):
+    with (
+        patch.object(gui, "PREVIEW_DIR", tmp_path / "previews"),
+        patch.object(
+            gui.DeckPrintApp, "_default_decks_directory", return_value=tmp_path
+        ),
+        patch.object(gui.generator, "download_image", download),
+        _hidden_app() as app,
+    ):
         generation = object()
         app.saved_decks_generation = generation
         worker = cast(
@@ -230,7 +237,14 @@ def test_saved_deck_grid_uses_compact_tiles_and_larger_cover(tmp_path: Path) -> 
         dest.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (400, 560), "blue").save(dest, format="PNG")
 
-    with _hidden_app() as app, patch.object(gui.generator, "download_image", download):
+    with (
+        patch.object(gui, "PREVIEW_DIR", tmp_path / "previews"),
+        patch.object(
+            gui.DeckPrintApp, "_default_decks_directory", return_value=tmp_path
+        ),
+        patch.object(gui.generator, "download_image", download),
+        _hidden_app() as app,
+    ):
         app.root.deiconify()
         cast(Callable[[object], object], dynamic_attribute(app.notebook, "select"))(
             app.decks_tab

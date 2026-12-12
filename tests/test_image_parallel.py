@@ -60,6 +60,7 @@ def test_distinct_originals_download_together_and_same_uri_downloads_once(
     """Deux aperçus du même fichier ne partagent jamais une écriture concurrente."""
     buffer = io.BytesIO()
     with Image.new("RGBA", (80, 112), (16, 48, 64, 128)) as image:
+        image.putpixel((0, 0), (255, 255, 255, 255))
         image.save(buffer, format="PNG")
     original = buffer.getvalue()
     first_started = threading.Event()
@@ -236,6 +237,7 @@ def test_worker_remeasures_after_retry_after_without_publishing_failure(
     uri = "https://cards.scryfall.io/selected.png"
     buffer = io.BytesIO()
     with Image.new("RGB", (745, 1040), "navy") as image:
+        image.putpixel((0, 0), (255, 255, 255))
         image.save(buffer, format="PNG")
     throttled = FakeImageResponse(b"", status_code=429, headers={"Retry-After": "0.05"})
     success = FakeImageResponse(buffer.getvalue())

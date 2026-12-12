@@ -1568,6 +1568,30 @@ def _verify_image_file(path: Path) -> None:
         raise ValueError(f"Image corrompue : {exc}") from exc
 
 
+class UniformCardImageError(ValueError):
+    """An otherwise readable remote image has no visible card artwork."""
+
+
+def _verify_remote_card_image(path: Path) -> None:
+    """Reject valid image files containing no artwork before caching or printing."""
+    _verify_image_file(path)
+    with Image.open(path) as image:
+        if "transparency" in image.info or image.mode in {"RGBA", "LA"}:
+            with image.convert("RGBA") as rgba:
+                rgb = Image.new("RGB", rgba.size, "white")
+                with rgba.getchannel("A") as alpha:
+                    rgb.paste(rgba, mask=alpha)
+        else:
+            rgb = image.convert("RGB")
+        try:
+            if all(low == high for low, high in rgb.getextrema()):
+                raise UniformCardImageError(
+                    "Image de carte unie sans visuel : téléchargement à reprendre."
+                )
+        finally:
+            rgb.close()
+
+
 def _reuse_preview(uri: str, dest: Path, cache_dir: Path, logger: ApiLogger | None) -> bool:
     preview = preview_image_path(cache_dir / "previews", uri)
     if not preview.is_file():
@@ -1576,7 +1600,7 @@ def _reuse_preview(uri: str, dest: Path, cache_dir: Path, logger: ApiLogger | No
     temporary: Path | None = None
     try:
         # Export the same bytes measured in preparation, even after an older export.
-        _verify_image_file(preview)
+        (_verify_image_file if uri.startswith("file:///") else _verify_remote_card_image)(preview)
         if dest.is_file() and filecmp.cmp(preview, dest, shallow=False):
             return True
         # This cache contains the original bytes of the selected format.
@@ -1673,7 +1697,7 @@ def download_image(uri: str, dest: Path, session: requests.Session, logger: ApiL
             return f"Image personnalisée indisponible : {exc}"
     if dest.exists():
         try:
-            _verify_image_file(dest)
+            _verify_remote_card_image(dest)
             if logger:
                 logger.cache(provider, "HIT", f"{dest.name} (aucun appel HTTP)")
             return None
@@ -1682,7 +1706,10 @@ def download_image(uri: str, dest: Path, session: requests.Session, logger: ApiL
     part = dest.with_suffix(dest.suffix + ".part")
     if part.is_file():
         try:
-            _verify_image_file(part)
+            _verify_remote_card_image(part)
+        except UniformCardImageError:
+            # A complete monochrome image cannot be repaired with an HTTP range.
+            part.unlink(missing_ok=True)
         except (OSError, ValueError, Image.DecompressionBombError):
             pass  # An incomplete download can still be resumed.
         else:
@@ -1744,7 +1771,7 @@ def download_image(uri: str, dest: Path, session: requests.Session, logger: ApiL
                         stream.write(chunk)
                         byte_count += len(chunk)
             try:
-                _verify_image_file(part)
+                _verify_remote_card_image(part)
             except (OSError, ValueError, Image.DecompressionBombError):
                 # The whole body arrived but is unusable: start over next time.
                 part.unlink(missing_ok=True)

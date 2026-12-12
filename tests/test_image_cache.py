@@ -16,7 +16,9 @@ from tests.support import dynamic_attribute
 def _png_bytes(size: tuple[int, int] = (300, 420)) -> bytes:
     """Créer un PNG déterministe pour tester les téléchargements sans réseau."""
     data = BytesIO()
-    Image.new("RGB", size, "navy").save(data, format="PNG")
+    image = Image.new("RGB", size, "navy")
+    image.putpixel((0, 0), (1, 2, 3))
+    image.save(data, format="PNG")
     return data.getvalue()
 
 
@@ -513,3 +515,61 @@ def test_a_partial_response_without_content_range_restarts_cleanly(
         )
     assert error is None
     assert destination.read_bytes() == image_bytes
+
+
+def test_uniform_cached_card_is_replaced_with_real_art(tmp_path: Path) -> None:
+    """Une image unie ne doit pas survivre dans le cache d’une carte distante."""
+    destination = tmp_path / "card.png"
+    Image.new("RGB", (400, 560), "blue").save(destination)
+    session = requests.Session()
+    with patch.object(
+        session, "get", return_value=FakeImageResponse(_png_bytes())
+    ) as http:
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+    assert error is None
+    assert http.call_count == 1
+    assert destination.read_bytes() == _png_bytes()
+
+
+def test_uniform_remote_body_is_never_cached(tmp_path: Path) -> None:
+    """Une réponse valide mais unie ne doit pas être imprimée après cinq essais."""
+    data = BytesIO()
+    Image.new("RGB", (400, 560), "blue").save(data, format="PNG")
+    destination = tmp_path / "card.png"
+    session = requests.Session()
+    with (
+        patch.object(
+            session, "get", return_value=FakeImageResponse(data.getvalue())
+        ),
+        patch.object(gatherer.time, "sleep"),
+    ):
+        error = image_downloader(
+            "https://images.example/card.png", destination, session
+        )
+    assert error and "unie" in error
+    assert not destination.exists()
+    assert not destination.with_suffix(".png.part").exists()
+
+
+def test_uniform_preview_is_not_reused_for_pdf(tmp_path: Path) -> None:
+    """La génération ne reprend jamais un aperçu distant uni même s’il est lisible."""
+    uri = "https://images.example/card.png"
+    cache = tmp_path / "cache"
+    preview = gatherer.preview_image_path(cache / "previews", uri)
+    preview.parent.mkdir(parents=True)
+    Image.new("RGB", (400, 560), "blue").save(preview, format="PNG")
+    destination = tmp_path / "images" / "card.png"
+    reuse = cast(Callable[..., bool], dynamic_attribute(gatherer, "_reuse_preview"))
+    assert not reuse(uri, destination, cache, None)
+    assert not destination.exists()
+
+
+def test_uniform_custom_image_remains_allowed(tmp_path: Path) -> None:
+    """Une image personnalisée est respectée, même si elle est entièrement unie."""
+    source = tmp_path / "custom.png"
+    Image.new("RGB", (400, 560), "blue").save(source)
+    destination = tmp_path / "copy.png"
+    assert image_downloader(source.as_uri(), destination, requests.Session()) is None
+    assert destination.read_bytes() == source.read_bytes()

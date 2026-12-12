@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path
 from tkinter import ttk
@@ -629,3 +630,85 @@ def test_missing_custom_image_blocks_saved_deck_open(tmp_path: Path) -> None:
         image.unlink()
     with pytest.raises(ValueError, match="Image personnalisée introuvable"):
         deck_session.load_session(saved)
+
+
+def test_automatic_save_shows_animated_loader_until_finished(tmp_path: Path) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    seen: list[tuple[str, str]] = []
+
+    def delayed_save(_path: Path, _data: object) -> None:
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("Sauvegarde de test non libérée")
+
+    with _hidden_app() as app, patch.object(deck_session, "save_session", delayed_save):
+        app.session_path = tmp_path / "last.json"
+
+        def inspect() -> None:
+            try:
+                dialogs = [
+                    w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)
+                ]
+                assert started.is_set() and dialogs
+                widgets: list[tk.Misc] = list(dialogs)
+                while widgets:
+                    widget = widgets.pop()
+                    if isinstance(widget, ttk.Label):
+                        seen.append(("label", str(widget.cget("text"))))
+                    if isinstance(widget, ttk.Progressbar):
+                        seen.append(("progress", str(widget.cget("mode"))))
+                    widgets.extend(widget.winfo_children())
+            finally:
+                release.set()
+
+        app.root.after(150, inspect)
+        cast(
+            Callable[[], None], dynamic_attribute(app, "_save_session_with_progress")
+        )()
+        app.session_path = None
+    assert ("progress", "indeterminate") in seen
+    assert any("prochaine session" in text for kind, text in seen if kind == "label")
+
+
+def test_failed_auto_save_can_keep_application_open(tmp_path: Path) -> None:
+    with _hidden_app() as app:
+        app.session_path = tmp_path / "last.json"
+        with (
+            patch.object(
+                deck_session, "save_session", side_effect=OSError("disque plein")
+            ),
+            patch.object(gui.messagebox, "askyesno", return_value=False) as warning,
+        ):
+            app.close()
+        warning.assert_called_once()
+        assert not app.closed
+        assert app.root.winfo_exists()
+        app.session_path = None
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (["Urza, Chief Artificer"], "Urza, Chief Artificer.json"),
+        (["Premier / Chef", "Second: Chef"], "Premier - Chef - Second- Chef.json"),
+        (["CON"], "_CON.json"),
+        ([], "Deck.json"),
+    ],
+)
+def test_save_dialog_suggests_safe_commander_name(
+    tmp_path: Path, names: list[str], expected: str
+) -> None:
+    with _hidden_app() as app:
+        set_dynamic_attribute(
+            app, "rows", [{"input_name": name, "board": "commander"} for name in names]
+        )
+        set_dynamic_attribute(app, "card_items", [{"quantity": 1} for _ in names])
+        with (
+            patch.object(
+                gui.filedialog, "asksaveasfilename", return_value=""
+            ) as dialog,
+            patch.object(app, "_default_decks_directory", return_value=tmp_path),
+        ):
+            cast(Callable[[], None], dynamic_attribute(app, "_export_session"))()
+        assert dialog.call_args.kwargs["initialfile"] == expected

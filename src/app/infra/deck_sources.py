@@ -72,12 +72,13 @@ def archidekt_rows(payload: object) -> list[Row]:
     rows: list[Row] = []
     for item in entries(data.get("cards")):
         entry = mapping(item)
-        tags = {str(t) for t in entries(entry.get("categories"))}
-        if tags & excluded:
+        tags = entries(entry.get("categories"))
+        primary = str(tags[0]) if tags else ""
+        if primary in excluded:
             continue
         card = mapping(entry.get("card"))
         oracle = mapping(card.get("oracleCard"))
-        board = "commander" if tags & commanders else "mainboard"
+        board = "commander" if primary in commanders else "mainboard"
         token = oracle.get("layout") in (
             "token",
             "double_faced_token",

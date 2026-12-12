@@ -498,6 +498,7 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
         uri = f"https://images.example/{color}.png"
         digest = hashlib.sha256(uri.encode()).hexdigest()
         with Image.new("RGB", (240, 336), color) as image:
+            image.putpixel((0, 0), (1, 2, 3))
             image.save(tmp_path / f"{digest}.img", "PNG")
         faces.append({"image_uris": {"png": uri}})
     printing["card_faces"] = faces

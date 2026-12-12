@@ -64,7 +64,9 @@ def test_duplex_cli_generates_cards_and_reuses_cached_back(tmp_path: Path) -> No
     cache.mkdir(parents=True)
     from PIL import Image
 
-    Image.new("RGB", (745, 1040), "blue").save(cache / "magic-card-back.png")
+    back = Image.new("RGB", (745, 1040), "blue")
+    back.putpixel((0, 0), (1, 2, 3))
+    back.save(cache / "magic-card-back.png")
     command = [
         "prototype.py",
         str(deck),

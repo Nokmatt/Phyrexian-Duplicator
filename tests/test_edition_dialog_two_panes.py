@@ -19,7 +19,7 @@ import pytest
 from PIL import Image
 
 import gui
-from edition_gallery import CopyList, EditionGallery
+from edition_gallery import CopyList, CopyRow, EditionGallery
 from tests.support import dynamic_attribute
 from tests.test_edition_previews import (
     LocalDeck,
@@ -915,3 +915,21 @@ def test_custom_image_apply_and_next_closes_and_navigates(tmp_path: Path) -> Non
         assert str(cast(dict[str, object], deck.item["selected"])["id"]).startswith(
             "custom-"
         )
+
+
+def test_copy_list_dpi_text_fits_in_row(tmp_path: Path) -> None:
+    """Le code d’extension et les DPI restent visibles dans la ligne."""
+    deck = LocalDeck(tmp_path, 2)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        copies = copy_list_of(state)
+        app.root.update()
+        copies.set_row(0, CopyRow(candidate=0, code="TRK", dpi="297 DPI"))
+        copies.repaint()
+        canvas = copies.canvas
+        label = next(
+            item for item in canvas.find_withtag("row")
+            if canvas.type(item) == "text"
+            and canvas.itemcget(item, "text") == "TRK · 297 DPI"
+        )
+        assert canvas.bbox(label)[2] <= copies.row_box(0)[2]
