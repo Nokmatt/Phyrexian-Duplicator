@@ -421,3 +421,37 @@ def test_quality_review_returns_to_the_pdf_once_nothing_is_left() -> None:
         assert current() == str(app.pdf_tab)
         assert dynamic_attribute(app, "preview_review_items") is None
         assert app.preview_search_text.get() == "texte gardé"
+
+
+def test_continuing_to_pdf_exits_single_card_quality_review() -> None:
+    """Après correction d’un visuel, revenir à Préparation restaure le deck."""
+    with _hidden_app() as app:
+        cards = _virtual_items(3)
+        _make_card(cards[0], "Arena of the Ancients", "Artefact")
+        _make_card(cards[1], "Autre artefact", "Artefact")
+        _make_card(cards[2], "Île", "Terrain")
+        _install_virtual_items(app, cards)
+        app.preview_type_buttons["Artefacts"].invoke()
+        app.image_dpis["https://images.example/0.png"] = 79
+        review = cast(
+            Callable[..., None], dynamic_attribute(app, "_show_preview_review")
+        )
+        refresh = cast(
+            Callable[[], None], dynamic_attribute(app, "_refresh_print_quality")
+        )
+        notebook = cast(gui.ttk.Notebook, dynamic_attribute(app, "notebook"))
+        with patch.object(app, "_maybe_search_placeholder_editions"):
+            review([cards[0]], update_findings=False)
+            assert _visible_items(app) == {id(cards[0])}
+            assert app.preview_review_exit.cget("text") == "Quitter la vue qualité"
+            assert str(app.preview_review_exit.cget("compound")) == "left"
+
+            app.image_dpis["https://images.example/0.png"] = 297
+            refresh()
+            app.continue_button.invoke()
+            assert str(notebook.tk.call(str(notebook), "select")) == str(app.pdf_tab)
+
+        notebook.tk.call(str(notebook), "select", str(app.prep_tab))
+        assert _visible_items(app) == {id(cards[0]), id(cards[1])}
+        assert app.preview_type_buttons["Artefacts"].instate(["selected"])
+        assert not app.preview_review_exit.winfo_manager()

@@ -17,7 +17,7 @@ import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from functools import cache, lru_cache
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import queue
 import random
@@ -740,6 +740,16 @@ def preview_rgb(image: Image.Image) -> Image.Image:
         background.close()
         return result
     return image.convert("RGB")
+
+
+@lru_cache(maxsize=128)
+def saved_deck_thumbnail(path: Path, _mtime_ns: int, _size: int) -> bytes:
+    # The stamp is part of the cache key so replacing the original refreshes the cover.
+    with Image.open(path) as source, preview_rgb(source) as image:
+        image.thumbnail((190, 266), Image.Resampling.LANCZOS)
+        with io.BytesIO() as buffer:
+            image.save(buffer, "PNG")
+            return buffer.getvalue()
 
 
 def render_preview_thumbnails(
@@ -1797,9 +1807,10 @@ class DeckPrintApp:
         if not hint_text:
             self._hide_action_hint()
             return
-        ttk.Label(frame, text=hint_text, style="Surface.TLabel").pack()
-        hint.update_idletasks()
         left, top, right, bottom = monitor_work_area(parent)
+        ttk.Label(frame, text=hint_text, style="Surface.TLabel",
+                  wraplength=min(580, right - left - 20)).pack()
+        hint.update_idletasks()
         x = max(left, min(button.winfo_rootx(), right - hint.winfo_reqwidth()))
         y = button.winfo_rooty() + button.winfo_height() + 5
         if y + hint.winfo_reqheight() > bottom:
@@ -2149,7 +2160,7 @@ class DeckPrintApp:
         ).pack(side="left", padx=(6, 0))
         self.preview_review_exit = self._icon_button(
             preview_toolbar, "back", text="Quitter la vue qualité",
-            command=self._leave_preview_review, style="Quiet.TButton",
+            command=self._leave_preview_review, style="Quiet.TButton", compound="left",
         )
         self.preview_review_exit.grid(row=0, column=1, sticky="w", padx=(6, 0))
         self.preview_review_exit.grid_remove()
@@ -2303,7 +2314,7 @@ class DeckPrintApp:
         self.preview_canvas.bind("<Configure>", self._resize_preview_canvas)
         self.continue_button = self._icon_button(
             self.prep_tab, "next", text="Continuer vers la génération PDF",
-            command=lambda: self.notebook.select(self.pdf_tab), state="disabled",
+            command=self._continue_to_pdf, state="disabled",
             style="Compact.Accent.TButton", compound="left",
         )
         self.continue_button.grid(row=2, column=0, sticky="e", pady=(8, 0))
@@ -2479,6 +2490,10 @@ class DeckPrintApp:
         self.preview_review_all = False
         self.preview_search_text.set(query)
         self._apply_preview_search()
+
+    def _continue_to_pdf(self) -> None:
+        self._leave_preview_review()
+        self.notebook.select(self.pdf_tab)
 
     def _set_filters_expanded(self, expanded: bool) -> None:
         self.filters_expanded = expanded
@@ -3648,7 +3663,7 @@ class DeckPrintApp:
     def _clear_cache(self) -> None:
         busy = (
             self.progress_started is not None or self.process is not None
-            or self.preview_jobs.qsize() > 0 or self.clearing_cache
+            or self.preview_jobs.qsize() > 0 or self.clearing_cache or self.saved_decks_loading
         )
         if busy:
             messagebox.showinfo(
@@ -3713,6 +3728,7 @@ class DeckPrintApp:
         self.clear_cache_button.configure(state="normal")
         self._update_export_buttons()
         self._refresh_cache_size()
+        self._saved_decks_tab_changed()
         if isinstance(result, Exception):
             message = f"Suppression du cache interrompue : {result}"
             self.status.set(message)
@@ -3851,6 +3867,11 @@ class DeckPrintApp:
         self.saved_decks_columns = 0
         self.saved_decks_generation = None
         self.saved_decks_records = []
+        self.saved_decks_by_path = {}
+        self.saved_decks_loading = False
+        self.saved_decks_reload_requested = False
+        self.saved_decks_summary = ""
+        self.saved_decks_title_buttons = []
         self.saved_decks_photos = {}
         self.saved_decks_image_labels = {}
         self.saved_decks_message = tk.StringVar(master=self.root, value="")
@@ -3864,7 +3885,10 @@ class DeckPrintApp:
             ).pack(side="right", padx=4)
         ttk.Label(self.decks_tab, textvariable=self.saved_decks_message,
                   style="Muted.TLabel").pack(anchor="w", pady=(5, 5))
-        body = ttk.Frame(self.decks_tab, style="App.TFrame")
+        self.saved_decks_progress = ttk.Progressbar(
+            self.decks_tab, style="Accent.Horizontal.TProgressbar",
+        )
+        body = self.saved_decks_scroll = ttk.Frame(self.decks_tab, style="App.TFrame")
         body.pack(fill="both", expand=True)
         self.saved_decks_canvas = tk.Canvas(
             body, highlightthickness=0, borderwidth=0, background=self.ui_colors["surface_alt"]
@@ -3888,28 +3912,55 @@ class DeckPrintApp:
         columns = max(1, event.width // 230)
         if self.saved_decks_view.get() == "grid" and columns != self.saved_decks_columns:
             self._render_saved_decks()
+        elif self.saved_decks_view.get() == "list":
+            self._fit_saved_deck_titles(event.width)
 
     def _saved_decks_tab_changed(self, _event=None) -> None:
-        if self.notebook.select() == str(self.decks_tab):
+        if self.notebook.select() == str(self.decks_tab) and not self.saved_decks_loading:
             self._refresh_saved_decks()
 
     def _refresh_saved_decks(self) -> None:
-        try:
-            directory = self._default_decks_directory()
-        except OSError as exc:
-            self.saved_decks_message.set(f"Dossier des decks inaccessible : {exc}")
+        if self.clearing_cache:
             return
+        if self.saved_decks_loading:
+            self.saved_decks_reload_requested = True
+            return
+        self.saved_decks_loading = True
         generation = self.saved_decks_generation = object()
-        self.saved_decks_message.set("Chargement des decks enregistrés…")
-        threading.Thread(
-            target=self._saved_decks_worker, args=(directory, generation), daemon=True,
-        ).start()
+        self.saved_decks_message.set("Recherche des decks enregistrés…")
+        self.saved_decks_progress.configure(mode="indeterminate", value=0)
+        self.saved_decks_progress.pack(before=self.saved_decks_scroll, fill="x", pady=(0, 5))
+        self.saved_decks_progress.start(12)
+        threading.Thread(target=self._saved_decks_worker, args=(None, generation), daemon=True).start()
 
-    def _saved_decks_worker(self, directory: Path, generation: object) -> None:
-        records = []
-        invalid = 0
+    def _load_saved_deck_cover(self, uri: str) -> bytes | None:
+        path = generator.preview_image_path(PREVIEW_DIR, uri)
         try:
-            saved, invalid = saved_decks.load_saved_decks(directory)
+            with requests.Session() as session:
+                self._download_preview_file(uri, path, session, defer_requests=False)
+            stat = path.stat()
+            return saved_deck_thumbnail(path, stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValueError, RuntimeError, Image.DecompressionBombError):
+            return None
+
+    def _saved_decks_worker(self, directory: Path | None, generation: object) -> None:
+        last_update = 0.0
+
+        def progress(stage, done, total):
+            nonlocal last_update
+            now = time.monotonic()
+            if done in (0, total) or now - last_update >= 0.075:
+                self.events.put(("saved_decks_progress", (generation, stage, done, total)))
+                last_update = now
+
+        try:
+            directory = self._default_decks_directory() if directory is None else directory
+            saved, invalid = saved_decks.load_saved_decks(
+                directory, index_path=CACHE_DIR / "saved-decks-index.json",
+                progress=lambda done, total: progress("Lecture des decks", done, total),
+            )
+            records = []
+            covers = defaultdict(list)
             for path, card, colors in saved:
                 try:
                     uri = preview_uri(card, 0) if card else None
@@ -3917,35 +3968,61 @@ class DeckPrintApp:
                     uri = None
                 records.append({"path": path, "title": path.stem, "uri": uri, "image": None,
                                 "colors": colors})
+                if uri:
+                    covers[uri].append(path)
             self.events.put(("saved_decks_loaded", (generation, records, invalid, None)))
-            with requests.Session() as session:
-                for record in records:
-                    if generation is not self.saved_decks_generation or self.closed:
-                        return
-                    uri = record["uri"]
-                    if not uri:
-                        continue
-                    target = generator.preview_image_path(PREVIEW_DIR, uri)
-                    try:
-                        error = generator.download_image(uri, target, session, defer_requests=False)
-                        if error:
-                            continue
-                        with Image.open(target) as source:
-                            image = preview_rgb(source)
-                        image.thumbnail((190, 266), Image.Resampling.LANCZOS)
-                        buffer = io.BytesIO()
-                        image.save(buffer, "PNG")
-                        image.close()
-                        self.events.put(("saved_deck_image", (generation, record["path"], buffer.getvalue())))
-                    except (OSError, ValueError, requests.RequestException):
-                        continue
+            if covers and not self.closed:
+                total = sum(map(len, covers.values()))
+                progress("Chargement des couvertures", 0, total)
+                done = 0
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    pending = {executor.submit(self._load_saved_deck_cover, uri): paths
+                               for uri, paths in covers.items()}
+                    for future in as_completed(pending):
+                        if self.closed:
+                            for task in pending:
+                                task.cancel()
+                            return
+                        image = future.result()
+                        for path in pending[future]:
+                            self.events.put(("saved_deck_image", (generation, path, image)))
+                            done += 1
+                        progress("Chargement des couvertures", done, total)
         except OSError as exc:
             self.events.put(("saved_decks_loaded", (generation, [], 0, str(exc))))
+        finally:
+            self.events.put(("saved_decks_finished", (generation,)))
+
+    def _update_saved_decks_progress(self, generation, stage, done, total) -> None:
+        if generation is not self.saved_decks_generation or not self.saved_decks_loading:
+            return
+        bar = self.saved_decks_progress
+        if str(bar.cget("mode")) != "determinate":
+            bar.stop()
+        bar.configure(mode="determinate", maximum=max(total, 1), value=done)
+        self.saved_decks_message.set(f"{stage} · {done}/{total}")
+
+    def _finish_saved_decks_load(self, generation) -> None:
+        if generation is not self.saved_decks_generation:
+            return
+        self.saved_decks_loading = False
+        self.saved_decks_progress.stop()
+        self.saved_decks_progress.pack_forget()
+        self.saved_decks_message.set(self.saved_decks_summary)
+        if self.saved_decks_reload_requested:
+            self.saved_decks_reload_requested = False
+            self._refresh_saved_decks()
 
     def _saved_decks_loaded(self, generation, records, invalid, error) -> None:
         if generation is not self.saved_decks_generation:
             return
+        previous_records = self.saved_decks_records
+        for record in records:
+            previous = self.saved_decks_by_path.get(record["path"])
+            if previous is not None and previous["uri"] == record["uri"]:
+                record["image"] = previous["image"]
         self.saved_decks_records = records
+        self.saved_decks_by_path = {record["path"]: record for record in records}
         if error:
             message = f"Impossible de lire les decks : {error}"
         elif not records:
@@ -3954,42 +4031,73 @@ class DeckPrintApp:
             message = f"{len(records)} deck(s) enregistré(s)."
         if invalid:
             message += f" {invalid} fichier(s) invalide(s) ignoré(s)."
+        self.saved_decks_summary = message
         self.saved_decks_message.set(message)
-        self._render_saved_decks()
+        if records != previous_records:
+            self._render_saved_decks()
 
     def _saved_deck_image(self, generation, path, image) -> None:
         if generation is not self.saved_decks_generation:
             return
-        for record in self.saved_decks_records:
-            if record["path"] == path:
-                record["image"] = image
-                label = self.saved_decks_image_labels.get(path)
-                if label and label.winfo_exists():
-                    try:
-                        photo = ImageTk.PhotoImage(data=image, master=self.root)
-                        self.saved_decks_photos[path] = photo
-                        label.configure(image=photo, text="")
-                    except tk.TclError:
-                        pass
-                break
+        record = self.saved_decks_by_path.get(path)
+        if record is None:
+            return
+        if image is not None and image == record["image"]:
+            return
+        record["image"] = image
+        label = self.saved_decks_image_labels.get(path)
+        if label and label.winfo_exists():
+            if image is None:
+                label.configure(image="", text="Visuel indisponible")
+                self.saved_decks_photos.pop(path, None)
+                return
+            try:
+                photo = ImageTk.PhotoImage(data=image, master=self.root)
+                self.saved_decks_photos[path] = photo
+                label.configure(image=photo, text="")
+            except tk.TclError:
+                pass
+
+    def _fit_saved_deck_titles(self, width: int) -> None:
+        if not self.saved_decks_title_buttons:
+            return
+        style = ttk.Style(self.root)
+        font = tkfont.Font(self.root, font=style.lookup("TButton", "font") or "TkDefaultFont")
+        grid = self.saved_decks_view.get() == "grid"
+        # Reserve the tile and button padding, the cover in list mode and mana icons.
+        available = 176 if grid else max(0, width - 255)
+        for button, title, icon_width in self.saved_decks_title_buttons:
+            space = available - icon_width
+            if font.measure(title) <= space:
+                text = title
+            elif font.measure("…") <= space:
+                count = bisect_right(range(len(title)), space,
+                                     key=lambda n: font.measure(title[:n] + "…"))
+                text = title[:max(0, count - 1)].rstrip() + "…"
+            else:
+                text = ""
+            if button.cget("text") != text:
+                button.configure(text=text)
 
     def _render_saved_decks(self) -> None:
         for widget in self.saved_decks_body.winfo_children():
             widget.destroy()
         self.saved_decks_photos.clear()
         self.saved_decks_image_labels.clear()
+        self.saved_decks_title_buttons.clear()
         grid = self.saved_decks_view.get() == "grid"
         columns = max(1, self.saved_decks_canvas.winfo_width() // 230) if grid else 1
         previous = self.saved_decks_columns
         self.saved_decks_columns = columns
         for column in range(max(previous, columns)):
-            self.saved_decks_body.columnconfigure(column, weight=0)
+            self.saved_decks_body.columnconfigure(column, weight=int(not grid and column == 0))
         for index, record in enumerate(self.saved_decks_records):
             tile = ttk.Frame(self.saved_decks_body, padding=8, style="Card.TFrame",
                              width=220 if grid else 1, height=340 if grid else 1)
             if grid:
                 tile.pack_propagate(False)
-            tile.grid(row=index // columns, column=index % columns, sticky="n", padx=4, pady=4)
+            tile.grid(row=index // columns, column=index % columns,
+                      sticky="n" if grid else "ew", padx=4, pady=4)
             photo = None
             if record["image"]:
                 try:
@@ -3998,13 +4106,19 @@ class DeckPrintApp:
                 except tk.TclError:
                     pass
             image_label = ttk.Label(
-                tile, image=photo or "", text="" if photo else "Visuel indisponible",
+                tile, image=photo or "", text=("" if photo else
+                    "Chargement…" if record["uri"] and self.saved_decks_loading
+                    else "Visuel indisponible"),
                 style="Surface.TLabel",
             )
             self.saved_decks_image_labels[record["path"]] = image_label
             image_label.pack(side="top" if grid else "left", padx=8, pady=4)
-            button = ttk.Button(tile, text=record["title"], command=lambda path=record["path"]:
+            button = ttk.Button(tile, command=lambda path=record["path"]:
                                 self._open_saved_deck(path))
+            button.action_hint_text = record["title"]
+            tags = button.bindtags()
+            button.bindtags((tags[0], "DeckAction", *tags[1:]))
+            icon_width = 0
             colors = record.get("colors", ())
             if colors and all(symbol in self.list_mana_icons for symbol in colors):
                 icons = Image.new("RGBA", (18 * len(colors) - 2, 16))
@@ -4012,12 +4126,16 @@ class DeckPrintApp:
                     icons.paste(self.list_mana_icons[symbol], (18 * position, 0))
                 button.color_photo = ImageTk.PhotoImage(icons, master=self.root)
                 button.configure(image=button.color_photo, compound="right")
+                icon_width = icons.width + 6
                 icons.close()
+            self.saved_decks_title_buttons.append((button, record["title"], icon_width))
             button.pack(side="top" if grid else "left", fill="x", expand=True)
             image_label.bind("<Button-1>", lambda _event, path=record["path"]: self._open_saved_deck(path))
             for widget in (tile, image_label, button):
                 widget.bind("<MouseWheel>", lambda event: self.saved_decks_canvas.yview_scroll(
                     -int(event.delta / 120), "units"))
+
+        self._fit_saved_deck_titles(self.saved_decks_canvas.winfo_width())
 
     def _open_saved_deck(self, path: Path) -> None:
         if self._cache_is_clearing():
@@ -7077,8 +7195,7 @@ class DeckPrintApp:
             review_items = {id(item) for item, _, _ in findings}
             if not findings and not pending:
                 # Every visual to check is fixed: drop the filter, back to the PDF.
-                self._leave_preview_review()
-                self.notebook.select(self.pdf_tab)
+                self._continue_to_pdf()
             elif self.preview_review_items != review_items:
                 self.preview_review_items = review_items
                 self._relayout_preview_if_ready()
@@ -7277,7 +7394,8 @@ class DeckPrintApp:
         # The same original may be requested by the preview, DPI scan and popup.
         return self.preview_image_locks[hash(uri) % len(self.preview_image_locks)]
 
-    def _download_preview_file(self, uri: str, path: Path, session: requests.Session) -> bool:
+    def _download_preview_file(self, uri: str, path: Path, session: requests.Session,
+                               *, defer_requests: bool = True) -> bool:
         # All workers writing this URL share its single resumable .part file.
         with self._preview_image_lock(uri):
             if self.preview_jobs.closed:
@@ -7288,8 +7406,10 @@ class DeckPrintApp:
                 current = None
             if current and self.preview_image_stamps.get(uri) == (current.st_mtime_ns, current.st_size):
                 return True
-            error = generator.download_image(uri, path, session, self.api_logger,
-                                             purpose="aperçu", pacer=self.image_requests)
+            error = generator.download_image(
+                uri, path, session, self.api_logger, purpose="aperçu",
+                pacer=self.image_requests, defer_requests=defer_requests,
+            )
             if error:
                 raise RuntimeError(error)
             validated = path.stat()
@@ -7984,6 +8104,10 @@ class DeckPrintApp:
                     self._saved_decks_loaded(*value)
                 elif kind == "saved_deck_image":
                     self._saved_deck_image(*value)
+                elif kind == "saved_decks_progress":
+                    self._update_saved_decks_progress(*value)
+                elif kind == "saved_decks_finished":
+                    self._finish_saved_decks_load(*value)
                 elif kind == "prepared":
                     self._install_preparation(value)
                 elif kind == "cards_added":
