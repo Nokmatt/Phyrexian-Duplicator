@@ -467,5 +467,5 @@ def offline(
         stack.enter_context(
             patch.object(generator, "scryfall_alternate_name", _no_alternate_name)
         )
-        stack.enter_context(patch.object(generator, "parse_moxfield", _no_moxfield))
+        stack.enter_context(patch.object(generator, "parse_deck_url", _no_moxfield))
         yield state

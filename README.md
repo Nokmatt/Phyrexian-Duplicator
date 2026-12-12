@@ -1,6 +1,6 @@
 # Phyrexian Duplicator
 
-Prépare des cartes Magic: The Gathering à imprimer à partir d’une liste de deck ou d’un lien Moxfield public. L’application recherche les éditions françaises et anglaises dans Gatherer et Scryfall, avec prévisualisation et choix d’édition avant l’export.
+Prépare des cartes Magic: The Gathering à imprimer à partir d’une liste de deck ou d’un lien public Moxfield, Archidekt ou EDHREC. L’application recherche les éditions françaises et anglaises dans Gatherer et Scryfall, avec prévisualisation et choix d’édition avant l’export.
 
 ## Télécharger l’application (Windows)
 
@@ -17,7 +17,7 @@ uv sync --locked
 uv run python gui.py
 ```
 
-Colle une decklist ou un lien Moxfield, choisis les langues souhaitées, puis clique sur **Préparer les visuels**. Tu peux modifier les quantités, sélectionner les éditions et les faces, ajouter des cartes au deck préparé et vérifier les visuels signalés. La liste des éditions est translucide pour laisser voir les cartes derrière, et survoler une édition affiche son aperçu à côté de la liste. L’application peut rechercher les jetons associés et démarre en thème sombre.
+Colle une decklist ou un lien de deck public (Moxfield, Archidekt, ou EDHREC en vue *Deck Preview* ou *Average Deck*), choisis les langues souhaitées, puis clique sur **Préparer les visuels**. Tu peux modifier les quantités, sélectionner les éditions et les faces, ajouter des cartes au deck préparé et vérifier les visuels signalés. La liste des éditions est translucide pour laisser voir les cartes derrière, et survoler une édition affiche son aperçu à côté de la liste. L’application peut rechercher les jetons associés et démarre en thème sombre.
 
 Pour laisser le plus de place possible aux cartes, les paramètres se replient après **Préparer les visuels** en une ligne de résumé (source, langues, tokens) ; le chevron les rouvre. Au-dessus de l’aperçu, une seule barre réunit **Ajouter des cartes**, la recherche, **Filtres**, l’affichage et le nombre de cartes par ligne. **Filtres** ouvre les types de carte, Full art, Foil, 200 DPI ou plus, les langues des éditions et l’extension ; le bouton indique le nombre de filtres actifs et, replié, les rappelle à côté de lui. Échap referme le panneau quand le focus s’y trouve. Le titre de l’aperçu résume le deck et commence par les impressions introuvables ; si la fenêtre est trop étroite pour l’afficher en entier, survole-le pour lire le texte complet.
 
@@ -58,7 +58,7 @@ Les images, le cache et le journal créés localement se trouvent dans `output/`
 
 Les icônes de l’en-tête (corbeille, disquette, dossier) correspondent à **Supprimer le cache**, **Enregistrer le deck** et **Ouvrir un deck** ; leur libellé s’affiche au survol et au focus clavier. Le bouton **Enregistrer le deck** sauvegarde le deck préparé dans un fichier JSON, et **Ouvrir un deck** le recharge avec les quantités, les tokens, les éditions, les faces et les choix propres à chaque exemplaire. À la fermeture, l’application sauvegarde aussi le travail en cours. Au lancement suivant, une fenêtre propose de **reprendre le dernier deck**, y compris une préparation interrompue avec les éditions déjà choisies, ou de commencer un **nouveau deck**. Une sauvegarde illisible est mise de côté sous le nom `last-deck.illisible-<date>.json` au lieu d’être écrasée. Le bouton **Arrêter**, à côté de la barre de progression, interrompt le traitement en cours, générateur de PDF compris. **Supprimer le cache** efface le cache des visuels de cartes et les images téléchargées pour libérer de la place ; les visuels sont retéléchargés quand ils redeviennent nécessaires.
 
-La préparation d’un nouveau deck nécessite un accès à Moxfield, Gatherer et Scryfall selon les données demandées.
+La préparation d’un nouveau deck nécessite un accès à la source du deck, à Gatherer et Scryfall selon les données demandées.
 
 ## Développement
 

@@ -149,7 +149,7 @@ def test_settings_fold_into_a_summary_of_the_next_preparation() -> None:
             "Prochaine préparation : Decklist · 2 lignes · FR · sans tokens"
         )
         app.mode.set("moxfield")
-        assert "URL Moxfield" in title.cget("text")
+        assert "URL du deck" in title.cget("text")
 
         app.settings_toggle_button.invoke()
         assert title.cget("text") == gui.SETTINGS_TITLE

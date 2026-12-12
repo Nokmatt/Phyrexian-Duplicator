@@ -1135,7 +1135,7 @@ class DeckPrintApp:
         self.include_tokens = tk.BooleanVar(value=True)
         self.language_fr = tk.BooleanVar(value=True)
         self.language_en = tk.BooleanVar(value=True)
-        self.status = tk.StringVar(value="Étape 1 : colle la decklist ou une URL Moxfield publique.")
+        self.status = tk.StringVar(value="Étape 1 : colle la decklist ou une URL du deck (Moxfield, Archidekt ou EDHREC).")
         self.progress_clock = tk.StringVar()
         self.progress_started: float | None = None
         self.progress_phase: str | None = None
@@ -2057,7 +2057,7 @@ class DeckPrintApp:
         choices.grid(row=0, column=0, sticky="w", pady=(0, 4))
         ttk.Radiobutton(choices, text="Decklist à coller", value="decklist", variable=self.mode,
                         command=self._switch_source).pack(side="left", padx=(0, 18))
-        ttk.Radiobutton(choices, text="URL Moxfield publique", value="moxfield", variable=self.mode,
+        ttk.Radiobutton(choices, text="URL du deck (Moxfield, Archidekt ou EDHREC)", value="moxfield", variable=self.mode,
                         command=self._switch_source).pack(side="left")
         self.deck_text = tk.Text(
             source_fields, height=5, wrap="none", undo=True, font=("Consolas", 10),
@@ -3274,7 +3274,7 @@ class DeckPrintApp:
 
     def _settings_summary(self) -> str:
         if self.mode.get() == "moxfield":
-            source = "URL Moxfield"
+            source = "URL du deck"
         else:
             lines = sum(1 for line in self.deck_text.get("1.0", "end-1c").splitlines() if line.strip())
             source = f"Decklist · {lines} ligne{'s' if lines > 1 else ''}" if lines else "Decklist vide"
@@ -3894,7 +3894,7 @@ class DeckPrintApp:
             source = self.moxfield_url.get().strip()
             if not source.startswith(("https://", "http://")):
                 messagebox.showerror(
-                    "URL invalide", "Colle une URL complète de deck Moxfield public.",
+                    "URL invalide", "Colle une URL complète de deck public Moxfield, Archidekt ou EDHREC.",
                     parent=self.root,
                 )
                 return
@@ -3925,7 +3925,7 @@ class DeckPrintApp:
         self.preview_summary.configure(text="Les visuels apparaissent à mesure qu’ils sont prêts.")
         self._clear_preview()
         self._start_progress(
-            "Import du deck Moxfield…" if is_url else "Lecture de la decklist…",
+            "Import du deck…" if is_url else "Lecture de la decklist…",
             phase="Préparation",
         )
         self.preparation_loading = True
@@ -4011,7 +4011,7 @@ class DeckPrintApp:
             if is_url:
                 with requests.Session() as session:
                     session.headers.update(generator.HEADERS)
-                    parsed = generator.parse_moxfield(source, session, self.api_logger)
+                    parsed = generator.parse_deck_url(source, session, self.api_logger)
             elif append:
                 parsed = [row for row in generator.parse_list_text(source, allow_bare_names=True)
                           if row["quantity"] > 0]
@@ -4309,7 +4309,7 @@ class DeckPrintApp:
         selected, warning = generator.choose_from_printings(candidates)
         # Preserve the explicit Moxfield printing when its language already won.
         exact = ref.get("printing")
-        if (selected and ref.get("source") == "Moxfield" and exact
+        if (selected and ref.get("source") in {"Moxfield", "Archidekt"} and exact
                 and exact.get("lang") == selected.get("lang")
                 and generator.has_printable_image(exact)):
             selected = exact
