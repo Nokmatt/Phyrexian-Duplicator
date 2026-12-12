@@ -63,6 +63,7 @@ class EditionGallery(ttk.Frame):
         self.positions: dict[int, int] = {}
         self.selected: int | None = None
         self.hovered: int | None = None
+        self._viewport_anchor: int | None = None
         self.photos: dict[int, ImageTk.PhotoImage | None] = {}
         self.columns: int = 1
         self.cell_width: int = 1
@@ -139,23 +140,57 @@ class EditionGallery(ttk.Frame):
             self.entries = entries
             self.repaint()
             return
-        # A measurement changed what the filters keep: stay on the first printing
-        # in view rather than jumping back to the selection.
-        anchor = None
-        if self.drawn:
-            first = visible_cells(
-                self.canvas.canvasy(0),
-                self.canvas.winfo_height(),
-                self.row_height,
-                len(self.entries),
-                self.columns,
-                margin_rows=0,
+        # Keep a visible printing at the same screen position while results
+        # are inserted or removed above it. Prefer one that remains in the list.
+        old_top = self.canvas.canvasy(0)
+        visible = visible_cells(
+            old_top,
+            self.canvas.winfo_height(),
+            self.row_height,
+            len(self.entries),
+            self.columns,
+            margin_rows=0,
+        )
+        new_candidates = {entry.candidate for entry in entries}
+        anchor_position = next(
+            (
+                position
+                for position in visible
+                if self.entries[position].candidate == self._viewport_anchor
+                and self.entries[position].candidate in new_candidates
+            ),
+            None,
+        )
+        if anchor_position is None:
+            anchor_position = next(
+                (
+                    position
+                    for position in visible
+                    if self.entries[position].candidate in new_candidates
+                ),
+                None,
             )
-            if first:
-                anchor = self.entries[first.start].candidate
+        anchor = (
+            self.entries[anchor_position].candidate
+            if anchor_position is not None
+            else None
+        )
+        self._viewport_anchor = anchor
+        offset = (
+            self.cell_box(anchor_position)[1] - old_top
+            if anchor_position is not None
+            else 0
+        )
         self.set_entries(entries, self.selected, reveal=False)
-        if anchor is not None and (position := self.positions.get(anchor)) is not None:
-            self.scroll_to(position)
+        if anchor is not None:
+            top = self.cell_box(self.positions[anchor])[1] - offset
+        else:
+            top = old_top
+        total = float(self.canvas.cget("scrollregion").split()[-1] or 1)
+        self.canvas.yview_moveto(
+            max(0, top + int(self.canvas.cget("highlightthickness"))) / total
+        )
+        self.repaint()
 
     def scroll_to(self, position: int) -> None:
         """Put the row of ``position`` at the top of the view."""
@@ -227,12 +262,14 @@ class EditionGallery(ttk.Frame):
             self.canvas.yview_moveto(max(0, bottom + CELL_GAP - view_height) / total)
 
     def _yview(self, *args: str) -> None:
+        self._viewport_anchor = None
         # Hand the scrollbar's words to Tk unchanged: Tk 9 sends fractional steps
         # (« scroll 3.0 units ») that the canvas accepts but int() would reject.
         self.canvas.tk.call(str(self.canvas), "yview", *args)
         self.schedule_repaint()
 
     def scroll(self, event: tk.Event[tk.Misc]) -> str:
+        self._viewport_anchor = None
         if event.num == 4 or event.delta > 0:
             steps = -1
         else:
@@ -495,6 +532,7 @@ class CopyRow(NamedTuple):
 
     candidate: int
     code: str
+    dpi: str = "DPI …"
 
 
 class CopyList(ttk.Frame):
@@ -726,16 +764,15 @@ class CopyList(ttk.Frame):
             tags="row",
         )
         canvas.tag_lower(badge, number)
-        if row.code:
-            canvas.create_text(
-                x1 + height / 2 + 10,
-                middle,
-                anchor="w",
-                text=row.code,
-                fill=colors["text"],
-                font=self.code_font,
-                tags="row",
-            )
+        canvas.create_text(
+            x1 + height / 2 + 10,
+            middle,
+            anchor="w",
+            text=f"{row.code} · {row.dpi}" if row.code else row.dpi,
+            fill=colors["text"],
+            font=self.code_font,
+            tags="row",
+        )
 
     # Interaction --------------------------------------------------------------
 

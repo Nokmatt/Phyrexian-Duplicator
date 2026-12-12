@@ -6,6 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
+import pytest
 import requests
 
 import gatherer
@@ -279,3 +280,106 @@ def test_command_line_export_skips_zero_quantity_lines() -> None:
     )
     rows = printable(parse_text("0 Island\n2 Forest\n"))
     assert [row["input_name"] for row in rows] == ["Forest"]
+
+
+def test_archidekt_export_strips_categories_finishes_and_printing() -> None:
+    text = (
+        "1x Witch-king of Angmar (hoc) 60 *F* [Creature]\n"
+        "1x Worn Powerstone (ltc) 293 [Artifact]\n"
+        "1x Xander's Lounge (snc) 260 [Land,Maybeboard{noDeck}{noPrice}]\n"
+        "//commander\n1x Sauron, Lord of the Rings (ltc) 4 *F* [Commander{top}]"
+    )
+    rows = parse_text(text)
+    assert [row["input_name"] for row in rows] == [
+        "Witch-king of Angmar",
+        "Worn Powerstone",
+        "Xander's Lounge",
+        "Sauron, Lord of the Rings",
+    ]
+    assert rows[-1]["board"] == "commander"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1 Sol Ring 1 Island",
+        "1x Sol Ring (c21) 221 *F* [Artifact] 2x Island",
+        "1 Sol Ring, 1 Island",
+    ],
+)
+def test_multiple_cards_on_one_line_are_rejected(line: str) -> None:
+    with pytest.raises(ValueError, match="Ligne 1.*plusieurs cartes"):
+        parse_text(line)
+
+
+def test_printing_formats_keep_legitimate_card_names() -> None:
+    rows = parse_text(
+        "1 1996 World Champion\n"
+        "1 Fire // Ice (MH2) 290\n"
+        "1 The Lord of the Rings (LTR) 1 *E*\n"
+        "2 Island\n"
+    )
+    assert [row["input_name"] for row in rows] == [
+        "1996 World Champion",
+        "Fire // Ice",
+        "The Lord of the Rings",
+        "Island",
+    ]
+
+
+def test_archidekt_export_accepts_set_without_collector_number() -> None:
+    text = (
+        "1x Witch-king of Angmar\n"
+        "1x Worn Powerstone (ltc)\n"
+        "1x Xander's Lounge\n"
+        "//commander\n1x Sauron, Lord of the Rings [Commander{top}]"
+    )
+    rows = parse_text(text)
+    assert [(row["input_name"], row["board"]) for row in rows] == [
+        ("Witch-king of Angmar", "mainboard"),
+        ("Worn Powerstone", "mainboard"),
+        ("Xander's Lounge", "mainboard"),
+        ("Sauron, Lord of the Rings", "commander"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "suffix", ["(ltc)", "(LTC) *F*", "(LTC) 293", "(ltc) [Artifact]"]
+)
+def test_set_suffix_is_removed_with_optional_collector_number(suffix: str) -> None:
+    assert (
+        parse_text(f"1 Worn Powerstone {suffix}")[0]["input_name"] == "Worn Powerstone"
+    )
+
+
+
+def test_archidekt_plain_foil_marker_is_not_a_second_card() -> None:
+    text = (
+        "1x Witch-king of Angmar (hoc) 60 F [Creature]\n"
+        "1x Worn Powerstone (ltc) 293 [Artifact]\n"
+        "1x Xander's Lounge (snc) 260 [Land,Maybeboard{noDeck}{noPrice}]\n"
+        "//commander\n1x Sauron, Lord of the Rings (ltc) 4 F [Commander{top}]"
+    )
+    rows = parse_text(text)
+    assert [row["input_name"] for row in rows] == [
+        "Witch-king of Angmar",
+        "Worn Powerstone",
+        "Xander's Lounge",
+        "Sauron, Lord of the Rings",
+    ]
+    assert rows[-1]["board"] == "commander"
+
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1x Worn Powerstone (ltc) 293 *F* [Artifact] ^Buy,#0066ff^",
+        "1x Worn Powerstone (ltc) 293 F [Artifact] ^Buy,#0066ff^",
+        "1x Worn Powerstone (ltc) 293 *F* ^Buy,#0066ff^",
+        "1x Worn Powerstone [Artifact] ^Buy,#0066ff^",
+        "1x Worn Powerstone ^Buy,#0066ff^",
+    ],
+)
+def test_archidekt_export_color_labels_are_ignored(line: str) -> None:
+    assert parse_text(line)[0]["input_name"] == "Worn Powerstone"

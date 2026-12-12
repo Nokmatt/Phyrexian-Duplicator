@@ -1,11 +1,15 @@
 """Versioned JSON files for prepared decks and interrupted preparations."""
 
+import hashlib
 import json
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import cast
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 VERSION = 1
 _LANGUAGES: tuple[list[str], ...] = (["en"], ["fr"], ["en", "fr"])
@@ -36,6 +40,53 @@ def snapshot_item(item: Mapping[str, object]) -> dict[str, object]:
     return {key: item[key] for key in _FIELDS if key in item}
 
 
+def _local_path(uri: str) -> Path:
+    return Path(url2pathname(unquote(urlsplit(uri).path)))
+
+
+def _assets(value: object, directory: Path, *, writing: bool) -> object:
+    if isinstance(value, dict):
+        return {
+            key: _assets(item, directory, writing=writing)
+            for key, item in cast(dict[str, object], value).items()
+        }
+    if isinstance(value, list):
+        return [
+            _assets(item, directory, writing=writing)
+            for item in cast(list[object], value)
+        ]
+    if isinstance(value, str) and writing and value.startswith("file:///"):
+        source = _local_path(value)
+        data = source.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / (digest + source.suffix.lower())
+        if not target.exists():
+            with NamedTemporaryFile(dir=directory, delete=False) as stream:
+                temp = Path(stream.name)
+                try:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                except BaseException:
+                    temp.unlink(missing_ok=True)
+                    raise
+            try:
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
+        return "custom-asset:" + target.name
+    if isinstance(value, str) and not writing and value.startswith("custom-asset:"):
+        name = value.removeprefix("custom-asset:")
+        if not re.fullmatch(r"[a-f0-9]{64}\.(?:png|jpg|jpeg)", name):
+            raise ValueError("Référence d'image personnalisée invalide.")
+        path = (directory / name).resolve()
+        if not path.is_file():
+            raise ValueError(f"Image personnalisée introuvable : {path}")
+        return path.as_uri()
+    return value
+
+
 def save_session(path: Path, data: Mapping[str, object]) -> None:
     """Write the session atomically so a crash never leaves a truncated file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,7 +100,14 @@ def save_session(path: Path, data: Mapping[str, object]) -> None:
             delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            json.dump({"version": VERSION, **data}, stream, ensure_ascii=False)
+            portable = _assets(
+                dict(data), path.parent / (path.stem + "_assets"), writing=True
+            )
+            json.dump(
+                {"version": VERSION, **cast(dict[str, object], portable)},
+                stream,
+                ensure_ascii=False,
+            )
             # Reach the disk before the rename, so a power cut keeps one of the
             # two files whole.
             stream.flush()
@@ -153,7 +211,10 @@ def load_session(path: Path) -> dict[str, object]:
     for key, indexed in (("partial_cards", True), ("partial_tokens", False)):
         if key in payload and not _valid_partial(payload[key], indexed=indexed):
             raise ValueError("La préparation enregistrée est invalide.")
-    return payload
+    return cast(
+        dict[str, object],
+        _assets(payload, path.parent / (path.stem + "_assets"), writing=False),
+    )
 
 
 def _copies(value: object) -> int:

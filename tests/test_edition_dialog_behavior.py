@@ -177,6 +177,42 @@ def test_random_visual_picks_another_offered_edition(tmp_path: Path) -> None:
     with deck.visible(tmp_path) as app:
         deck.open_dialog(app)
         with patch.object(gui.random, "choice", side_effect=_last):
-            press(app, "Visuels aléatoires")
+            press(app, "Aléatoire pour tous")
         assert selected_ids(app) == ["broken", "broken"]
+        press(app, "Annuler")
+
+
+
+def test_extension_changes_only_active_copy_and_applies_choices(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 3)
+    for card, code, name in zip(
+        deck.cards, ("one", "two", "three"), ("One", "Two", "Three"), strict=True
+    ):
+        card.update(set=code, set_name=name, lang="fr")
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        choose(app, 0, 0)
+        choose(app, 1, 1)
+        choose(app, 2, 0)
+        activate = cast(Callable[[int], None], dynamic_attribute(app, "_activate_copy"))
+        activate(2)
+        extension = cast(ttk.Combobox, state["extension"])
+        extension.set("Three (THREE) · FR")
+        extension.event_generate("<<ComboboxSelected>>")
+        assert selected_ids(app) == ["front", "two", "broken"]
+        press(app, "Appliquer")
+        assert deck.item["copy_printing_ids"] == ["front", "two", "broken"]
+
+
+def test_random_actions_change_active_copy_or_all_copies(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 3)
+    with deck.visible(tmp_path) as app:
+        deck.open_dialog(app)
+        activate = cast(Callable[[int], None], dynamic_attribute(app, "_activate_copy"))
+        activate(1)
+        with patch.object(gui.random, "choice", side_effect=_last):
+            press(app, "Aléatoire")
+            assert selected_ids(app) == ["front", "broken", "front"]
+            press(app, "Aléatoire pour tous")
+        assert selected_ids(app) == ["broken", "broken", "broken"]
         press(app, "Annuler")

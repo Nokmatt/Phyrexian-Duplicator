@@ -188,7 +188,8 @@ def printing_is_scryfall(card: dict) -> bool:
 
 def candidate_label(card: dict) -> str:
     lang = {"fr": "FR", "en": "EN"}.get(card.get("lang"), card.get("lang", "").upper())
-    quality = "image Scryfall" if printing_is_scryfall(card) else "image Gatherer"
+    quality = ("image personnalisée" if card.get("source") == "Personnalisée"
+               else "image Scryfall" if printing_is_scryfall(card) else "image Gatherer")
     fallback = {
         "large": " · JPEG large de secours", "normal": " · JPEG normal de secours",
         "mixed": " · JPEG large et normal de secours",
@@ -2100,6 +2101,8 @@ class DeckPrintApp:
             style="Compact.Accent.TButton", compound="left",
         )
         self.prepare_button.pack(side="right")
+        ttk.Button(options, text="Carte personnalisée",
+                   command=lambda: self._add_custom_card(self.root)).pack(side="right", padx=(0, 8))
         for variable in (self.mode, self.include_tokens, self.language_fr, self.language_en):
             variable.trace_add("write", lambda *_args: self._refresh_settings_title())
 
@@ -3184,6 +3187,9 @@ class DeckPrintApp:
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         self.pdf_duplex = tk.BooleanVar(master=self.root, value=False)
+        self.custom_back_uri = tk.StringVar(master=self.root, value="")
+        self.custom_back_label = tk.StringVar(master=self.root, value="Dos Magic")
+        self.custom_back_dpi = None
         ttk.Checkbutton(output, text="Imprimer en recto verso", variable=self.pdf_duplex).grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
         duplex_hint = ttk.Label(
@@ -3195,6 +3201,12 @@ class DeckPrintApp:
         self.pdf_duplex.trace_add(
             "write", lambda *_: duplex_hint.grid() if self.pdf_duplex.get() else duplex_hint.grid_remove()
         )
+
+        back_options = ttk.Frame(output)
+        back_options.grid(row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Label(back_options, textvariable=self.custom_back_label).pack(side="left", padx=(0, 8))
+        ttk.Button(back_options, text="Choisir un dos", command=self._choose_custom_back).pack(side="left")
+        ttk.Button(back_options, text="Dos Magic", command=self._use_default_back).pack(side="left", padx=6)
 
         filename = ttk.Frame(output)
         filename.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
@@ -3394,12 +3406,123 @@ class DeckPrintApp:
             style="Compact.Accent.TButton",
         ).pack(side="right")
         ttk.Button(actions, text="Annuler", command=dialog.destroy).pack(side="right", padx=(0, 8))
+        ttk.Button(actions, text="Carte personnalisée",
+                   command=lambda: self._add_custom_card(dialog)).pack(side="left")
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.bind("<Control-Return>", lambda _event: submit())
         self._center_dialog(dialog)
         dialog.deiconify()
         dialog.grab_set()
         list_input.focus_set()
+
+    def _choose_custom_image(self, parent):
+        path = filedialog.askopenfilename(
+            parent=parent,
+            title="Image conseillée : 750 × 1050 px minimum (300 DPI), format 63,5 × 88,9 mm",
+            filetypes=[("Images PNG et JPEG", "*.png *.jpg *.jpeg")],
+        )
+        if not path:
+            return None
+        try:
+            source = Path(path)
+            if source.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+                raise ValueError("Choisis une image PNG ou JPEG.")
+            with Image.open(source) as image:
+                if image.format not in {"PNG", "JPEG"}:
+                    raise ValueError("Choisis une image PNG ou JPEG.")
+                image.load()
+                dpi = min(image.width / 2.5, image.height / 3.5)
+            data = source.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            directory = WORK_DIR / "custom-assets"
+            directory.mkdir(parents=True, exist_ok=True)
+            target = directory / (digest + source.suffix.lower())
+            if not target.exists():
+                target.write_bytes(data)
+            return target.resolve().as_uri(), dpi
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            messagebox.showerror("Image invalide", str(exc), parent=parent)
+            return None
+
+    def _custom_printing(self, name, image, language="fr"):
+        uri, dpi = image
+        return {"id": "custom-" + hashlib.sha256(uri.encode()).hexdigest(),
+                "name": name, "lang": language, "set": "CUSTOM",
+                "set_name": "Personnalisée", "collector_number": "—",
+                "image_uris": {"png": uri}, "image_status": "highres_scan",
+                "source": "Personnalisée"}, dpi
+
+    def _add_custom_card(self, dialog):
+        if self.preparation_loading or self.adding_cards or self.process is not None:
+            messagebox.showinfo("Traitement en cours", "Attends la fin du traitement.", parent=dialog)
+            return
+        name = simpledialog.askstring("Carte personnalisée", "Nom de la carte :", parent=dialog)
+        if not name or not name.strip():
+            return
+        quantity = simpledialog.askinteger("Carte personnalisée", "Quantité :", parent=dialog,
+                                           minvalue=1, initialvalue=1)
+        if quantity is None:
+            return
+        image = self._choose_custom_image(dialog)
+        if image is None:
+            return
+        card, dpi = self._custom_printing(name.strip(), image)
+        index = len(self.rows)
+        row = {"input_name": name.strip(), "quantity": quantity, "board": "mainboard", "line": 0}
+        item = {"kind": "card", "index": index, "name": name.strip(), "quantity": quantity,
+                "board": "mainboard", "candidates": [card], "selected": card, "warning": "",
+                "candidate_dpis": {0: dpi}}
+        self.image_dpis[image[0]] = dpi
+        self.rows.append(row)
+        self.card_items.append(item)
+        self.quality_enabled = True
+        if not self.prepared:
+            self.prepared = True
+            self.prepared_include_tokens = self.include_tokens.get()
+            self.prepared_languages = frozenset(
+                lang for lang, var in (("fr", self.language_fr), ("en", self.language_en))
+                if var.get()
+            )
+        self._refresh_prepared_sections()
+        self._update_preview_summary()
+        self._update_export_buttons()
+        self._schedule_quality_refresh()
+        if dialog is not self.root:
+            dialog.destroy()
+
+    def _add_custom_edition(self):
+        state = self.copy_popup_state
+        if state is None:
+            return
+        image = self._choose_custom_image(state["window"])
+        if image is None:
+            return
+        item = state["item"]
+        current = state["rows"][state["active_copy"]]["choice"].current()
+        language = item["candidates"][current].get("lang", "fr") if current >= 0 else "fr"
+        card, dpi = self._custom_printing(item["name"], image, language)
+        index = next((i for i, existing in enumerate(item["candidates"])
+                      if existing.get("id") == card["id"]), -1)
+        if index < 0:
+            index = len(item["candidates"])
+            item["candidates"].append(card)
+        item.setdefault("candidate_dpis", {})[index] = dpi
+        self.image_dpis[image[0]] = dpi
+        state["extension"].set("Toutes les extensions")
+        self._refresh_copy_popup_candidates(item)
+        self._select_copy_edition(state["active_copy"], index)
+
+    def _choose_custom_back(self):
+        image = self._choose_custom_image(self.root)
+        if image:
+            self.custom_back_uri.set(image[0])
+            self.custom_back_dpi = image[1]
+            self.custom_back_label.set(f"Dos personnalisé · {image[1]:.0f} DPI")
+
+    def _use_default_back(self):
+        self.custom_back_uri.set("")
+        self.custom_back_dpi = None
+        self.custom_back_label.set("Dos Magic")
 
     def _clear_cache(self) -> None:
         busy = (
@@ -3502,6 +3625,7 @@ class DeckPrintApp:
             "output": self.output_dir.get(),
             "pdf_name": self.pdf_name.get(),
             "auto_pdf_name": self.auto_pdf_name,
+            "custom_back": self.custom_back_uri.get(),
             "pending": self.pending_preparation,
             "partial_cards": partial_cards if self.preparation_loading else [],
             "partial_tokens": partial_tokens if self.preparation_loading else [],
@@ -3512,9 +3636,12 @@ class DeckPrintApp:
             } if self.prepared else None,
         }
 
-    def _save_session_file(self, path: Path) -> bool:
+    def _save_session_file(self, path: Path, cover=None) -> bool:
         try:
-            deck_session.save_session(path, self._session_data())
+            data = self._session_data()
+            if cover is not None:
+                data["cover"] = cover
+            deck_session.save_session(path, data)
         except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("Sauvegarde impossible", str(exc), parent=self.root)
             return False
@@ -3541,12 +3668,60 @@ class DeckPrintApp:
             initialdir=str(self._default_decks_directory()),
             defaultextension=".json", filetypes=[("Deck Phyrexian Duplicator", "*.json")],
         )
-        if path and self._save_session_file(Path(path)):
+        if not path:
+            return
+        data = self._session_data()
+        deck = data.get("deck") or {}
+        cover = saved_decks.commander_cover(deck)
+        if cover is None and self.prepared:
+            options = [
+                (item.get("name", ""), saved_decks.selected_printing(item))
+                for item in self.card_items if item.get("quantity", 0) > 0
+            ]
+            options = [(name, card) for name, card in options if card and preview_uri(card, 0)]
+            if options:
+                cover = self._choose_deck_cover(options)
+                if cover is None:
+                    return
+        if self._save_session_file(Path(path), cover):
             self.status.set("Deck enregistré.")
             self._refresh_saved_decks()
 
+    def _choose_deck_cover(self, options):
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title("Visuel du deck")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        result = []
+        frame = ttk.Frame(dialog, padding=18)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Choisir le visuel du deck").pack(anchor="w", pady=(0, 8))
+        picker = ttk.Combobox(frame, state="readonly", width=50,
+                              values=[name for name, _card in options])
+        picker.current(0)
+        picker.pack(fill="x")
+
+        def confirm():
+            result.append(options[picker.current()][1])
+            dialog.destroy()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(12, 0))
+        ttk.Button(actions, text="Choisir", command=confirm).pack(side="right")
+        ttk.Button(actions, text="Annuler", command=dialog.destroy).pack(side="right", padx=8)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.bind("<Return>", lambda _event: confirm())
+        self._center_dialog(dialog)
+        dialog.deiconify()
+        dialog.grab_set()
+        picker.focus_set()
+        self.root.wait_window(dialog)
+        return result[0] if result else None
+
     def _build_saved_decks_tab(self) -> None:
         self.saved_decks_view = tk.StringVar(master=self.root, value="grid")
+        self.saved_decks_columns = 0
         self.saved_decks_generation = None
         self.saved_decks_records = []
         self.saved_decks_photos = {}
@@ -3577,10 +3752,15 @@ class DeckPrintApp:
         )
         self.saved_decks_body.bind("<Configure>", lambda _event: self.saved_decks_canvas.configure(
             scrollregion=self.saved_decks_canvas.bbox("all")))
-        self.saved_decks_canvas.bind("<Configure>", lambda event: self.saved_decks_canvas.itemconfigure(
-            self.saved_decks_window, width=event.width))
+        self.saved_decks_canvas.bind("<Configure>", self._resize_saved_decks)
         self.saved_decks_canvas.bind("<MouseWheel>", lambda event: self.saved_decks_canvas.yview_scroll(
             -int(event.delta / 120), "units"))
+
+    def _resize_saved_decks(self, event) -> None:
+        self.saved_decks_canvas.itemconfigure(self.saved_decks_window, width=event.width)
+        columns = max(1, event.width // 230)
+        if self.saved_decks_view.get() == "grid" and columns != self.saved_decks_columns:
+            self._render_saved_decks()
 
     def _saved_decks_tab_changed(self, _event=None) -> None:
         if self.notebook.select() == str(self.decks_tab):
@@ -3603,12 +3783,13 @@ class DeckPrintApp:
         invalid = 0
         try:
             saved, invalid = saved_decks.load_saved_decks(directory)
-            for path, card in saved:
+            for path, card, colors in saved:
                 try:
                     uri = preview_uri(card, 0) if card else None
                 except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                     uri = None
-                records.append({"path": path, "title": path.stem, "uri": uri, "image": None})
+                records.append({"path": path, "title": path.stem, "uri": uri, "image": None,
+                                "colors": colors})
             self.events.put(("saved_decks_loaded", (generation, records, invalid, None)))
             with requests.Session() as session:
                 for record in records:
@@ -3624,7 +3805,7 @@ class DeckPrintApp:
                             continue
                         with Image.open(target) as source:
                             image = preview_rgb(source)
-                        image.thumbnail((120, 168), Image.Resampling.LANCZOS)
+                        image.thumbnail((190, 266), Image.Resampling.LANCZOS)
                         buffer = io.BytesIO()
                         image.save(buffer, "PNG")
                         image.close()
@@ -3671,12 +3852,17 @@ class DeckPrintApp:
         self.saved_decks_photos.clear()
         self.saved_decks_image_labels.clear()
         grid = self.saved_decks_view.get() == "grid"
-        columns = 4 if grid else 1
-        for column in range(4):
-            self.saved_decks_body.columnconfigure(column, weight=1 if column < columns else 0)
+        columns = max(1, self.saved_decks_canvas.winfo_width() // 230) if grid else 1
+        previous = self.saved_decks_columns
+        self.saved_decks_columns = columns
+        for column in range(max(previous, columns)):
+            self.saved_decks_body.columnconfigure(column, weight=0)
         for index, record in enumerate(self.saved_decks_records):
-            tile = ttk.Frame(self.saved_decks_body, padding=8, style="Card.TFrame")
-            tile.grid(row=index // columns, column=index % columns, sticky="nsew", padx=4, pady=4)
+            tile = ttk.Frame(self.saved_decks_body, padding=8, style="Card.TFrame",
+                             width=220 if grid else 1, height=340 if grid else 1)
+            if grid:
+                tile.pack_propagate(False)
+            tile.grid(row=index // columns, column=index % columns, sticky="n", padx=4, pady=4)
             photo = None
             if record["image"]:
                 try:
@@ -3692,6 +3878,14 @@ class DeckPrintApp:
             image_label.pack(side="top" if grid else "left", padx=8, pady=4)
             button = ttk.Button(tile, text=record["title"], command=lambda path=record["path"]:
                                 self._open_saved_deck(path))
+            colors = record.get("colors", ())
+            if colors and all(symbol in self.list_mana_icons for symbol in colors):
+                icons = Image.new("RGBA", (18 * len(colors) - 2, 16))
+                for position, symbol in enumerate(colors):
+                    icons.paste(self.list_mana_icons[symbol], (18 * position, 0))
+                button.color_photo = ImageTk.PhotoImage(icons, master=self.root)
+                button.configure(image=button.color_photo, compound="right")
+                icons.close()
             button.pack(side="top" if grid else "left", fill="x", expand=True)
             image_label.bind("<Button-1>", lambda _event, path=record["path"]: self._open_saved_deck(path))
             for widget in (tile, image_label, button):
@@ -3821,6 +4015,16 @@ class DeckPrintApp:
         self.output_dir.set(data["output"])
         self.pdf_name.set(data["pdf_name"])
         self.auto_pdf_name = data["auto_pdf_name"]
+        self.custom_back_uri.set(data.get("custom_back", ""))
+        if self.custom_back_uri.get():
+            try:
+                back = deck_session._local_path(self.custom_back_uri.get())
+                self.custom_back_dpi = generator.image_dpi(back)
+                self.custom_back_label.set(f"Dos personnalisé · {self.custom_back_dpi:.0f} DPI")
+            except (OSError, ValueError):
+                self.custom_back_label.set("Dos personnalisé indisponible")
+        else:
+            self._use_default_back()
         self.prepared = False
         self._clear_preview()
         self.rows = []
@@ -3898,6 +4102,12 @@ class DeckPrintApp:
                     parent=self.root,
                 )
                 return
+            try:
+                from src.app.infra.deck_sources import deck_endpoint
+                deck_endpoint(source)
+            except ValueError as exc:
+                messagebox.showerror("URL invalide", str(exc), parent=self.root)
+                return
             is_url = True
         else:
             source = self.deck_text.get("1.0", "end-1c").strip()
@@ -3906,6 +4116,11 @@ class DeckPrintApp:
                     "Decklist vide", "Colle une decklist avant de préparer les visuels.",
                     parent=self.root,
                 )
+                return
+            try:
+                generator.parse_list_text(source, allow_bare_names=True)
+            except ValueError as exc:
+                messagebox.showwarning("Decklist invalide", str(exc), parent=self.root)
                 return
             is_url = False
         self._start_preparation(
@@ -4016,7 +4231,7 @@ class DeckPrintApp:
                 parsed = [row for row in generator.parse_list_text(source, allow_bare_names=True)
                           if row["quantity"] > 0]
             else:
-                parsed = generator.parse_list_text(source)
+                parsed = generator.parse_list_text(source, allow_bare_names=True)
             if stopped():
                 return
             rows, related = generator.split_token_rows(parsed)
@@ -4721,22 +4936,21 @@ class DeckPrintApp:
         indices = self._extension_indices(state["item"], picker)
         # Prefer the extension's printings that the edition filters keep.
         allowed = [index for index in indices if index in matches] or matches
-        for index, row in enumerate(state["rows"]):
-            choice = row["choice"]
-            if allowed and choice.current() not in allowed:
-                choice.current(allowed[0])
-                self._queue_copy_popup_preview(index)
+        index = state["active_copy"]
+        choice = state["rows"][index]["choice"]
+        if allowed and choice.current() not in allowed:
+            self._select_copy_edition(index, allowed[0])
         self._refresh_copy_gallery(state, reset=True)
 
-    def _randomize_copy_editions(self):
+    def _randomize_copy_editions(self, *, all_copies=False):
         state = self.copy_popup_state
         indices = self._extension_indices(state["item"], state["extension"])
         if not indices:
             self.root.bell()
             return
-        for index, row in enumerate(state["rows"]):
-            row["choice"].current(random.choice(indices))
-            self._queue_copy_popup_preview(index)
+        copies = range(len(state["rows"])) if all_copies else (state["active_copy"],)
+        for index in copies:
+            self._select_copy_edition(index, random.choice(indices))
 
     def _edition_indices(self, item: dict) -> list[int]:
         full_art, foil, dpi = self.edition_filters
@@ -5603,13 +5817,24 @@ class DeckPrintApp:
         self._update_copy_edition_arrows()
         self._queue_copy_popup_preview(copy_index)
 
-    @staticmethod
-    def _copy_row(state: dict, row_index: int) -> CopyRow:
+    def _copy_row(self, state: dict, row_index: int) -> CopyRow:
         """The printing chosen for one copy, as the list of copies shows it."""
         cards = state["item"]["candidates"]
         index = state["rows"][row_index]["choice"].current()
         code = str(cards[index].get("set") or "").upper() if 0 <= index < len(cards) else ""
-        return CopyRow(index, code)
+        dpi = "DPI …"
+        if 0 <= index < len(cards):
+            mode = ("both", "face1", "face2")[state["face_choice"].current()]
+            uris = [preview_uri(cards[index], face) for face in print_face_indexes(cards[index], mode)]
+            scores = [self.image_dpis.get(uri) for uri in uris]
+            if (index in state["item"].get("candidate_dpi_errors", set())
+                    or any(uri in self.image_dpis and self.image_dpis[uri] is None for uri in uris)):
+                dpi = "DPI ?"
+            elif scores and all(score is not None for score in scores):
+                dpi = f"{min(scores):.0f} DPI"
+            elif index in state["item"].get("candidate_dpis", {}) and mode == "both":
+                dpi = f"{state['item']['candidate_dpis'][index]:.0f} DPI"
+        return CopyRow(index, code, dpi)
 
     def _request_copy_list_thumbnails(self, order: list[int]) -> None:
         """Load the thumbnails of the copies in view, shared with the gallery cache."""
@@ -5686,7 +5911,8 @@ class DeckPrintApp:
                 index,
                 f"{name} ({code})" if code else name,
                 f"#{card.get('collector_number', '?')} · {language}",
-                ("Scryfall" if scryfall else "Gatherer") + fallback,
+                ("Personnalisée" if card.get("source") == "Personnalisée"
+                 else "Scryfall" if scryfall else "Gatherer") + fallback,
                 scryfall,
                 candidate_capsule_style(index, dpis, errors, generator.LOW_RESOLUTION_DPI),
             ))
@@ -6010,7 +6236,7 @@ class DeckPrintApp:
         extension_bar = ttk.Frame(filters)
         extension_bar.pack(anchor="w", fill="x", pady=(4, 0))
         extension = self._extension_picker(
-            extension_bar, self._apply_popup_extension, label_padding=0, width=22,
+            extension_bar, self._apply_popup_extension, label_padding=0, width=65,
         )
         extension.set(self.extension_picker.get())
         self._populate_extensions(extension, (item,))
@@ -6018,8 +6244,16 @@ class DeckPrintApp:
         summary.pack(fill="x", pady=(6, 4))
         count = ttk.Label(summary, style="Muted.TLabel")
         count.pack(side="left")
+        ttk.Button(summary, text="+ Visuel", command=self._add_custom_edition).pack(
+            side="left", padx=(6, 0))
+        if not single:
+            ttk.Button(
+                summary, text="Aléatoire pour tous",
+                command=lambda: self._randomize_copy_editions(all_copies=True),
+                style="Quiet.TButton",
+            ).pack(side="right", padx=(4, 0))
         ttk.Button(
-            summary, text="Visuel aléatoire" if single else "Visuels aléatoires",
+            summary, text="Aléatoire",
             command=self._randomize_copy_editions, style="Quiet.TButton",
         ).pack(side="right")
         gallery = EditionGallery(
@@ -6059,6 +6293,10 @@ class DeckPrintApp:
             "sash_ratio": self.copy_popup_ratios.get(single, LEFT_PANE_SHARE),
         }
         self.copy_popup_state = state
+        face_choice.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._refresh_copy_popup_candidates(item),
+        )
         by_id = {str(card.get("id", "")): index for index, card in enumerate(candidates)}
         default_index = by_id.get(str((item.get("selected") or {}).get("id", "")), 0)
         for copy_index in range(quantity):
@@ -6233,6 +6471,9 @@ class DeckPrintApp:
             state["thumb_tickets"].clear()
             state["gallery"].clear_thumbnails()
         self._refresh_copy_gallery(state, reset=reset)
+        if state["copy_list"] is not None:
+            for index in range(len(state["rows"])):
+                state["copy_list"].set_row(index, self._copy_row(state, index))
         self._refresh_copy_popup_details(item)
 
     def _show_copy_popup_preview(
@@ -7482,6 +7723,19 @@ class DeckPrintApp:
                    "--languages", ",".join(sorted(self.prepared_languages))]
         if self.pdf_duplex.get():
             command.append("--duplex")
+            if self.custom_back_uri.get():
+                try:
+                    back = deck_session._local_path(self.custom_back_uri.get())
+                    dpi = generator.image_dpi(back)
+                except (OSError, ValueError) as exc:
+                    messagebox.showerror("Dos indisponible", str(exc), parent=self.root)
+                    return
+                if dpi < 200 and not messagebox.askyesno(
+                    "Qualité du dos", f"Le dos personnalisé est à {dpi:.0f} DPI. Continuer ?",
+                    parent=self.root,
+                ):
+                    return
+                command.extend(("--custom-card-back", str(back)))
         if active_tokens or self.prepared_include_tokens:
             command.append("--include-tokens")
         env = os.environ.copy()

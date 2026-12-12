@@ -11,7 +11,16 @@ type Row = dict[str, str | int]
 
 
 def deck_endpoint(url: str) -> tuple[str, str]:
+    if (any(char.isspace() or ord(char) < 32 for char in url)
+            or len(re.findall(r"https?://", url, re.I)) != 1):
+        raise ValueError("Colle une seule URL complète, sans texte supplémentaire.")
     parts = urlsplit(url)
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or parts.port is not None
+    ):
+        raise ValueError("URL du deck invalide.")
     host = (parts.hostname or "").removeprefix("www.")
     path = parts.path.rstrip("/")
     if parts.scheme in {"http", "https"}:
@@ -22,6 +31,9 @@ def deck_endpoint(url: str) -> tuple[str, str]:
         if host == "edhrec.com":
             if re.fullmatch(r"/average-decks/[\w-]+(?:/[\w-]+)*", path):
                 return "EDHREC", f"https://json.edhrec.com/pages{path}.json"
+            if re.fullmatch(r"/precons/[\w-]+", path):
+                slug = path.rsplit("/", 1)[1]
+                return "EDHREC", f"https://json.edhrec.com/pages/precon/{slug}.json"
             if re.fullmatch(r"/deckpreview/[\w-]+", path):
                 return "EDHREC", f"https://edhrec.com{path}"
             raise ValueError(
@@ -86,8 +98,10 @@ def average_rows(payload: object) -> list[Row]:
     rows = [row(name, 1, "commander") for name in entries(deck.get("commander"))]
     for group in mapping(deck.get("cards")).values():
         for item in entries(group):
-            name, quantity = entries(item)
-            rows.append(row(name, quantity, "mainboard"))
+            values = entries(item)
+            if len(values) < 2:
+                raise ValueError("Carte EDHREC sans nom ou quantité.")
+            rows.append(row(values[0], values[1], "mainboard"))
     return rows
 
 

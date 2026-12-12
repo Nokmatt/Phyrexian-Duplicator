@@ -19,7 +19,7 @@ import pytest
 from PIL import Image
 
 import gui
-from edition_gallery import CopyList, CopyRow, EditionGallery
+from edition_gallery import CopyList, EditionGallery
 from tests.support import dynamic_attribute
 from tests.test_edition_previews import (
     LocalDeck,
@@ -453,9 +453,11 @@ def test_copy_list_edits_one_copy_at_a_time(tmp_path: Path) -> None:
         copies = copy_list_of(state)
         app.root.update()
         assert copies.title.cget("text") == "Exemplaires (3)"
-        assert copies.rows == [CopyRow(0, "DOM")] * 3
+        assert [(row.candidate, row.code) for row in copies.rows] == [(0, "DOM")] * 3
         # Each row: the copy's number alone in its badge, then the set code.
-        assert drawn_texts(copies.canvas, "row") == ["1", "DOM", "2", "DOM", "3", "DOM"]
+        texts = drawn_texts(copies.canvas, "row")
+        assert texts[::2] == ["1", "2", "3"]
+        assert all(text.startswith("DOM · ") for text in texts[1::2])
 
         x, y = row_point(copies, 2)
         copies.canvas.event_generate("<Button-1>", x=x, y=y)
@@ -468,8 +470,9 @@ def test_copy_list_edits_one_copy_at_a_time(tmp_path: Path) -> None:
             "two",
         ]
         app.root.update()
-        assert copies.rows[2] == CopyRow(1, "M19")
-        assert drawn_texts(copies.canvas, "row")[-2:] == ["3", "M19"]
+        assert copies.rows[2].candidate == 1 and copies.rows[2].code == "M19"
+        assert drawn_texts(copies.canvas, "row")[-2] == "3"
+        assert drawn_texts(copies.canvas, "row")[-1].startswith("M19 · ")
 
         # The keyboard moves in the list; Left and Right do not.
         copies.canvas.focus_force()
@@ -716,3 +719,134 @@ def test_a_failed_thumbnail_is_not_downloaded_again(tmp_path: Path) -> None:
             assert len(attempts) == tried
             assert gallery.photos.get(3, "absent") is None
         finish_dialog(state, "Annuler")
+
+
+@pytest.mark.parametrize("quantity", [1, 3])
+def test_dpi_results_preserve_visible_gallery_position(
+    tmp_path: Path, quantity: int
+) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    deck.cards[:] = [
+        {"id": f"card-{index}", "lang": "fr", "image_uris": {"small": "no-print-uri"}}
+        for index in range(600)
+    ]
+    deck.item["selected"] = deck.cards[0]
+    deck.item["candidate_dpis"] = {index: 300 for index in range(1, 600, 2)}
+    with deck.visible(tmp_path) as app, patch.object(app, "_schedule_variant_scan"):
+        state = deck.open_dialog(app)
+        gallery = gallery_of(state)
+        app.edition_filters[2].set(True)
+        refresh = cast(
+            Callable[[], None], dynamic_attribute(app, "_refresh_copy_gallery")
+        )
+        refresh()
+        app.root.update()
+        gallery.canvas.yview_moveto(0.5)
+        gallery.repaint()
+        app.root.update()
+        # A partial row makes a jump to its top visible even when its index survives.
+        gallery.canvas.yview_scroll(3, "units")
+        gallery.repaint()
+        before_top = gallery.canvas.canvasy(0)
+        visible = [
+            entry.candidate
+            for position, entry in enumerate(gallery.entries)
+            if gallery.cell_box(position)[3] > before_top
+            and gallery.cell_box(position)[1]
+            < before_top + gallery.canvas.winfo_height()
+        ]
+        anchor = visible[0]
+        before = gallery.cell_box(gallery.positions[anchor])[1] - before_top
+        dpis = cast(dict[int, float], deck.item["candidate_dpis"])
+        # Several DPI results become available ahead of the viewport.
+        for index in (0, 2, 4, 6, 8, 10):
+            dpis[index] = 300
+            refresh()
+            app.root.update()
+            offset = gallery.cell_box(gallery.positions[anchor])[
+                1
+            ] - gallery.canvas.canvasy(0)
+            assert offset == pytest.approx(before, abs=1)
+        # When the first visible card is removed, keep another visible card stable.
+        next_anchor = visible[-1]
+        before = gallery.cell_box(gallery.positions[next_anchor])[
+            1
+        ] - gallery.canvas.canvasy(0)
+        dpis[anchor] = 100
+        refresh()
+        app.root.update()
+        offset = gallery.cell_box(gallery.positions[next_anchor])[
+            1
+        ] - gallery.canvas.canvasy(0)
+        assert offset == pytest.approx(before, abs=1)
+        finish_dialog(state, "Annuler")
+
+
+def test_custom_edition_applies_to_one_copy_and_keeps_dpi(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    image = tmp_path / "custom.png"
+    Image.new("RGB", (750, 1050), "blue").save(image)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        with patch.object(
+            app, "_choose_custom_image", return_value=(image.as_uri(), 300.0)
+        ):
+            cast(Callable[[], None], dynamic_attribute(app, "_add_custom_edition"))()
+        rows = popup_rows(state)
+        assert str(rows[0]["selected_id"]).startswith("custom-")
+        assert rows[1]["selected_id"] == "front"
+        copies = copy_list_of(state)
+        assert copies.rows[0].dpi == "300 DPI"
+        finish_dialog(state, "Appliquer")
+        assert cast(list[str], deck.item["copy_printing_ids"])[0].startswith("custom-")
+
+
+def test_each_copy_shows_its_own_measured_dpi(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    deck.cards[0]["set"] = "dom"
+    deck.cards[1]["set"] = "m19"
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        rows = popup_rows(state)
+        cast(
+            Callable[[int, int], None], dynamic_attribute(app, "_select_copy_edition")
+        )(1, 1)
+        faces = cast(
+            Callable[[dict[str, object]], tuple[str, ...]],
+            dynamic_attribute(gui, "card_face_uris"),
+        )
+        uris = faces(deck.cards[1])
+        for uri in uris:
+            app.image_dpis[uri] = 220.0
+        app.image_dpis[faces(deck.cards[0])[0]] = 300.0
+        cast(
+            Callable[..., None],
+            dynamic_attribute(app, "_refresh_copy_popup_candidates"),
+        )(deck.item)
+        copies = copy_list_of(state)
+        assert [row.dpi for row in copies.rows] == ["300 DPI", "220 DPI"]
+        assert rows[1]["selected_id"] == "two"
+        finish_dialog(state, "Annuler")
+
+
+def test_new_custom_card_can_start_an_empty_deck(tmp_path: Path) -> None:
+    image = tmp_path / "custom.png"
+    Image.new("RGB", (750, 1050), "blue").save(image)
+    from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
+
+    with (
+        _hidden_app() as app,
+        patch.object(gui.simpledialog, "askstring", return_value="Ma carte"),
+        patch.object(gui.simpledialog, "askinteger", return_value=2),
+        patch.object(app, "_choose_custom_image", return_value=(image.as_uri(), 300.0)),
+        patch.object(app, "_queue_preview"),
+    ):
+        cast(Callable[..., None], dynamic_attribute(app, "_add_custom_card"))(app.root)
+        assert app.prepared
+        rows = cast(list[dict[str, object]], dynamic_attribute(app, "rows"))
+        cards = cast(list[dict[str, object]], dynamic_attribute(app, "card_items"))
+        assert rows[0]["input_name"] == "Ma carte"
+        assert cards[0]["quantity"] == 2
+        assert (
+            cast(dict[str, object], cards[0]["selected"])["source"] == "Personnalisée"
+        )

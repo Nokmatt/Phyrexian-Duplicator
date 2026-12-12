@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+import requests
 from PIL import Image, ImageDraw
 
 import gatherer
@@ -28,15 +29,28 @@ def test_duplex_mirrors_occupied_slots_and_preserves_images(
     copies[0] = ["front.png", "other.png"]
     if count > 1:
         copies[1] = ["other.png"]
-    rows = [{"input_name": "Carte", "quantity": count, "image_files": copies[0],
-             "copy_image_files": copies}]
+    rows = [
+        {
+            "input_name": "Carte",
+            "quantity": count,
+            "image_files": copies[0],
+            "copy_image_files": copies,
+        }
+    ]
     output = tmp_path / "deck.pdf"
     progress: list[tuple[int, int]] = []
+
     def report(page: int, total: int) -> None:
         progress.append((page, total))
 
-    path, _ = build_pdf(rows, images, output, duplex=True,
-                        card_back=images / "back.png", progress_callback=report)
+    path, _ = build_pdf(
+        rows,
+        images,
+        output,
+        duplex=True,
+        card_back=images / "back.png",
+        progress_callback=report,
+    )
     assert path == output
     doc = pdfium.PdfDocument(str(output))
     pages = (count + 8) // 9 * 2
@@ -49,10 +63,12 @@ def test_duplex_mirrors_occupied_slots_and_preserves_images(
 
     def pixel(page_number: int, column: int, row: int) -> tuple[int, ...]:
         page = doc[page_number].render(scale=1).to_pil().convert("RGB")
-        x = round(x0 + column * (gatherer.CARD_W + gatherer.CARD_GAP)
-                  + gatherer.CARD_W / 2)
-        y = round(y0 + row * (gatherer.CARD_H + gatherer.CARD_GAP)
-                  + gatherer.CARD_H / 2)
+        x = round(
+            x0 + column * (gatherer.CARD_W + gatherer.CARD_GAP) + gatherer.CARD_W / 2
+        )
+        y = round(
+            y0 + row * (gatherer.CARD_H + gatherer.CARD_GAP) + gatherer.CARD_H / 2
+        )
         return cast(tuple[int, ...], page.getpixel((x, y)))
 
     assert pixel(0, 0, 0) == (255, 0, 0)
@@ -82,3 +98,19 @@ def test_missing_back_does_not_replace_existing_pdf(tmp_path: Path) -> None:
     assert path is None
     assert "dos Magic" in message
     assert output.read_bytes() == b"existing"
+
+
+def test_local_custom_image_exports_without_network(tmp_path: Path) -> None:
+    source = tmp_path / "image.png"
+    Image.new("RGB", (750, 1050), "red").save(source)
+    card = {"image_uris": {"png": source.as_uri()}}
+    session = requests.Session()
+    download = cast(
+        Callable[..., tuple[list[str], str]], gatherer.__dict__["download_card"]
+    )
+    files, error = download(card, tmp_path / "images", session)
+    assert not error and len(files) == 1
+    assert (tmp_path / "images" / files[0]).read_bytes() == source.read_bytes()
+    source.unlink()
+    files, error = download(card, tmp_path / "images", session)
+    assert not files and "indisponible" in error

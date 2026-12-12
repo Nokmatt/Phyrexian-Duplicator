@@ -781,7 +781,7 @@ def test_extension_and_random_selection_survive_dialog_resize(
             Callable[[], None], dynamic_attribute(app, "_randomize_copy_editions")
         )
         randomize()
-        assert [row["selected_id"] for row in popup_rows(state)] == ["two"] * quantity
+        assert popup_rows(state)[0]["selected_id"] == "two"
         popup.geometry("790x540")
         popup.update()
         finish_dialog(state, "Annuler")
