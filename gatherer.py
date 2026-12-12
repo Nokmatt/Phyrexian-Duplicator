@@ -389,6 +389,43 @@ def parse_moxfield(url: str, session: requests.Session, logger: ApiLogger | None
     return rows
 
 
+def parse_deck_url(url: str, session: requests.Session, logger: ApiLogger | None = None) -> list[dict]:
+    from src.app.infra import deck_sources
+
+    provider, endpoint = deck_sources.deck_endpoint(url)
+    if provider == "Moxfield":
+        return parse_moxfield(endpoint, session, logger)
+    started = time.monotonic()
+    response = session.get(endpoint, timeout=TIMEOUT)
+    if logger:
+        logger.request(provider, "GET", endpoint, response.status_code,
+                       time.monotonic() - started, len(response.content))
+    response.raise_for_status()
+    if provider == "Archidekt":
+        rows = deck_sources.archidekt_rows(response.json())
+    elif endpoint.endswith(".json"):
+        rows = deck_sources.average_rows(response.json())
+    else:
+        try:
+            snapshot = deck_sources.preview_rows(_rsc_text(response.text))
+        except ValueError:
+            snapshot = []
+        for original in deck_sources.preview_links(response.text):
+            try:
+                original_rows = parse_deck_url(original, session, logger)
+                if not snapshot or deck_sources.deck_counts(original_rows) == deck_sources.deck_counts(snapshot):
+                    return original_rows
+                if logger:
+                    logger.write("[EDHREC] Le deck source a changé. Utilisation de la liste publiée.")
+            except (ValueError, requests.RequestException) as exc:
+                if logger:
+                    logger.write(f"[EDHREC] Source inaccessible ({exc}). Lecture du deck publié.")
+        rows = snapshot
+    if not rows:
+        raise ValueError(f"Aucune carte dans le deck {provider}.")
+    return rows
+
+
 def _rsc_text(html: str) -> str:
     pattern = re.compile(r'self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)', re.S)
     parts = []
@@ -1957,7 +1994,7 @@ def build_pdf(rows, image_dir: Path, output: Path, progress_callback=None, *, ca
 
 def main():
     parser = argparse.ArgumentParser(description="Génère un PDF A4 de cartes Magic à partir des pages Gatherer.")
-    parser.add_argument("source", nargs="?", default="deck.txt", help="fichier de deck ou URL Moxfield publique")
+    parser.add_argument("source", nargs="?", default="deck.txt", help="fichier de deck ou URL publique Moxfield, Archidekt ou EDHREC")
     parser.add_argument("--out", default="output")
     parser.add_argument("--cache-dir")
     parser.add_argument("--pdf-path", type=Path, help="Destination du PDF indépendamment des fichiers de travail.")
@@ -1989,7 +2026,7 @@ def main():
             else:
                 rows, explicit_tokens = split_token_rows(prepared)
         else:
-            parsed_rows = (parse_moxfield(args.source, session, logger)
+            parsed_rows = (parse_deck_url(args.source, session, logger)
                            if args.source.startswith(("http://", "https://")) else parse_list(Path(args.source)))
             if not args.selections:
                 # Selections are keyed by line number: keep their numbering.

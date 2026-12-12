@@ -45,7 +45,7 @@ SCROLL_STEPS = 60
 def network_targets() -> list[tuple[object, str, str]]:
     """Network calls of the preparation, timed by provider."""
     return [
-        (gui.generator, "parse_moxfield", "net.moxfield"),
+        (gui.generator, "parse_deck_url", "net.moxfield"),
         (gatherer.GathererCatalog, "_get", "net.gatherer"),
         (gatherer, "_scryfall_api_get", "net.scryfall"),
         (gui.generator, "download_image", "net.images"),

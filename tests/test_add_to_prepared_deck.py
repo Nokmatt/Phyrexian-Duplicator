@@ -247,7 +247,7 @@ def test_preparation_installs_commander_cards_and_tokens(
         parsed = parse_list_text(source)
         with (
             patch.object(gui.generator, "GathererCatalog", return_value=catalog),
-            patch.object(gui.generator, "parse_moxfield", return_value=parsed),
+            patch.object(gui.generator, "parse_deck_url", return_value=parsed),
             patch.object(app, "_prepare_card", side_effect=resolve),
             patch.object(app, "_prepare_token", return_value=token),
             patch.object(app, "_queue_preview"),
