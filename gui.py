@@ -296,6 +296,7 @@ PREVIEW_TYPE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("battle", ("Battle", "Bataille")),
     ("instant", ("Instant", "Éphémère", "Ephemere")),
     ("sorcery", ("Sorcery", "Rituel")),
+    ("kindred", ("Kindred", "Tribal", "Parenté", "Parente")),
     ("plane", ("Plane", "Plan")),
     ("phenomenon", ("Phenomenon", "Phénomène", "Phenomene")),
     ("scheme", ("Scheme", "Machination", "Stratagème", "Stratageme")),
@@ -314,6 +315,7 @@ PREVIEW_SECTION_LABELS = {
     "artifact": "Artefacts",
     "enchantment": "Enchantements",
     "land": "Terrains",
+    "kindred": "Parenté",
     "plane": "Plans",
     "phenomenon": "Phénomènes",
     "scheme": "Machinations",
@@ -326,7 +328,7 @@ PREVIEW_SECTION_LABELS = {
 
 PREVIEW_SECTION_ORDER = (
     "commander", "creature", "planeswalker", "battle", "instant", "sorcery",
-    "artifact", "enchantment", "land", "plane", "phenomenon",
+    "artifact", "enchantment", "land", "kindred", "plane", "phenomenon",
     "scheme", "conspiracy", "dungeon", "vanguard", "other", "tokens",
 )
 
@@ -351,6 +353,7 @@ PREVIEW_TYPE_ICONS = {
                          (5, 14), (2, 11), (2, 7), (4, 4), (7, 2)),
                         ((8, 5), (8, 11)), ((5, 8), (11, 8))),
         "land": (((1, 13), (6, 4), (9, 9), (11, 6), (15, 13), (1, 13)), ((4, 8), (8, 8))),
+        "kindred": (((2, 8), (5, 5), (8, 8), (11, 5), (14, 8)), ((3, 11), (8, 14), (13, 11))),
         "plane": (((5, 3), (11, 3), (13, 5), (13, 10), (10, 13), (5, 13), (3, 10), (3, 6), (5, 3)),
                   ((1, 10), (2, 12), (7, 11), (13, 7), (15, 4), (14, 3))),
         "phenomenon": (((8, 1), (8, 4)), ((8, 12), (8, 15)), ((1, 8), (4, 8)), ((12, 8), (15, 8)),
@@ -2101,8 +2104,6 @@ class DeckPrintApp:
             style="Compact.Accent.TButton", compound="left",
         )
         self.prepare_button.pack(side="right")
-        ttk.Button(options, text="Carte personnalisée",
-                   command=lambda: self._add_custom_card(self.root)).pack(side="right", padx=(0, 8))
         for variable in (self.mode, self.include_tokens, self.language_fr, self.language_en):
             variable.trace_add("write", lambda *_args: self._refresh_settings_title())
 
@@ -2132,13 +2133,19 @@ class DeckPrintApp:
         preview_frame.configure(labelwidget=preview_heading)
 
         self.preview_toolbar = preview_toolbar = ttk.Frame(preview_frame, style="Surface.TFrame")
-        preview_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(2, 6))
+        preview_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         preview_toolbar.columnconfigure(2, weight=1)
+        add_actions = ttk.Frame(preview_toolbar, style="Surface.TFrame")
+        add_actions.grid(row=0, column=0, sticky="w")
         self.add_cards_button = self._icon_button(
-            preview_toolbar, "plus", text="Ajouter des cartes", style="Quiet.TButton",
+            add_actions, "plus", text="Ajouter des cartes", style="Quiet.TButton",
             command=self._open_add_cards, state="disabled", compound="left",
         )
-        self.add_cards_button.grid(row=0, column=0, sticky="w")
+        self.add_cards_button.pack(side="left")
+        ttk.Button(
+            add_actions, text="+ Carte personnalisée", style="Quiet.TButton",
+            command=lambda: self._add_custom_card(self.root),
+        ).pack(side="left", padx=(6, 0))
         self.preview_review_exit = self._icon_button(
             preview_toolbar, "back", text="Quitter la vue qualité",
             command=self._leave_preview_review, style="Quiet.TButton",
@@ -2564,7 +2571,7 @@ class DeckPrintApp:
             return
         self.preview_toolbar_wrapped = wrap
         if wrap:
-            display.grid_configure(row=1, column=0, columnspan=5, sticky="w", padx=0, pady=(6, 0))
+            display.grid_configure(row=1, column=0, columnspan=5, sticky="w", padx=0, pady=0)
         else:
             display.grid_configure(row=0, column=4, columnspan=1, sticky="e", padx=(10, 0), pady=0)
 
@@ -3475,43 +3482,103 @@ class DeckPrintApp:
                 "image_uris": {"png": uri}, "image_status": "highres_scan",
                 "source": "Personnalisée"}, dpi
 
-    def _add_custom_card(self, dialog):
+    def _add_custom_card(self, parent):
         if self.preparation_loading or self.adding_cards or self.process is not None:
-            messagebox.showinfo("Traitement en cours", "Attends la fin du traitement.", parent=dialog)
+            messagebox.showinfo("Traitement en cours", "Attends la fin du traitement.", parent=parent)
             return
-        name = simpledialog.askstring("Carte personnalisée", "Nom de la carte :", parent=dialog)
-        if not name or not name.strip():
-            return
-        quantity = simpledialog.askinteger("Carte personnalisée", "Quantité :", parent=dialog,
-                                           minvalue=1, initialvalue=1)
-        if quantity is None:
-            return
-        image = self._choose_custom_image(dialog)
-        if image is None:
-            return
-        card, dpi = self._custom_printing(name.strip(), image)
-        index = len(self.rows)
-        row = {"input_name": name.strip(), "quantity": quantity, "board": "mainboard", "line": 0}
-        item = {"kind": "card", "index": index, "name": name.strip(), "quantity": quantity,
-                "board": "mainboard", "candidates": [card], "selected": card, "warning": "",
-                "candidate_dpis": {0: dpi}}
-        self.image_dpis[image[0]] = dpi
-        self.rows.append(row)
-        self.card_items.append(item)
-        self.quality_enabled = True
-        if not self.prepared:
-            self.prepared = True
-            self.prepared_include_tokens = self.include_tokens.get()
-            self.prepared_languages = frozenset(
-                lang for lang, var in (("fr", self.language_fr), ("en", self.language_en))
-                if var.get()
-            )
-        self._refresh_prepared_sections()
-        self._update_preview_summary()
-        self._update_export_buttons()
-        self._schedule_quality_refresh()
-        if dialog is not self.root:
+        dialog = tk.Toplevel(parent)
+        dialog.withdraw()
+        dialog.title("Ajouter une carte personnalisée")
+        dialog.transient(parent)
+        form = ttk.Frame(dialog, padding=16)
+        form.pack(fill="both", expand=True)
+        form.columnconfigure(1, weight=1)
+        name = tk.StringVar(master=dialog)
+        quantity = tk.StringVar(master=dialog, value="1")
+        type_name = tk.StringVar(master=dialog)
+        image_label = tk.StringVar(master=dialog, value="Aucun visuel choisi")
+        error = tk.StringVar(master=dialog)
+        chosen_image = []
+        types = {
+            "Créature": "Creature", "Planeswalker": "Planeswalker", "Bataille": "Battle",
+            "Éphémère": "Instant", "Rituel": "Sorcery", "Artefact": "Artifact",
+            "Enchantement": "Enchantment", "Terrain": "Land", "Parenté": "Kindred",
+            "Plan": "Plane", "Phénomène": "Phenomenon", "Stratagème": "Scheme",
+            "Conspiration": "Conspiracy", "Donjon": "Dungeon", "Avant-garde": "Vanguard",
+        }
+        ttk.Label(form, text="Nom *").grid(row=0, column=0, sticky="w", pady=4)
+        name_entry = ttk.Entry(form, textvariable=name, width=38)
+        name_entry.grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Label(form, text="Type *").grid(row=1, column=0, sticky="w", pady=4)
+        type_picker = ttk.Combobox(form, textvariable=type_name, values=tuple(types), state="readonly")
+        type_picker.grid(row=1, column=1, sticky="ew", pady=4)
+        ttk.Label(form, text="Quantité *").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=quantity, width=8).grid(row=2, column=1, sticky="w", pady=4)
+        ttk.Label(form, text="Visuel *").grid(row=3, column=0, sticky="w", pady=4)
+
+        def pick_image():
+            selected = self._choose_custom_image(dialog)
+            if selected:
+                chosen_image[:] = [selected]
+                image_label.set(f"Visuel sélectionné · {selected[1]:.0f} DPI")
+
+        image_row = ttk.Frame(form)
+        image_row.grid(row=3, column=1, sticky="w", pady=4)
+        ttk.Button(image_row, text="Choisir une image", command=pick_image).pack(side="left")
+        ttk.Label(image_row, textvariable=image_label).pack(side="left", padx=8)
+        ttk.Label(form, text="750 × 1 050 px minimum · 300 DPI · format vertical",
+                  style="Muted.TLabel").grid(row=4, column=1, sticky="w")
+        ttk.Label(form, textvariable=error, foreground=self.ui_colors["error"]).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        def close():
             dialog.destroy()
+            if parent is not self.root and parent.winfo_exists():
+                parent.grab_set()
+
+        def submit():
+            try:
+                count = int(quantity.get())
+            except ValueError:
+                count = 0
+            if not name.get().strip() or type_name.get() not in types or count < 1 or not chosen_image:
+                error.set("Renseigne le nom, le type, une quantité positive et le visuel.")
+                return
+            image = chosen_image[0]
+            card, dpi = self._custom_printing(name.get().strip(), image)
+            card["type_line"] = types[type_name.get()]
+            index = len(self.rows)
+            row = {"input_name": name.get().strip(), "quantity": count, "board": "mainboard", "line": 0}
+            item = {"kind": "card", "index": index, "name": name.get().strip(), "quantity": count,
+                    "board": "mainboard", "candidates": [card], "selected": card, "warning": "",
+                    "candidate_dpis": {0: dpi}}
+            self.image_dpis[image[0]] = dpi
+            self.rows.append(row)
+            self.card_items.append(item)
+            self.quality_enabled = True
+            if not self.prepared:
+                self.prepared = True
+                self.prepared_include_tokens = self.include_tokens.get()
+                self.prepared_languages = frozenset(
+                    lang for lang, var in (("fr", self.language_fr), ("en", self.language_en))
+                    if var.get()
+                )
+            self._refresh_prepared_sections()
+            self._update_preview_summary()
+            self._update_export_buttons()
+            self._schedule_quality_refresh()
+            close()
+
+        actions = ttk.Frame(form)
+        actions.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(actions, text="Annuler", command=close).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Ajouter", style="Accent.TButton", command=submit).pack(side="left")
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.bind("<Escape>", lambda _event: close())
+        self._center_dialog(dialog)
+        dialog.deiconify()
+        dialog.grab_set()
+        name_entry.focus_set()
 
     def _add_custom_edition(self):
         state = self.copy_popup_state
