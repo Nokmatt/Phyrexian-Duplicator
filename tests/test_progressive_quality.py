@@ -237,6 +237,7 @@ def test_explicit_fallback_export_reuses_original_preview_bytes(tmp_path: Path) 
     with Image.new("RGB", (265, 370), "navy") as image:
         image.save(old)
     with Image.new("RGB", (672, 936), "navy") as image:
+        image.paste("white", (0, 0, 100, 100))
         image.save(preview, format="JPEG")
     download = cast(
         Callable[..., tuple[list[str], str]],
@@ -363,6 +364,7 @@ def test_export_waits_for_the_selected_visuels(tmp_path: Path) -> None:
 def test_truncated_jpeg_is_redownloaded_before_marking_it_valid(tmp_path: Path) -> None:
     image = tmp_path / "card.jpg"
     with Image.new("RGB", (672, 936), "navy") as source:
+        source.paste("white", (0, 0, 100, 100))
         source.save(image, format="JPEG")
     complete = image.read_bytes()
     image.write_bytes(complete[:-10])

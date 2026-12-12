@@ -3784,8 +3784,14 @@ class DeckPrintApp:
         return directory
 
     def _export_session(self) -> None:
+        commanders = [
+            row["input_name"] for row, item in zip(self.rows, self.card_items)
+            if str(row.get("board", "")).casefold() in {"commander", "commanders"}
+            and int(item.get("quantity", 0)) > 0
+        ]
+        filename = Path(safe_pdf_name(" - ".join(commanders), "Deck.pdf")).with_suffix(".json").name
         path = filedialog.asksaveasfilename(
-            parent=self.root, title="Enregistrer le deck",
+            parent=self.root, title="Enregistrer le deck", initialfile=filename,
             initialdir=str(self._default_decks_directory()),
             defaultextension=".json", filetypes=[("Deck Phyrexian Duplicator", "*.json")],
         )
@@ -7346,7 +7352,10 @@ class DeckPrintApp:
                     paths = []
                     for preview, reduced in faces:
                         path = generator.preview_image_path(PREVIEW_DIR, preview)
-                        if not path.is_file():
+                        if path.is_file():
+                            # Existing previews must pass the same checks as newly downloaded ones.
+                            self._download_preview_file(preview, path, session)
+                        else:
                             # Not previewed yet: fetch the reduced image, not the print one.
                             path = generator.preview_image_path(PREVIEW_DIR, reduced)
                             self._download_preview_file(reduced, path, session)
@@ -8180,8 +8189,62 @@ class DeckPrintApp:
         if path.is_dir():
             os.startfile(str(path))
 
+    def _save_session_with_progress(self) -> None:
+        """Save off the Tk thread while showing an animated closing indicator."""
+        data = self._session_data()
+        path = self.session_path
+        if path is None:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title("Enregistrement")
+        dialog.resizable(False, False)
+        if self.root.winfo_viewable():
+            dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=18)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Enregistrement du deck en cours pour la prochaine session…").pack(
+            anchor="w", pady=(0, 10))
+        progress = ttk.Progressbar(frame, mode="indeterminate", length=300)
+        progress.pack(fill="x")
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        completed = tk.BooleanVar(master=self.root, value=False)
+        results = queue.Queue(maxsize=1)
+
+        def save():
+            try:
+                deck_session.save_session(path, data)
+                results.put(None)
+            except Exception as exc:
+                results.put(exc)
+
+        def check():
+            try:
+                result = results.get_nowait()
+            except queue.Empty:
+                self.root.after(40, check)
+                return
+            completed.set(True)
+            results.put(result)
+
+        self._center_dialog(dialog)
+        dialog.deiconify()
+        dialog.grab_set()
+        progress.start(12)
+        threading.Thread(target=save, daemon=True).start()
+        self.root.after(40, check)
+        try:
+            self.root.wait_variable(completed)
+        finally:
+            progress.stop()
+            dialog.grab_release()
+            dialog.destroy()
+        result = results.get_nowait()
+        if result is not None:
+            raise result
+
     def close(self):
-        if self.closed:
+        if self.closed or getattr(self, "_saving_on_close", False):
             return
         self._cancel_preview_wheel()
         self._hide_list_zoom()
@@ -8194,14 +8257,17 @@ class DeckPrintApp:
         # While the resume prompt is open, the saved deck is still the one offered.
         if self.session_path is not None and not self.resume_dialog_buttons:
             try:
-                deck_session.save_session(self.session_path, self._session_data())
-            except (OSError, ValueError, TypeError) as exc:
+                self._saving_on_close = True
+                self._save_session_with_progress()
+            except Exception as exc:
                 if not messagebox.askyesno(
                     "Sauvegarde impossible",
                     f"Le deck en cours n’a pas pu être sauvegardé : {exc}\n\nFermer quand même ?",
                     parent=self.root,
                 ):
                     return
+            finally:
+                self._saving_on_close = False
         # Stop the export only once closing is certain.
         if self.export_cancel is not None:
             self.export_cancel.set()

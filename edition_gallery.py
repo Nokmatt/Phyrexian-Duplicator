@@ -524,7 +524,7 @@ COPY_ROW_HEIGHT = 64
 COPY_ROW_PAD = 4
 # Illustration only, at about the shape of the card's art frame.
 COPY_THUMB_BOUNDS = (56, 41)
-COPY_LIST_WIDTH = 180
+COPY_LIST_WIDTH = 220
 
 
 class CopyRow(NamedTuple):

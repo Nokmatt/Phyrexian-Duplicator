@@ -125,3 +125,31 @@ def test_edhrec_precon_imports_card_quantities_and_printing_metadata() -> None:
         ("Plains", 32, "mainboard"),
         ("Angel of Finality", 1, "mainboard"),
     ]
+
+
+
+def test_archidekt_primary_category_controls_commander_and_deck_membership() -> None:
+    session = Mock()
+    session.get.return_value.json.return_value = {
+        "categories": [
+            {"name": "Leaders", "isPremier": True, "includedInDeck": True},
+            {"name": "Maybe", "isPremier": False, "includedInDeck": False},
+            {"name": "Wipe", "isPremier": False, "includedInDeck": True},
+        ],
+        "cards": [
+            arch_card("Leader A", ["Leaders", "Wipe"]),
+            arch_card("Leader B", ["Leaders"]),
+            arch_card("Sunfall", ["Wipe", "Leaders"]),
+            arch_card("In deck", ["Wipe", "Maybe"]),
+            arch_card("Excluded", ["Maybe", "Wipe"]),
+            arch_card("Uncategorized", []),
+        ],
+    }
+    rows = parse_url("https://archidekt.com/decks/123", session)
+    assert [(r["input_name"], r["board"]) for r in rows] == [
+        ("Leader A", "commander"),
+        ("Leader B", "commander"),
+        ("Sunfall", "mainboard"),
+        ("In deck", "mainboard"),
+        ("Uncategorized", "mainboard"),
+    ]

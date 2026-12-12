@@ -53,7 +53,9 @@ class LocalDeck:
             uri = f"https://images.invalid/{name}.png"
             digest = hashlib.sha256(uri.encode()).hexdigest()
             size = (round(2.5 * dpi), round(3.5 * dpi))
-            Image.new("RGB", size, "green").save(folder / f"{digest}.img", "PNG")
+            image = Image.new("RGB", size, "green")
+            image.putpixel((0, 0), (1, 2, 3))
+            image.save(folder / f"{digest}.img", "PNG")
             return {"png": uri}
 
         self.cards: list[Printing] = [
@@ -79,8 +81,8 @@ class LocalDeck:
     @contextmanager
     def visible(self, folder: Path, token: bool = False) -> Generator[gui.DeckPrintApp]:
         with (
-            _hidden_app() as app,
             patch.object(gui, "PREVIEW_DIR", folder),
+            _hidden_app() as app,
             patch.object(app, "_queue_preview"),
             patch.object(app, "_maybe_search_placeholder_editions"),
             patch.object(app, "_notify_completion_async"),
@@ -883,3 +885,23 @@ def test_art_crop_thumbnail_shows_only_the_illustration(tmp_path: Path) -> None:
         assert thumbnail.size == (56, 41)
         colors = cast(list[tuple[int, tuple[int, int, int]]], thumbnail.getcolors())
         assert colors == [(56 * 41, (200, 30, 30))]
+
+
+def test_edition_dialog_replaces_uniform_cached_card(tmp_path: Path) -> None:
+    """La fenêtre affiche le visuel rechargé lorsqu’un ancien cache est bleu."""
+    from tests.test_image_cache import FakeImageResponse
+
+    deck = LocalDeck(tmp_path, 1)
+    uri = "https://images.invalid/front.png"
+    cached = tmp_path / f"{hashlib.sha256(uri.encode()).hexdigest()}.img"
+    original = cached.read_bytes()
+    Image.new("RGB", (400, 560), "blue").save(cached, format="PNG")
+    with deck.visible(tmp_path) as app:
+        with patch(
+            "requests.Session.get", return_value=FakeImageResponse(original)
+        ) as request:
+            state = deck.open_dialog(app)
+            (row,) = popup_rows(state)
+            wait_for(app.root, lambda: row.get("photo") is not None)
+            assert cached.read_bytes() == original
+            assert request.called
