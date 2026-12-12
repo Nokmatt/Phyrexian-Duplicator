@@ -183,8 +183,12 @@ def test_deck_actions_are_labelled_icons_that_still_work(tmp_path: Path) -> None
         ):
             app.open_deck_button.invoke()
         restore.assert_called_once_with(target)
-        with patch.object(gui.messagebox, "askyesno", return_value=False) as confirm:
+        with (
+            patch.object(gui.messagebox, "askyesno", return_value=False) as confirm,
+            patch.object(gui.messagebox, "showinfo") as busy,
+        ):
             app.clear_cache_button.invoke()
+        busy.assert_not_called()
         confirm.assert_called_once()
 
 

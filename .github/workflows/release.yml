@@ -39,7 +39,8 @@ jobs:
         run: uv run --locked pyright
 
       - name: Run tests
-        run: uv run --locked pytest -q
+        timeout-minutes: 8
+        run: uv run --locked pytest -vv -o faulthandler_timeout=60
 
       - name: Build the executable
         run: uv run --group build pyinstaller --noconfirm --clean packaging/phyrexian-duplicator.spec

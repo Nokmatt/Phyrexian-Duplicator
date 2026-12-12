@@ -126,6 +126,10 @@ def test_empty_and_invalid_saved_decks_and_save_refresh(tmp_path: Path) -> None:
         ):
             save = cast(Callable[[], None], dynamic_attribute(app, "_export_session"))
             save()
+            refresh.assert_not_called()
+            app.notebook.tk.call(str(app.notebook), "select", str(app.decks_tab))
+            changed = dynamic_attribute(app, "_saved_decks_tab_changed")
+            cast(Callable[[], None], changed)()
             refresh.assert_called_once()
 
 
