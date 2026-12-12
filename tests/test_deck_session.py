@@ -597,3 +597,35 @@ def test_pinned_executable_keeps_its_embedded_icon(tmp_path: Path) -> None:
     ):
         pass
     assert configure.call_args.args[2:] == ((), f"{exe},0")
+
+
+def test_custom_image_moves_with_saved_deck(tmp_path: Path) -> None:
+    source = tmp_path / "source.png"
+    source.write_bytes(b"custom image bytes")
+    result = _prepared_result()
+    card = cast(list[dict[str, object]], result["cards"])[0]
+    selected = cast(dict[str, object], card["selected"])
+    selected["image_uris"] = {"png": source.as_uri()}
+    saved = tmp_path / "deck.json"
+    deck_session.save_session(
+        saved, _session_payload(deck=result, custom_back=source.as_uri())
+    )
+    source.unlink()
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    saved.rename(moved / saved.name)
+    (tmp_path / "deck_assets").rename(moved / "deck_assets")
+    loaded = deck_session.load_session(moved / saved.name)
+    uri = cast(str, loaded["custom_back"])
+    assert deck_session._local_path(uri).read_bytes() == b"custom image bytes"  # pyright: ignore[reportPrivateUsage]
+
+
+def test_missing_custom_image_blocks_saved_deck_open(tmp_path: Path) -> None:
+    source = tmp_path / "source.png"
+    source.write_bytes(b"custom")
+    saved = tmp_path / "deck.json"
+    deck_session.save_session(saved, _session_payload(custom_back=source.as_uri()))
+    for image in (tmp_path / "deck_assets").iterdir():
+        image.unlink()
+    with pytest.raises(ValueError, match="Image personnalisée introuvable"):
+        deck_session.load_session(saved)

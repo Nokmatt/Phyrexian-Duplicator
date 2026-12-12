@@ -218,10 +218,14 @@ def test_append_worker_keeps_existing_cards_and_handles_empty_input() -> None:
 
 
 @pytest.mark.parametrize("moxfield", [False, True])
+@pytest.mark.parametrize("bare_names", [False, True])
 def test_preparation_installs_commander_cards_and_tokens(
-    moxfield: bool, tmp_path: Path,
+    moxfield: bool, bare_names: bool, tmp_path: Path,
 ) -> None:
-    source = "Commander: Savra\n2 Forest\n\n//Tokens\n1 Treasure"
+    source = (
+        "//Commander\nSavra\n2 Forest\n\n//Tokens\nTreasure"
+        if bare_names else "Commander: Savra\n2 Forest\n\n//Tokens\n1 Treasure"
+    )
     commander, forest = _virtual_items(2)
     commander.update(name="Savra", kind="card", index=0, board="commander")
     forest.update(name="Forest", kind="card", index=1, quantity=2, board="mainboard")
@@ -244,7 +248,7 @@ def test_preparation_installs_commander_cards_and_tokens(
         def resolve(_catalog: object, row: Item, *_args: object) -> Item:
             return {"Savra": commander, "Forest": forest}[str(row["input_name"])]
 
-        parsed = parse_list_text(source)
+        parsed = parse_list_text(source, allow_bare_names=True)
         with (
             patch.object(gui.generator, "GathererCatalog", return_value=catalog),
             patch.object(gui.generator, "parse_deck_url", return_value=parsed),

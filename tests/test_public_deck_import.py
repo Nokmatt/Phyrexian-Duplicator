@@ -107,3 +107,21 @@ def test_preview_prefers_original_or_reads_embedded_list(source_status: str) -> 
 def test_rejects_recommendations_and_invalid_sources_before_http(url: str) -> None:
     with pytest.raises(ValueError):
         deck_endpoint(url)
+
+
+def test_edhrec_precon_imports_card_quantities_and_printing_metadata() -> None:
+    session = Mock()
+    session.get.return_value.json.return_value = {"deck": {
+        "commander": ["Giada, Font of Hope"],
+        "cards": {"Land": [["Plains", 32, "fdn", "272"]],
+                  "Creature": [["Angel of Finality", 1, "fdc", "10"]]},
+    }}
+    rows = parse_url("https://edhrec.com/precons/calling-all-angels", session)
+    assert session.get.call_args.args[0] == (
+        "https://json.edhrec.com/pages/precon/calling-all-angels.json"
+    )
+    assert [(r["input_name"], r["quantity"], r["board"]) for r in rows] == [
+        ("Giada, Font of Hope", 1, "commander"),
+        ("Plains", 32, "mainboard"),
+        ("Angel of Finality", 1, "mainboard"),
+    ]

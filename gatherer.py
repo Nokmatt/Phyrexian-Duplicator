@@ -32,7 +32,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
+from urllib.request import url2pathname
 
 import requests
 from PIL import Image
@@ -280,6 +281,7 @@ def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
             if len(name) >= 2 and name[0] == name[-1] and name[0] in {"\"", "'"}:
                 name = name[1:-1].strip()
             name = _strip_printing_suffix(name)
+            _validate_deck_entry(name, n)
             if name:
                 rows.append(
                     {"quantity": 1, "input_name": name, "line": n, "board": "commander"}
@@ -295,8 +297,17 @@ def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
             print(f"[AVERTISSEMENT] Ligne {n} ignorée : {line}", file=sys.stderr)
             continue
         name = _strip_printing_suffix(raw_name)
+        _validate_deck_entry(name, n)
         rows.append({"quantity": quantity, "input_name": name, "line": n, "board": section})
     return rows
+
+
+
+def _validate_deck_entry(name: str, line: int) -> None:
+    # Preserve names beginning with a number, such as « 1996 World Champion ».
+    if re.search(r"\S\s+(?:[;,]\s*)?\d+\s*[xX]?\s+[A-ZÀ-ÖØ-Þ]", name):
+        raise ValueError(f"Ligne {line} : plusieurs cartes semblent présentes sur la même ligne. "
+                         "Place chaque carte sur une ligne séparée.")
 
 
 def _detail_cache_key(resource_id: str) -> str:
@@ -307,10 +318,14 @@ def _detail_cache_key(resource_id: str) -> str:
 
 
 def _strip_printing_suffix(name: str) -> str:
-    """Drop an exported printing: « (CMM) 464 », with Moxfield's *F* or *E* marks."""
+    """Remove printing, finish and category suffixes from common deck exports."""
+    name = re.sub(r"(?:\s+\^[^^\r\n]+\^)+\s*$", "", name)
+    name = re.sub(r"\s+\[[^\]\r\n]*\]\s*$", "", name)
+    name = re.sub(r"\s+(?:\*[A-Za-z]+\*|\+FOIL|[FE])\s*$", "", name, flags=re.I)
     return re.sub(
-        r"\s+\([A-Za-z0-9]+\)\s+\S+(?:\s+\*[A-Za-z]+\*)*\s*$", "", name
+        r"\s+\([A-Za-z0-9]+\)(?:\s+\S+)?\s*$", "", name
     ).strip()
+
 
 
 def printable_rows(rows: list[dict]) -> list[dict]:
@@ -1640,6 +1655,22 @@ def download_image(uri: str, dest: Path, session: requests.Session, logger: ApiL
                    defer_requests: bool = True):
     provider = f"{image_provider(uri)} {purpose}"
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if uri.startswith("file:///"):
+        source = Path(url2pathname(unquote(urlparse(uri).path)))
+        try:
+            _verify_image_file(source)
+            if not dest.exists() or not filecmp.cmp(source, dest, shallow=False):
+                with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as stream:
+                    temporary = Path(stream.name)
+                    with source.open("rb") as image:
+                        shutil.copyfileobj(image, stream)
+                try:
+                    temporary.replace(dest)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            return None
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            return f"Image personnalisée indisponible : {exc}"
     if dest.exists():
         try:
             _verify_image_file(dest)
@@ -2001,6 +2032,7 @@ def main():
     parser.add_argument("--prepared-deck")
     parser.add_argument("--no-pdf", action="store_true")
     parser.add_argument("--calibration", action="store_true", help="Ajoute un repère de calibration de 50 mm.")
+    parser.add_argument("--custom-card-back", type=Path)
     parser.add_argument("--duplex", action="store_true", help="Imprime les cartes en recto verso, bord long.")
     parser.add_argument("--include-tokens", action="store_true")
     parser.add_argument("--selections")
@@ -2351,7 +2383,14 @@ def main():
                 for row in rows
                 for copy in (row.get("copy_image_files") or [row["image_files"]] * int(row["quantity"]))
             )
-            if needs_back:
+            if needs_back and args.custom_card_back:
+                card_back = args.custom_card_back.resolve()
+                try:
+                    _verify_image_file(card_back)
+                except (OSError, ValueError) as exc:
+                    print(f"PDF non généré : dos personnalisé indisponible : {exc}", flush=True)
+                    return 1
+            elif needs_back:
                 card_back = (cache / "magic-card-back.png").resolve()
                 error = download_image(
                     "https://backs.scryfall.io/png/0/a/0aeebaf5-8c7d-4636-9e82-8c27447861f7.png",

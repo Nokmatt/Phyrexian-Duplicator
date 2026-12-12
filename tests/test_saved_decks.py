@@ -10,6 +10,7 @@ from PIL import Image
 
 import gui
 from src.app import deck_session
+from src.app.infra import saved_decks
 from tests.support import dynamic_attribute
 from tests.test_deck_session import (
     _prepared_result,  # pyright: ignore[reportPrivateUsage]  # Fixture de sauvegarde.
@@ -139,3 +140,193 @@ def test_opening_saved_deck_restores_its_choices(tmp_path: Path) -> None:
         assert cards[0]["copy_printing_ids"] == ["elf-a", "elf-b", "elf-b"]
         assert cards[0]["face_mode"] == "front"
         assert tokens[0]["quantity"] == 2
+
+
+def test_saved_cover_survives_reload_and_old_commander_decks_still_work(
+    tmp_path: Path,
+) -> None:
+    result = _prepared_result()
+    card = cast(list[dict[str, object]], result["cards"])[0]
+    card["board"] = "commander"
+    commander = saved_decks.commander_cover(result)
+    assert commander and commander["id"] == "elf-a"
+    cover = {"id": "chosen", "image_uris": {"png": "https://images.example/chosen.png"}}
+    deck_session.save_session(
+        tmp_path / "chosen.json", _session_payload(deck=result, cover=cover)
+    )
+    deck_session.save_session(tmp_path / "old.json", _session_payload(deck=result))
+    records, invalid = saved_decks.load_saved_decks(tmp_path)
+    assert invalid == 0
+    assert records[0][1] == cover
+    assert records[1][1] == commander
+
+
+def test_save_without_commander_asks_for_cover_and_persists_it(tmp_path: Path) -> None:
+    result = _prepared_result()
+    with _hidden_app() as app, patch.object(app, "_queue_preview"):
+        install = cast(
+            Callable[..., None], dynamic_attribute(app, "_install_preparation")
+        )
+        install(result)
+        chosen = {
+            "id": "chosen",
+            "image_uris": {"png": "https://images.example/chosen.png"},
+        }
+        dest = tmp_path / "deck.json"
+        with (
+            patch.object(gui.filedialog, "asksaveasfilename", return_value=str(dest)),
+            patch.object(app, "_default_decks_directory", return_value=tmp_path),
+            patch.object(app, "_choose_deck_cover", return_value=chosen) as choose,
+            patch.object(app, "_refresh_saved_decks"),
+        ):
+            cast(Callable[[], None], dynamic_attribute(app, "_export_session"))()
+        choose.assert_called_once()
+        assert deck_session.load_session(dest)["cover"] == chosen
+
+
+def test_save_with_commander_uses_default_without_prompt(tmp_path: Path) -> None:
+    result = _prepared_result()
+    cast(list[dict[str, object]], result["rows"])[0]["board"] = "commander"
+    with _hidden_app() as app, patch.object(app, "_queue_preview"):
+        install = cast(
+            Callable[..., None], dynamic_attribute(app, "_install_preparation")
+        )
+        install(result)
+        dest = tmp_path / "deck.json"
+        with (
+            patch.object(gui.filedialog, "asksaveasfilename", return_value=str(dest)),
+            patch.object(app, "_default_decks_directory", return_value=tmp_path),
+            patch.object(app, "_choose_deck_cover") as choose,
+            patch.object(app, "_refresh_saved_decks"),
+        ):
+            cast(Callable[[], None], dynamic_attribute(app, "_export_session"))()
+        choose.assert_not_called()
+        cover = cast(dict[str, object], deck_session.load_session(dest)["cover"])
+        assert cover["id"] == "elf-a"
+
+
+def test_cancel_cover_picker_does_not_save(tmp_path: Path) -> None:
+    result = _prepared_result()
+    with _hidden_app() as app, patch.object(app, "_queue_preview"):
+        cast(Callable[..., None], dynamic_attribute(app, "_install_preparation"))(
+            result
+        )
+        dest = tmp_path / "deck.json"
+        with (
+            patch.object(gui.filedialog, "asksaveasfilename", return_value=str(dest)),
+            patch.object(app, "_default_decks_directory", return_value=tmp_path),
+            patch.object(app, "_choose_deck_cover", return_value=None),
+        ):
+            cast(Callable[[], None], dynamic_attribute(app, "_export_session"))()
+        assert not dest.exists()
+
+
+def test_saved_deck_grid_uses_compact_tiles_and_larger_cover(tmp_path: Path) -> None:
+    result = _prepared_result()
+    cast(list[dict[str, object]], result["rows"])[0]["board"] = "commander"
+    deck_session.save_session(tmp_path / "deck.json", _session_payload(deck=result))
+
+    def download(uri: str, dest: Path, *_args: object, **_kwargs: object) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (400, 560), "blue").save(dest, format="PNG")
+
+    with _hidden_app() as app, patch.object(gui.generator, "download_image", download):
+        app.root.deiconify()
+        cast(Callable[[object], object], dynamic_attribute(app.notebook, "select"))(
+            app.decks_tab
+        )
+        app.root.geometry("1100x800")
+        app.root.update()
+        generation = object()
+        app.saved_decks_generation = generation
+        cast(Callable[..., None], dynamic_attribute(app, "_saved_decks_worker"))(
+            tmp_path, generation
+        )
+        events = cast(Queue[tuple[str, object]], dynamic_attribute(app, "events"))
+        while not events.empty():
+            kind, value = events.get_nowait()
+            if kind == "saved_decks_loaded":
+                cast(
+                    Callable[..., None], dynamic_attribute(app, "_saved_decks_loaded")
+                )(*cast(tuple[object, ...], value))
+            elif kind == "saved_deck_image":
+                cast(Callable[..., None], dynamic_attribute(app, "_saved_deck_image"))(
+                    *cast(tuple[object, ...], value)
+                )
+        app.root.update()
+        photo = cast(dict[Path, object], dynamic_attribute(app, "saved_decks_photos"))[
+            tmp_path / "deck.json"
+        ]
+        assert cast(Callable[[], int], dynamic_attribute(photo, "width"))() == 190
+        tile = app.saved_decks_body.winfo_children()[0]
+        assert tile.winfo_width() <= 220
+        assert tile.winfo_height() <= 340
+
+
+def test_color_identity_uses_all_cards_and_ignores_removed_copies() -> None:
+    deck: dict[str, object] = {
+        "cards": [
+            {"quantity": 1, "selected": {"id": "a", "color_identity": ["U", "B"]}},
+            {
+                "quantity": 2,
+                "selected": {
+                    "id": "b",
+                    "colors": [{"colorCode": "R"}],
+                    "oracleManaText": "2R",
+                },
+            },
+            {"quantity": 0, "selected": {"id": "c", "color_identity": ["W"]}},
+        ]
+    }
+    assert saved_decks.deck_colors(deck) == ("U", "B", "R")
+
+
+def test_gatherer_lands_faces_and_reminder_text() -> None:
+    assert saved_decks.printing_colors(
+        {
+            "oracleType": "Land",
+            "oracleSubtype": "Island Forest",
+            "oracleText": "{T}: Add {U} or {G}.",
+        }
+    ) == {"U", "G"}
+    assert saved_decks.printing_colors(
+        {
+            "oracleType": "Creature",
+            "oracleSubtype": "Forest",
+            "oracleText": "(You may pay {R}.)",
+            "card_faces": [{"oracleManaText": "1W/U"}],
+        }
+    ) == {"W", "U"}
+    assert (
+        saved_decks.printing_colors({"color_identity": [], "oracleText": "{R}"})
+        == set()
+    )
+
+
+def test_color_icons_appear_in_both_saved_deck_views(tmp_path: Path) -> None:
+    result = _prepared_result()
+    card = cast(list[dict[str, object]], result["cards"])[0]
+    for printing in cast(list[dict[str, object]], card["candidates"]):
+        printing["color_identity"] = ["U", "B", "R"]
+    deck_session.save_session(tmp_path / "deck.json", _session_payload(deck=result))
+    records, invalid = saved_decks.load_saved_decks(tmp_path)
+    assert invalid == 0 and records[0][2] == ("U", "B", "R")
+    with _hidden_app() as app:
+        generation = object()
+        app.saved_decks_generation = generation
+        record = {
+            "path": tmp_path / "deck.json",
+            "title": "Deck",
+            "uri": None,
+            "image": None,
+            "colors": records[0][2],
+        }
+        cast(Callable[..., None], dynamic_attribute(app, "_saved_decks_loaded"))(
+            generation, [record], 0, None
+        )
+        for mode in ("grid", "list"):
+            app.saved_decks_view.set(mode)
+            cast(Callable[[], None], dynamic_attribute(app, "_render_saved_decks"))()
+            tile = app.saved_decks_body.winfo_children()[0]
+            button = tile.winfo_children()[-1]
+            assert button.cget("image")

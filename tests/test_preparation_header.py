@@ -330,3 +330,46 @@ def test_labelled_actions_show_their_hint_on_keyboard_focus() -> None:
             for child in frame.winfo_children()
         ]
         assert labels == ["Enregistrer le deck"]
+
+
+
+@pytest.mark.parametrize("mode,source", [
+    ("decklist", "1 Forest 1 Island"),
+    ("moxfield", "https://moxfield.com/decks/abc texte"),
+    ("moxfield", "https://moxfield.com/decks/abc\nhttps://moxfield.com/decks/def"),
+    ("moxfield", "https://moxfield.com/decks/abc?url=https://evil.example/"),
+])
+def test_invalid_input_warns_before_preparation(mode: str, source: str) -> None:
+    with _hidden_app() as app:
+        app.mode.set(mode)
+        if mode == "moxfield":
+            app.moxfield_url.set(source)
+        else:
+            app.deck_text.insert("1.0", source)
+        with (
+            patch.object(gui.messagebox, "showwarning") as warning,
+            patch.object(gui.messagebox, "showerror") as error,
+            patch.object(app, "_start_preparation") as start,
+        ):
+            app.prepare()
+        start.assert_not_called()
+        assert warning.called if mode == "decklist" else error.called
+
+
+
+def test_archidekt_plain_foil_list_starts_preparation() -> None:
+    text = (
+        "1x Witch-king of Angmar (hoc) 60 F [Creature]\n"
+        "1x Worn Powerstone (ltc) 293 [Artifact]\n"
+        "1x Xander's Lounge (snc) 260 [Land,Maybeboard{noDeck}{noPrice}]\n"
+        "//commander\n1x Sauron, Lord of the Rings (ltc) 4 F [Commander{top}]"
+    )
+    with _hidden_app() as app:
+        app.deck_text.insert("1.0", text)
+        with (
+            patch.object(gui.messagebox, "showwarning") as warning,
+            patch.object(app, "_start_preparation") as start,
+        ):
+            app.prepare()
+        warning.assert_not_called()
+        start.assert_called_once()
