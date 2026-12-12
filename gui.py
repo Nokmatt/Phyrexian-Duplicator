@@ -3828,7 +3828,8 @@ class DeckPrintApp:
                     return
         if self._save_session_file(Path(path), cover):
             self.status.set("Deck enregistré.")
-            self._refresh_saved_decks()
+            if self.notebook.select() == str(self.decks_tab):
+                self._refresh_saved_decks()
 
     def _choose_deck_cover(self, options):
         dialog = tk.Toplevel(self.root)
