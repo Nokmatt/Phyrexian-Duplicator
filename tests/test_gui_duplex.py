@@ -37,8 +37,14 @@ def test_gui_passes_duplex_only_when_selected(tmp_path: Path, duplex: bool) -> N
         commands: list[list[str]] = []
 
         class CapturedThread:
-            def __init__(self, *, target: object, args: tuple[object, ...],
-                         daemon: bool, kwargs: dict[str, object] | None = None) -> None:
+            def __init__(
+                self,
+                *,
+                target: object,
+                args: tuple[object, ...],
+                daemon: bool,
+                kwargs: dict[str, object] | None = None,
+            ) -> None:
                 commands.append(cast(list[str], args[0]))
 
             def start(self) -> None:
@@ -59,11 +65,19 @@ def test_duplex_cli_generates_cards_and_reuses_cached_back(tmp_path: Path) -> No
     from PIL import Image
 
     Image.new("RGB", (745, 1040), "blue").save(cache / "magic-card-back.png")
-    command = ["prototype.py", str(deck), "--out", str(output), "--languages", "fr",
-               "--duplex"]
+    command = [
+        "prototype.py",
+        str(deck),
+        "--out",
+        str(output),
+        "--languages",
+        "fr",
+        "--duplex",
+    ]
     catalog = fake_catalog()
     catalog.prefetch_printings.return_value = (
-        {name.casefold(): cards for name, cards in PRINTINGS.items()}, {}
+        {name.casefold(): cards for name, cards in PRINTINGS.items()},
+        {},
     )
     actual_download = gatherer.__dict__["download_image"]
 
@@ -85,7 +99,6 @@ def test_duplex_cli_generates_cards_and_reuses_cached_back(tmp_path: Path) -> No
     doc.close()
 
 
-
 def test_back_controls_only_appear_when_duplex_is_enabled() -> None:
     with _hidden_app() as app:
         pending: list[tk.Misc] = [app.pdf_tab]
@@ -105,3 +118,38 @@ def test_back_controls_only_appear_when_duplex_is_enabled() -> None:
         app.pdf_duplex.set(False)
         assert not frame.winfo_manager()
         assert magic.master is frame
+
+
+def test_selected_back_is_visibly_marked_and_cancel_keeps_choice() -> None:
+    with _hidden_app() as app:
+        pending: list[tk.Misc] = [app.pdf_tab]
+        buttons: dict[str, ttk.Button] = {}
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, ttk.Button):
+                buttons[str(widget.cget("text"))] = widget
+            pending.extend(widget.winfo_children())
+        magic = buttons["Dos Magic"]
+        custom = buttons["Choisir un dos personnalisé"]
+        app.pdf_duplex.set(True)
+        assert magic.cget("style") == "Accent.TButton"
+        assert custom.cget("style") == "TButton"
+
+        with patch.object(
+            app, "_choose_custom_image", return_value=("file:///C:/back.png", 300.0)
+        ):
+            custom.invoke()
+        assert custom.cget("style") == "Accent.TButton"
+        assert magic.cget("style") == "TButton"
+
+        with patch.object(app, "_choose_custom_image", return_value=None):
+            custom.invoke()
+        assert custom.cget("style") == "Accent.TButton"
+        app.pdf_duplex.set(False)
+        app.pdf_duplex.set(True)
+        assert custom.cget("style") == "Accent.TButton"
+
+        magic.invoke()
+        assert not app.custom_back_uri.get()
+        assert magic.cget("style") == "Accent.TButton"
+        assert custom.cget("style") == "TButton"

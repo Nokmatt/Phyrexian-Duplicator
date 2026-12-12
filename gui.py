@@ -3201,9 +3201,22 @@ class DeckPrintApp:
         back_options = ttk.Frame(output)
         back_options.grid(row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
         ttk.Label(back_options, textvariable=self.custom_back_label).pack(side="left", padx=(0, 8))
-        ttk.Button(back_options, text="Choisir un dos personnalisé",
-                   command=self._choose_custom_back).pack(side="left")
-        ttk.Button(back_options, text="Dos Magic", command=self._use_default_back).pack(side="left", padx=6)
+        custom_back_button = ttk.Button(
+            back_options, text="Choisir un dos personnalisé", command=self._choose_custom_back,
+        )
+        custom_back_button.pack(side="left")
+        magic_back_button = ttk.Button(
+            back_options, text="Dos Magic", command=self._use_default_back,
+        )
+        magic_back_button.pack(side="left", padx=6)
+
+        def update_back_selection(*_args):
+            custom_selected = bool(self.custom_back_uri.get())
+            custom_back_button.configure(style="Accent.TButton" if custom_selected else "TButton")
+            magic_back_button.configure(style="TButton" if custom_selected else "Accent.TButton")
+
+        self.custom_back_uri.trace_add("write", update_back_selection)
+        update_back_selection()
         back_options.grid_remove()
         back_size_hint = ttk.Label(
             output, text="Image conseillée : 750 × 1 050 px minimum · 300 DPI · format vertical.",
