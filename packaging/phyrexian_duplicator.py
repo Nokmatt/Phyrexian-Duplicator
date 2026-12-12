@@ -13,6 +13,9 @@ from gui import GENERATE_FLAG
 def run() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == GENERATE_FLAG:
         del sys.argv[1]
+        # The GUI decodes the generator's progress and PDF path as UTF-8.
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
         import generator
 
         return generator.run_cli()

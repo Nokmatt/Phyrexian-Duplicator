@@ -32,20 +32,20 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --all-groups
 
-      - name: Validate
-        run: |
-          uv run ruff check .
-          uv run pyright
-          uv run pytest -q
+      - name: Lint
+        run: uv run --locked ruff check .
+
+      - name: Check types
+        run: uv run --locked pyright
+
+      - name: Run tests
+        run: uv run --locked pytest -q
 
       - name: Build the executable
         run: uv run --group build pyinstaller --noconfirm --clean packaging/phyrexian-duplicator.spec
 
-      - name: Smoke test the generator entry point
-        shell: pwsh
-        run: |
-          $output = & dist/Phyrexian-Duplicator.exe --generate-pdf --help | Out-String
-          if ($LASTEXITCODE -ne 0 -or $output -notmatch "--pdf-path") { throw "Generator mode failed: $output" }
+      - name: Test the standalone Windows application
+        run: uv run --locked python tools/smoke_standalone.py dist/Phyrexian-Duplicator.exe
 
       - name: Name the executable after the version
         id: name

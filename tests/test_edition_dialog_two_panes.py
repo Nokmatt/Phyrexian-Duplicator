@@ -927,9 +927,12 @@ def test_copy_list_dpi_text_fits_in_row(tmp_path: Path) -> None:
         copies.set_row(0, CopyRow(candidate=0, code="TRK", dpi="297 DPI"))
         copies.repaint()
         canvas = copies.canvas
+        item_type = cast(Callable[[int], str], dynamic_attribute(canvas, "type"))
+        item_text = cast(
+            Callable[[int, str], str], dynamic_attribute(canvas, "itemcget")
+        )
         label = next(
             item for item in canvas.find_withtag("row")
-            if canvas.type(item) == "text"
-            and canvas.itemcget(item, "text") == "TRK · 297 DPI"
+            if item_type(item) == "text" and item_text(item, "text") == "TRK · 297 DPI"
         )
         assert canvas.bbox(label)[2] <= copies.row_box(0)[2]
