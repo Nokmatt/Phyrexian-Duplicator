@@ -97,3 +97,9 @@ def test_custom_add_button_is_next_to_existing_button() -> None:
         buttons = [w for w in parent.winfo_children() if isinstance(w, ttk.Button)]
         assert buttons[0] is app.add_cards_button
         assert buttons[1].cget("text") == "+ Carte personnalisée"
+
+
+
+def test_kindred_single_type_does_not_override_other_card_types() -> None:
+    assert gui.preview_card_type({"type_line": "Kindred"}) == "kindred"
+    assert gui.preview_card_type({"type_line": "Kindred Artifact"}) == "artifact"
