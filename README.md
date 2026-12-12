@@ -6,7 +6,7 @@ Prépare des cartes Magic: The Gathering à imprimer à partir d’une liste de 
 
 Sur la page [Releases](https://github.com/Nokmatt/Phyrexian-Duplicator/releases), télécharge `Phyrexian-Duplicator-<version>-windows.exe`, puis double-clique dessus. Aucune installation n’est nécessaire : ni Python, ni dépendances, ni code source. Au premier lancement, Windows SmartScreen peut afficher un avertissement, car l’exécutable n’est pas signé : clique sur **Informations complémentaires**, puis sur **Exécuter quand même**.
 
-La version autonome enregistre son cache et ses images dans `%LOCALAPPDATA%\Phyrexian Duplicator\output`.
+Les emplacements des fichiers sont détaillés dans [Dossiers et fichiers sur Windows](#dossiers-et-fichiers-sur-windows).
 
 ## Lancer depuis les sources
 
@@ -54,11 +54,44 @@ Pour utiliser la ligne de commande avec la decklist d’exemple incluse dans les
 uv run python prototype.py deck.txt --out output
 ```
 
-Les images, le cache et le journal créés localement se trouvent dans `output/`. Dans l’interface, le PDF est enregistré par défaut dans le dossier Téléchargements ; tu peux choisir un autre dossier de destination.
+La commande écrit par défaut le PDF et les fichiers de travail dans `output`. Dans l’interface, le PDF est enregistré par défaut dans le dossier Téléchargements de Windows et sa destination est modifiable.
 
 Les icônes de l’en-tête (corbeille, disquette, dossier) correspondent à **Supprimer le cache**, **Enregistrer le deck** et **Ouvrir un deck** ; leur libellé s’affiche au survol et au focus clavier. Le bouton **Enregistrer le deck** sauvegarde le deck préparé dans un fichier JSON, et **Ouvrir un deck** le recharge avec les quantités, les tokens, les éditions, les faces et les choix propres à chaque exemplaire. À la fermeture, l’application sauvegarde aussi le travail en cours. Au lancement suivant, une fenêtre propose de **reprendre le dernier deck**, y compris une préparation interrompue avec les éditions déjà choisies, ou de commencer un **nouveau deck**. Une sauvegarde illisible est mise de côté sous le nom `last-deck.illisible-<date>.json` au lieu d’être écrasée. Le bouton **Arrêter**, à côté de la barre de progression, interrompt le traitement en cours, générateur de PDF compris. **Supprimer le cache** efface le cache des visuels de cartes et les images téléchargées pour libérer de la place ; les visuels sont retéléchargés quand ils redeviennent nécessaires.
 
 La préparation d’un nouveau deck nécessite un accès à la source du deck, à Gatherer et Scryfall selon les données demandées.
+
+## Dossiers et fichiers sur Windows
+
+| Dossier de référence | Application `.exe` | Lancement depuis les sources |
+| --- | --- | --- |
+| **Données** | `%LOCALAPPDATA%\Phyrexian Duplicator` | `%LOCALAPPDATA%\Phyrexian Duplicator` |
+| **Travail** | `%LOCALAPPDATA%\Phyrexian Duplicator\output` | `<dossier des sources>\output` |
+| **Decks** | `<dossier de l’exécutable>\decks` | `<dossier des sources>\decks` |
+| **Export** | Dossier Téléchargements de Windows, modifiable dans l’onglet PDF | Même emplacement par défaut |
+
+Si le dossier `decks` ne peut pas être créé à l’endroit prévu, l’application essaie dans `%LOCALAPPDATA%\Phyrexian Duplicator\decks`. **Enregistrer le deck** et **Ouvrir un deck** permettent aussi de choisir un autre dossier. L’onglet **Gestion des decks** liste les sauvegardes du dossier **Decks** par défaut.
+
+| Catégorie | Emplacement | Contenu |
+| --- | --- | --- |
+| 🟩 **Decks enregistrés** | **Decks**, ou dossier choisi | Un fichier `.json` par sauvegarde manuelle avec les cartes, quantités, tokens, éditions, faces, choix par exemplaire et couverture. |
+| 🟩 **Images d’un deck enregistré** | `<dossier du JSON>\<nom du deck>_assets\` | Copies des visuels et du dos personnalisés utilisés par cette sauvegarde. Garde ce dossier avec le JSON si tu déplaces le deck. |
+| 🟩 **Reprise automatique** | **Données** | `last-deck.json` contient le travail en cours. Les sauvegardes illisibles sont mises de côté sous `last-deck.illisible-<date>.json` si le renommage réussit. |
+| 🟩 **Images de la reprise** | **Données** → `last-deck_assets\` | Visuels et dos personnalisés copiés pour la reprise automatique. |
+| 🟪 **Images personnalisées importées** | **Travail** → `custom-assets\` | Originaux PNG et JPEG copiés lors de l’import d’un visuel, d’une carte ou d’un dos personnalisé. |
+| 🟦 **Aperçus et couvertures** | **Travail** → `cache\previews\` | Images mises en cache pour les aperçus, les choix d’édition, les couvertures et la mesure des DPI. Certains originaux sont réutilisés pour l’impression. |
+| 🟦 **Images d’impression** | **Travail** → `images\` | Images récupérées ou copiées pour fabriquer le PDF. Les téléchargements interrompus peuvent laisser un fichier `.part` dans le même dossier que l’image visée. |
+| 🟦 **Métadonnées Gatherer** | **Travail** → `cache\gatherer\` | Réponses JSON des recherches et des fiches de cartes. |
+| 🟦 **Métadonnées Scryfall** | **Travail** → `cache\scryfall\` | Réponses JSON pour les cartes, éditions, tokens et noms alternatifs. |
+| 🟦 **Dos Magic, journal et export en cours** | **Travail** → `cache\` | `magic-card-back.png` pour le dos classique, `api.log` pour les requêtes, `gui_prepared_deck.json` et `gui_selections.json` pour transmettre le deck et les choix au générateur PDF. |
+| 🟨 **Rapports d’export** | **Travail** | `tokens.json`, `report.csv`, `report.json` et `summary.json`. |
+| 🟨 **PDF final** | **Export** | PDF prêt à imprimer. Le fichier temporaire de composition est créé dans le même dossier que le PDF final. |
+| ⬜ **Exécution du `.exe`** | `%TEMP%\_MEI…` en général | Bibliothèques et ressources embarquées, extraites le temps de l’exécution. Le dossier est normalement retiré à la fermeture. |
+
+Le bouton **Supprimer le cache** vide seulement `cache\previews\` et `images\` sous **Travail**. Les métadonnées, le dos Magic, les sauvegardes, les visuels personnalisés et les PDF restent disponibles. Les écritures de sauvegarde et certaines écritures de cache utilisent des fichiers temporaires dans le dossier de destination.
+
+- **Dossier de données personnalisé.** Si `PHYREXIAN_DATA_DIR` est défini, **Données** devient le dossier indiqué et les dossiers **Travail**, **Decks** et **Export** par défaut deviennent respectivement `output\`, `decks\` et `downloads\` sous ce dossier. La destination du PDF reste modifiable dans l’interface.
+- **Export en ligne de commande.** `--out` fixe le dossier de travail, `--cache-dir` peut placer le cache ailleurs et `--pdf-path` peut placer le PDF ailleurs. Sans `--pdf-path`, le PDF est écrit sous `--out`.
+- **Lancement depuis les sources.** Python peut créer des dossiers `__pycache__` près des modules importés. `uv sync` crée l’environnement de développement `.venv` dans le projet par défaut.
 
 ## Développement
 
