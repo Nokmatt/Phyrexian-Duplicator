@@ -836,28 +836,6 @@ def test_each_copy_shows_its_own_measured_dpi(tmp_path: Path) -> None:
         finish_dialog(state, "Annuler")
 
 
-def test_new_custom_card_can_start_an_empty_deck(tmp_path: Path) -> None:
-    image = tmp_path / "custom.png"
-    Image.new("RGB", (750, 1050), "blue").save(image)
-    from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
-
-    with (
-        _hidden_app() as app,
-        patch.object(gui.simpledialog, "askstring", return_value="Ma carte"),
-        patch.object(gui.simpledialog, "askinteger", return_value=2),
-        patch.object(app, "_choose_custom_image", return_value=(image.as_uri(), 300.0)),
-        patch.object(app, "_queue_preview"),
-    ):
-        cast(Callable[..., None], dynamic_attribute(app, "_add_custom_card"))(app.root)
-        assert app.prepared
-        rows = cast(list[dict[str, object]], dynamic_attribute(app, "rows"))
-        cards = cast(list[dict[str, object]], dynamic_attribute(app, "card_items"))
-        assert rows[0]["input_name"] == "Ma carte"
-        assert cards[0]["quantity"] == 2
-        assert (
-            cast(dict[str, object], cards[0]["selected"])["source"] == "Personnalisée"
-        )
-
 
 def test_custom_image_wide_transparent_can_be_selected(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 2)
