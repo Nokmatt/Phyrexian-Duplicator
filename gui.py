@@ -3198,18 +3198,28 @@ class DeckPrintApp:
         )
         duplex_hint.grid(row=4, column=0, columnspan=2, sticky="w")
         duplex_hint.grid_remove()
-        self.pdf_duplex.trace_add(
-            "write", lambda *_: duplex_hint.grid() if self.pdf_duplex.get() else duplex_hint.grid_remove()
-        )
-
         back_options = ttk.Frame(output)
         back_options.grid(row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
         ttk.Label(back_options, textvariable=self.custom_back_label).pack(side="left", padx=(0, 8))
-        ttk.Button(back_options, text="Choisir un dos", command=self._choose_custom_back).pack(side="left")
+        ttk.Button(back_options, text="Choisir un dos personnalisé",
+                   command=self._choose_custom_back).pack(side="left")
         ttk.Button(back_options, text="Dos Magic", command=self._use_default_back).pack(side="left", padx=6)
+        back_options.grid_remove()
+        back_size_hint = ttk.Label(
+            output, text="Image conseillée : 750 × 1 050 px minimum · 300 DPI · format vertical.",
+            style="SurfaceMuted.TLabel",
+        )
+        back_size_hint.grid(row=6, column=0, columnspan=2, sticky="w")
+        back_size_hint.grid_remove()
+
+        def show_duplex_options(*_args):
+            for widget in (duplex_hint, back_options, back_size_hint):
+                widget.grid() if self.pdf_duplex.get() else widget.grid_remove()
+
+        self.pdf_duplex.trace_add("write", show_duplex_options)
 
         filename = ttk.Frame(output)
-        filename.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        filename.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(filename, text="Nom du PDF").pack(side="left", padx=(0, 8))
         ttk.Entry(filename, textvariable=self.pdf_name).pack(side="left", fill="x", expand=True)
 
@@ -3503,14 +3513,44 @@ class DeckPrintApp:
         card, dpi = self._custom_printing(item["name"], image, language)
         index = next((i for i, existing in enumerate(item["candidates"])
                       if existing.get("id") == card["id"]), -1)
-        if index < 0:
+        added = index < 0
+        if added:
             index = len(item["candidates"])
             item["candidates"].append(card)
-        item.setdefault("candidate_dpis", {})[index] = dpi
-        self.image_dpis[image[0]] = dpi
-        state["extension"].set("Toutes les extensions")
-        self._refresh_copy_popup_candidates(item)
-        self._select_copy_edition(state["active_copy"], index)
+        old_dpi = item.setdefault("candidate_dpis", {}).get(index)
+        old_image_dpi = self.image_dpis.get(image[0])
+        old_extension = state["extension"].get()
+        row = state["rows"][state["active_copy"]]
+        old_selected = row.get("selected_id")
+        try:
+            item["candidate_dpis"][index] = dpi
+            self.image_dpis[image[0]] = dpi
+            state["extension"].set("Toutes les extensions")
+            self._refresh_copy_popup_candidates(item)
+            self._select_copy_edition(state["active_copy"], index)
+        except Exception as exc:
+            if added:
+                item["candidates"].pop()
+            if old_dpi is None:
+                item["candidate_dpis"].pop(index, None)
+            else:
+                item["candidate_dpis"][index] = old_dpi
+            if old_image_dpi is None:
+                self.image_dpis.pop(image[0], None)
+            else:
+                self.image_dpis[image[0]] = old_image_dpi
+            state["extension"].set(old_extension)
+            row["choice"].current(current)
+            row["selected_id"] = old_selected
+            row.pop("render_key", None)
+            if ticket := row.pop("preview_ticket", None):
+                ticket.set()
+            try:
+                self._refresh_copy_popup_candidates(item)
+            except Exception:
+                pass
+            self._append_log(f"[IMAGE] Impossible d’ajouter le visuel : {exc}")
+            messagebox.showerror("Visuel impossible à ajouter", str(exc), parent=state["window"])
 
     def _choose_custom_back(self):
         image = self._choose_custom_image(self.root)
@@ -5460,6 +5500,10 @@ class DeckPrintApp:
         if selected_index is None:
             selected_index = choice.current() if choice is not None else -1
         elif choice is not None:
+            labels = candidate_labels(item.get("candidates", []), item.get("candidate_dpis", {}),
+                                      item.get("candidate_dpi_errors", set()))
+            if tuple(choice.cget("values")) != tuple(labels):
+                choice.configure(values=labels)
             choice.current(selected_index)
         if selected_index < 0:
             return
@@ -6103,14 +6147,14 @@ class DeckPrintApp:
         if state and (target := self._adjacent_visible_edition_item(
             state["item"], previous=previous
         )):
-            self._close_copy_popup(True)
-            self._show_edition_item(target)
+            if self._close_copy_popup(True):
+                self._show_edition_item(target)
         return "break"
 
     def _apply_copy_and_print(self) -> None:
         if self.continue_button.instate(["!disabled"]):
-            self._close_copy_popup(True)
-            self.continue_button.invoke()
+            if self._close_copy_popup(True):
+                self.continue_button.invoke()
 
     def _show_edition_item(self, target: dict) -> None:
         x, y, width, height = target["virtual_rect"]
@@ -6244,7 +6288,7 @@ class DeckPrintApp:
         summary.pack(fill="x", pady=(6, 4))
         count = ttk.Label(summary, style="Muted.TLabel")
         count.pack(side="left")
-        ttk.Button(summary, text="+ Visuel", command=self._add_custom_edition).pack(
+        ttk.Button(summary, text="+ Visuel personnalisé", command=self._add_custom_edition).pack(
             side="left", padx=(6, 0))
         if not single:
             ttk.Button(
@@ -6256,6 +6300,11 @@ class DeckPrintApp:
             summary, text="Aléatoire",
             command=self._randomize_copy_editions, style="Quiet.TButton",
         ).pack(side="right")
+        ttk.Label(
+            list_pane,
+            text="Image conseillée : 750 × 1 050 px minimum · 300 DPI · format vertical.",
+            style="Muted.TLabel", wraplength=480, justify="left",
+        ).pack(anchor="w", pady=(0, 4))
         gallery = EditionGallery(
             list_pane, self.ui_colors,
             on_select=lambda index: self._select_copy_edition(
@@ -6366,7 +6415,7 @@ class DeckPrintApp:
     def _close_copy_popup(self, apply: bool):
         state = self.copy_popup_state
         if state is None:
-            return
+            return False
         self._end_copy_hover(state, restore=False)
         if state.get("resize_job"):
             self.root.after_cancel(state["resize_job"])
@@ -6391,6 +6440,7 @@ class DeckPrintApp:
             self._apply_face_mode_to_preview(item)
             selected_ids = [str(row["selected_id"]) for row in state["rows"]]
             if len(selected_ids) == int(item.get("quantity", 1)) and all(selected_ids):
+                previous_copy_ids = item.get("copy_printing_ids")
                 item["copy_printing_ids"] = selected_ids
                 first = next(
                     (index for index, card in enumerate(item["candidates"])
@@ -6399,10 +6449,18 @@ class DeckPrintApp:
                 )
                 current = str((item.get("selected") or {}).get("id", ""))
                 if first >= 0 and current != selected_ids[0]:
-                    self._variant_changed(
-                        state["kind"], state["grid_index"], reset_copy_choices=False,
-                        selected_index=first,
-                    )
+                    try:
+                        self._variant_changed(
+                            state["kind"], state["grid_index"], reset_copy_choices=False,
+                            selected_index=first,
+                        )
+                    except (tk.TclError, ValueError, IndexError) as exc:
+                        item["copy_printing_ids"] = previous_copy_ids
+                        self.copy_popup_state = state
+                        self._append_log(f"[ÉDITION] Application impossible : {exc}")
+                        messagebox.showerror("Édition impossible à appliquer", str(exc),
+                                             parent=state["window"])
+                        return False
                 else:
                     # Same edition: keep its notes and previews, measure the copies.
                     self._queue_item_quality(item)
@@ -6413,6 +6471,7 @@ class DeckPrintApp:
             window.destroy()
         except tk.TclError:
             pass
+        return True
 
     def _refresh_copy_popup_details(self, item: dict) -> None:
         state = self.copy_popup_state

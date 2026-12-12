@@ -9,7 +9,7 @@ import requests
 from PIL import Image, ImageDraw
 
 import gatherer
-from tests.quality_guards import pdfium
+from tests.quality_guards import Json, pdf_fingerprint, pdfium
 
 build_pdf = cast(Callable[..., tuple[Path | None, str]], gatherer.__dict__["build_pdf"])
 
@@ -114,3 +114,31 @@ def test_local_custom_image_exports_without_network(tmp_path: Path) -> None:
     source.unlink()
     files, error = download(card, tmp_path / "images", session)
     assert not files and "indisponible" in error
+
+
+@pytest.mark.parametrize("duplex", [False, True])
+def test_custom_images_print_at_official_card_dimensions(
+    tmp_path: Path, duplex: bool
+) -> None:
+    # Deliberately non-card-shaped source images still occupy the official bounds.
+    Image.new("RGB", (1085, 268), "red").save(tmp_path / "front.png")
+    Image.new("RGB", (500, 700), "blue").save(tmp_path / "back.png")
+    rows = [
+        {"input_name": "Personnalisée", "quantity": 1, "image_files": ["front.png"]}
+    ]
+    output, _ = build_pdf(
+        rows,
+        tmp_path,
+        tmp_path / "deck.pdf",
+        duplex=duplex,
+        card_back=tmp_path / "back.png",
+    )
+    assert output is not None
+    fingerprint = pdf_fingerprint(output)
+    pages = cast(list[Json], fingerprint["pages"])
+    assert len(pages) == (2 if duplex else 1)
+    for page in pages:
+        for image in cast(list[Json], page["images"]):
+            left, bottom, right, top = cast(list[float], image["bounds"])
+            assert (right - left) * 25.4 / 72 == pytest.approx(63.5, abs=0.001)
+            assert (top - bottom) * 25.4 / 72 == pytest.approx(88.9, abs=0.001)

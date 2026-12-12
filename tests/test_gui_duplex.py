@@ -1,7 +1,9 @@
 """Le choix recto verso est transmis au processus d'export."""
 
 import sys
+import tkinter as tk
 from pathlib import Path
+from tkinter import ttk
 from typing import cast
 from unittest.mock import patch
 
@@ -81,3 +83,25 @@ def test_duplex_cli_generates_cards_and_reuses_cached_back(tmp_path: Path) -> No
     doc = pdfium.PdfDocument(str(output / "deck-a4.pdf"))
     assert len(doc) == 2
     doc.close()
+
+
+
+def test_back_controls_only_appear_when_duplex_is_enabled() -> None:
+    with _hidden_app() as app:
+        pending: list[tk.Misc] = [app.pdf_tab]
+        buttons: dict[str, ttk.Button] = {}
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, ttk.Button):
+                buttons[str(widget.cget("text"))] = widget
+            pending.extend(widget.winfo_children())
+        custom = buttons["Choisir un dos personnalisé"]
+        magic = buttons["Dos Magic"]
+        frame = custom.master
+        assert frame is not None
+        assert not frame.winfo_manager()
+        app.pdf_duplex.set(True)
+        assert frame.winfo_manager() == "grid"
+        app.pdf_duplex.set(False)
+        assert not frame.winfo_manager()
+        assert magic.master is frame

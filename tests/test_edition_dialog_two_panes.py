@@ -797,7 +797,14 @@ def test_custom_edition_applies_to_one_copy_and_keeps_dpi(tmp_path: Path) -> Non
         assert rows[1]["selected_id"] == "front"
         copies = copy_list_of(state)
         assert copies.rows[0].dpi == "300 DPI"
+        window = cast(tk.Toplevel, state["window"])
         finish_dialog(state, "Appliquer")
+        assert not window.winfo_exists()
+        assert dynamic_attribute(app, "copy_popup_state") is None
+        assert (
+            cast(dict[str, object], deck.item["selected"])["id"]
+            == rows[0]["selected_id"]
+        )
         assert cast(list[str], deck.item["copy_printing_ids"])[0].startswith("custom-")
 
 
@@ -849,4 +856,84 @@ def test_new_custom_card_can_start_an_empty_deck(tmp_path: Path) -> None:
         assert cards[0]["quantity"] == 2
         assert (
             cast(dict[str, object], cards[0]["selected"])["source"] == "Personnalisée"
+        )
+
+
+def test_custom_image_wide_transparent_can_be_selected(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 2)
+    image = tmp_path / "capture.png"
+    Image.new("RGBA", (1085, 268), (20, 50, 90, 100)).save(image)
+    with (
+        deck.visible(tmp_path) as app,
+        patch.object(gui, "WORK_DIR", tmp_path),
+        patch.object(gui.filedialog, "askopenfilename", return_value=str(image)),
+    ):
+        state = deck.open_dialog(app)
+        cast(Callable[[], None], dynamic_attribute(app, "_add_custom_edition"))()
+        wait_for(app.root, lambda: popup_rows(state)[0].get("photo") is not None)
+        assert str(popup_rows(state)[0]["selected_id"]).startswith("custom-")
+        finish_dialog(state, "Appliquer")
+        assert cast(list[str], deck.item["copy_printing_ids"])[0].startswith("custom-")
+
+
+def test_custom_image_error_keeps_edition_window_usable(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    image = tmp_path / "capture.png"
+    Image.new("RGB", (1085, 268), "blue").save(image)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        with (
+            patch.object(
+                app, "_choose_custom_image", return_value=(image.as_uri(), 76.0)
+            ),
+            patch.object(app, "_select_copy_edition", side_effect=ValueError("test")),
+            patch.object(gui.messagebox, "showerror") as warning,
+        ):
+            cast(Callable[[], None], dynamic_attribute(app, "_add_custom_edition"))()
+        warning.assert_called_once()
+        assert len(deck.cards) == 3
+        assert popup_rows(state)[0]["selected_id"] == "front"
+        finish_dialog(state, "Annuler")
+
+
+def test_failed_apply_keeps_window_open_and_cancel_works(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        cast(
+            Callable[[int, int], None], dynamic_attribute(app, "_select_copy_edition")
+        )(0, 1)
+        window = cast(tk.Toplevel, state["window"])
+        with (
+            patch.object(app, "_variant_changed", side_effect=tk.TclError("index")),
+            patch.object(gui.messagebox, "showerror") as warning,
+        ):
+            finish_dialog(state, "Appliquer")
+        warning.assert_called_once()
+        assert window.winfo_exists()
+        assert dynamic_attribute(app, "copy_popup_state") is state
+        finish_dialog(state, "Annuler")
+        assert not window.winfo_exists()
+
+
+def test_custom_image_apply_and_next_closes_and_navigates(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    image = tmp_path / "capture.png"
+    Image.new("RGBA", (1085, 268), (20, 50, 90, 100)).save(image)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        with patch.object(
+            app, "_choose_custom_image", return_value=(image.as_uri(), 76.0)
+        ):
+            cast(Callable[[], None], dynamic_attribute(app, "_add_custom_edition"))()
+        target = {"virtual_rect": (0, 0, 100, 100)}
+        with (
+            patch.object(app, "_adjacent_visible_edition_item", return_value=target),
+            patch.object(app, "_show_edition_item") as next_card,
+        ):
+            cast(Callable[[], str], dynamic_attribute(app, "_apply_copy_and_next"))()
+        next_card.assert_called_once_with(target)
+        assert not cast(tk.Toplevel, state["window"]).winfo_exists()
+        assert str(cast(dict[str, object], deck.item["selected"])["id"]).startswith(
+            "custom-"
         )
