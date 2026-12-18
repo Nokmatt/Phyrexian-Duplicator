@@ -5871,6 +5871,21 @@ class DeckPrintApp:
         state["rows"][copy_index]["choice"].current(index)
         self._queue_copy_popup_preview(copy_index)
 
+    def _apply_edition_to_all_copies(self) -> None:
+        """Stage the active printing without closing the picker or changing the deck."""
+        state = self.copy_popup_state
+        if not state or state["single"]:
+            return
+        rows = state["rows"]
+        index = rows[state["active_copy"]]["choice"].current()
+        if not 0 <= index < len(state["item"]["candidates"]):
+            return
+        self._end_copy_hover(state)
+        for position, row in enumerate(rows):
+            if row["choice"].current() != index:
+                self._select_copy_edition(position, index)
+        self._refresh_copy_popup_details(state["item"])
+
     def _step_copy_popup_edition(self, row_index: int, delta: int) -> None:
         state = self.copy_popup_state
         if state is None:
@@ -6431,15 +6446,22 @@ class DeckPrintApp:
 
         # Card pane: the list of copies, then the large image and the controls of
         # the copy being edited.
-        copy_list = None
+        copy_list = apply_all = None
         card_body = card_pane
         if not single:
+            copies_pane = ttk.Frame(card_pane)
+            copies_pane.pack(side="left", fill="y", padx=(0, 10))
+            apply_all = ttk.Button(
+                copies_pane, text="Appliquer à tous", style="Quiet.TButton",
+                command=self._apply_edition_to_all_copies,
+            )
+            apply_all.pack(side="bottom", fill="x", pady=(6, 0))
             copy_list = CopyList(
-                card_pane, self.ui_colors,
+                copies_pane, self.ui_colors,
                 on_select=self._activate_copy,
                 on_visible=self._request_copy_list_thumbnails,
             )
-            copy_list.pack(side="left", fill="y", padx=(0, 10))
+            copy_list.pack(fill="both", expand=True)
             card_body = ttk.Frame(card_pane)
             card_body.pack(side="left", fill="both", expand=True)
         image = ttk.Label(card_body, text="Chargement de l’aperçu…", anchor="center")
@@ -6542,7 +6564,7 @@ class DeckPrintApp:
             "controls": controls, "panes": panes, "card_pane": card_pane,
             "list_pane": list_pane, "image": image, "gallery": gallery, "count": count,
             "previous_edition": previous_edition, "next_edition": next_edition,
-            "copy_list": copy_list, "copy_thumb_tickets": {}, "active_copy": 0,
+            "apply_all": apply_all, "copy_list": copy_list, "copy_thumb_tickets": {}, "active_copy": 0,
             "thumb_tickets": {}, "thumb_failed": set(), "hover_cache": OrderedDict(),
             "hover_index": None,
             "footer": footer, "footer_start": footer_start, "footer_end": footer_end,
