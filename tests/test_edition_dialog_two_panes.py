@@ -444,6 +444,33 @@ def test_every_size_keeps_the_card_the_list_and_the_footer_visible(
         finish_dialog(state, "Annuler")
 
 
+def test_apply_all_stages_active_edition_and_allows_cancel(tmp_path: Path) -> None:
+    """Only the current card changes, and only after confirming the dialog."""
+    deck = LocalDeck(tmp_path, 3)
+    with deck.visible(tmp_path) as app:
+        for confirm in (False, True):
+            state = deck.open_dialog(app)
+            copies = copy_list_of(state)
+            app.root.update()
+            x, y = row_point(copies, 2)
+            copies.canvas.event_generate("<Button-1>", x=x, y=y)
+            gallery_of(state).choose(1)
+            button = cast(ttk.Button, state["apply_all"])
+            assert button.winfo_viewable()
+            button.invoke()
+            assert state["active_copy"] == 2
+            assert [row.candidate for row in copies.rows] == [1, 1, 1]
+            assert [row["selected_id"] for row in popup_rows(state)] == ["two"] * 3
+            finish_dialog(state, "Appliquer" if confirm else "Annuler")
+            assert deck.item["copy_printing_ids"] == ["two" if confirm else "front"] * 3
+
+
+def test_single_copy_needs_no_apply_all_button(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        assert deck.open_dialog(app)["apply_all"] is None
+
+
 def test_copy_list_edits_one_copy_at_a_time(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 3)
     deck.cards[0].update(set="dom")
