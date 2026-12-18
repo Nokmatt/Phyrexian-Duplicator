@@ -1283,7 +1283,7 @@ class DeckPrintApp:
         for event in ("<Down>", "<F4>", "<space>", "<Return>"):
             self.root.bind_class("DeckPreviewRow", event, self._hide_list_zoom)
         self.notebook.bind("<<NotebookTabChanged>>", self._hide_list_zoom, add="+")
-        self.root.after(100, self._poll_events)
+        self.poll_job = self.root.after(100, self._poll_events)
         if session_path is not None and session_path.is_file():
             # Let the main window appear first, so the prompt opens above it.
             self.root.after(150, self._offer_session_resume, session_path)
@@ -8089,6 +8089,10 @@ class DeckPrintApp:
         self._set_progress(percent, f"Export · {message}")
 
     def _poll_events(self):
+        # Manual polls must not start a second timer alongside the scheduled one.
+        if self.poll_job is not None:
+            self.root.after_cancel(self.poll_job)
+            self.poll_job = None
         processed = 0
         pending_logs = []
         deadline = time.perf_counter() + UI_EVENT_BUDGET_MS / 1000
@@ -8282,7 +8286,8 @@ class DeckPrintApp:
                 self._append_log("\n".join(pending_logs))
             self._refresh_progress_clock()
             delay = 10 if not self.events.empty() else 100
-            self.root.after(delay, self._poll_events)
+            if not self.closed:
+                self.poll_job = self.root.after(delay, self._poll_events)
 
     def _append_log(self, text: str):
         self.log.configure(state="normal")
@@ -8411,6 +8416,9 @@ class DeckPrintApp:
         if self.preparation_cancel is not None:
             self.preparation_cancel.set()
         self.closed = True
+        if self.poll_job is not None:
+            self.root.after_cancel(self.poll_job)
+            self.poll_job = None
         self._hide_action_hint()
         if self.toolbar_layout_job is not None:
             self.root.after_cancel(self.toolbar_layout_job)

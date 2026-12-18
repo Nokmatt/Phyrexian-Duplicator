@@ -491,7 +491,10 @@ def test_hover_zoom_uses_both_faces_and_hides_on_menu_scroll_and_disable(
 ) -> None:
     cards = _virtual_items(20)
     first = cards[0]
+    # The test needs free space after the title even with large Windows fonts.
+    first["name"] = "Fog"
     printing = cast(Item, first["selected"])
+    printing["name"] = first["name"]
     printing.pop("image_uris")
     faces: list[Item] = []
     for color in ("red", "blue"):
