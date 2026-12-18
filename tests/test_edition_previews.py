@@ -155,6 +155,27 @@ def photo_size(value: object) -> tuple[int, int]:
     return photo.width(), photo.height()
 
 
+@pytest.mark.parametrize("quantity", [1, 2])
+def test_face_control_follows_physical_sides(tmp_path: Path, quantity: int) -> None:
+    """A saved split card has two panel URLs but only one printable image."""
+    deck = LocalDeck(tmp_path, quantity)
+    deck.cards[0].update(
+        compositeCard={"compositeType": "Split"},
+        card_faces=deck.cards[1]["card_faces"],
+    )
+    deck.item["face_mode"] = "face2"
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        selector = cast(ttk.Combobox, state["face_choice"])
+        app.root.update()
+        assert deck.item["face_mode"] == "both"
+        assert not selector.winfo_ismapped()
+        choose_edition(app, 0, 1)
+        wait_for(app.root, lambda: bool(selector.winfo_ismapped()))
+        choose_edition(app, 0, 0)
+        wait_for(app.root, lambda: not selector.winfo_ismapped())
+
+
 def test_edit_dialog_uses_main_windows_monitor(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     monitor = (-1400, 60, -200, 920)

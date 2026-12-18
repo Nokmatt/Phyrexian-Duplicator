@@ -1045,7 +1045,7 @@ class PreviewJobs:
 
 def print_face_indexes(card: dict, face_mode: str) -> tuple[int, ...]:
     count = len(list(generator.image_candidates(card)))
-    if face_mode in {"face1", "face2"}:
+    if face_mode in {"face1", "face2"} and not generator.shares_printed_side(card):
         return (0 if face_mode == "face1" else 1,) if count == 2 else ()
     return tuple(range(count))
 
@@ -5021,6 +5021,8 @@ class DeckPrintApp:
                     continue
                 index = self.preview_item_indexes[key] = len(self.preview_item_indexes)
                 item["grid_index"] = index
+                if generator.shares_printed_side(item.get("selected") or {}):
+                    item["face_mode"] = "both"
                 item.setdefault("face_mode", "both")
                 item["copy_printing_ids"] = copy_printing_ids(
                     item.get("copy_printing_ids", []),
@@ -6865,7 +6867,7 @@ class DeckPrintApp:
                                            card: dict | None, *, low_resolution=False):
         if not card or self.preparation_loading:
             return
-        has_two_faces = (
+        has_two_faces = not generator.shares_printed_side(card) and (
             len(card.get("card_faces") or []) > 1
             or len(list(generator.image_candidates(card))) == 2
         )

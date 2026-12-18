@@ -110,6 +110,52 @@ def _gatherer_composite_card() -> dict[str, object]:
     }
 
 
+def test_single_surface_composites_in_picker_and_pdf(tmp_path: Path) -> None:
+    """An old save can contain a synthetic reverse and a stale back-only choice."""
+    import gui
+
+    preview = cast(
+        Callable[[object], tuple[str, ...]], dynamic_attribute(gui, "card_face_uris")
+    )
+    indexes = cast(
+        Callable[[object, str], tuple[int, ...]],
+        dynamic_attribute(gui, "print_face_indexes"),
+    )
+    for kind in ("Split", "Adventure", "Flip", "Aftermath", "Room"):
+        raw = _gatherer_composite_card()
+        cast(dict[str, object], raw["compositeCard"])["compositeType"] = kind
+        card = normalise_gatherer_card(raw)
+        assert "card_faces" not in card
+        card["card_faces"] = normalise_gatherer_card(_gatherer_composite_card())[
+            "card_faces"
+        ]
+        assert len(preview(card)) == 1
+        assert indexes(card, "face2") == (0,)
+        assert [uris["png"] for uris in image_candidates(card)] == [
+            "https://images.example/front.png"
+        ]
+        assert "card_faces" not in normalise_gatherer_card(card)
+
+    with patch.object(gatherer, "download_image", return_value=None) as download:
+        paths, error = download_card_with_selection(
+            card, tmp_path, requests.Session(), None, None, "face2"
+        )
+    assert not error and len(paths) == 1
+    assert download.call_count == 1
+    assert download.call_args.args[0] == "https://images.example/front.png"
+
+
+def test_split_layout_keeps_the_shared_scryfall_original() -> None:
+    """A pair of rules panels must not displace a shared high-resolution image."""
+    front = {"png": "https://images.example/original.png"}
+    card = {
+        "layout": "split",
+        "image_uris": front,
+        "card_faces": [{"name": "Left"}, {"name": "Right"}],
+    }
+    assert list(image_candidates(card)) == [front]
+
+
 def test_gatherer_composite_is_normalized_to_two_generic_image_faces() -> None:
     """Les deux images de compositeCard sont exposées comme card_faces."""
     normalized = normalise_gatherer_card(_gatherer_composite_card())

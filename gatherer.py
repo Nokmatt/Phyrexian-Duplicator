@@ -43,6 +43,8 @@ from reportlab.lib.utils import _digester as _rl_digester
 from reportlab.pdfbase import pdfdoc
 from reportlab.pdfgen import canvas
 
+from src.app.core.print_surfaces import shares_printed_side
+
 BASE = "https://gatherer.wizards.com"
 STATIC = "https://gatherer-static.wizards.com"
 HEADERS = {"User-Agent": "MTGDeckPrint/1.0 (local deck PDF generator)", "Accept": "text/html,application/json"}
@@ -490,6 +492,10 @@ def _normalise_card(card: dict) -> dict:
     image_uris = face_image_uris(card)
     faces = card.get("card_faces")
     composite = card.get("compositeCard")
+    # Old cache records may already contain a fabricated reverse.
+    if shares_printed_side(card):
+        card.pop("card_faces", None)
+        composite = None
     # Gatherer stores the reverse face in compositeCard instead of Scryfall's
     # card_faces array. Normalize that shape once so preview and PDF use the
     # same generic multiface path for both providers.
@@ -1031,6 +1037,14 @@ def is_localized_placeholder(card: dict) -> bool:
 
 def image_candidates(card: dict):
     faces = card.get("card_faces") or []
+    # Saved decks can bypass Gatherer normalization.
+    if shares_printed_side(card):
+        front = card.get("image_uris")
+        if not front and isinstance(faces, list) and faces and isinstance(faces[0], dict):
+            front = faces[0].get("image_uris")
+        if front:
+            yield front
+        return
     face_uris = [
         face["image_uris"]
         for face in faces
@@ -1807,6 +1821,9 @@ def download_card(card, image_dir: Path, session: requests.Session,
         return [], "Aucun visuel imprimable pour cette édition."
     files, errors = [], []
     available_faces = list(image_candidates(card))
+    if shares_printed_side(card):
+        # A previous release allowed selecting a nonexistent back.
+        face_selection = "both"
     if face_selection in {"face1", "face2"} and len(available_faces) < 2:
         return [], f"{face_selection.title()} demandée mais cette impression ne possède pas deux faces avec image."
     selected_faces = {
