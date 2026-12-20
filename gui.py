@@ -823,6 +823,31 @@ def card_face_uris(card: dict) -> tuple[str, ...]:
     return tuple(uri for face in range(face_count) if (uri := preview_uri(card, face)))
 
 
+def mixed_face_printing(front: dict, back: dict) -> dict:
+    """Combine two printings of the same double-faced card without altering either image."""
+    if (generator.shares_printed_side(front) or generator.shares_printed_side(back)
+            or len(card_face_uris(front)) != 2 or len(card_face_uris(back)) != 2):
+        raise ValueError("Les deux éditions doivent avoir deux faces imprimables.")
+    first = list(generator.image_candidates(front))[0]
+    second = list(generator.image_candidates(back))[1]
+    result = dict(front)
+    result.pop("image_uris", None)
+    result.pop("image_format", None)
+    result.pop("image_formats_by_face", None)
+    result["card_faces"] = [
+        {"image_uris": dict(first)}, {"image_uris": dict(second)},
+    ]
+    result["image_formats_by_face"] = {
+        "0": (front.get("image_formats_by_face") or {}).get("0", front.get("image_format")),
+        "1": (back.get("image_formats_by_face") or {}).get("1", back.get("image_format")),
+    }
+    source_ids = (str(front.get("id", "")), str(back.get("id", "")))
+    result["mixed_face_source_ids"] = list(source_ids)
+    result["id"] = "mixed-" + hashlib.sha256("\0".join(source_ids).encode()).hexdigest()
+    result["set_name"] = f"{front.get('set_name', 'Face 1')} / {back.get('set_name', 'Face 2')}"
+    return result
+
+
 def faces_bounds(bounds: tuple[int, int], face_count: int) -> tuple[int, int]:
     """Widen a one-card box so ``face_count`` faces fit side by side at the same height."""
     width, height = bounds
@@ -3461,10 +3486,11 @@ class DeckPrintApp:
         dialog.grab_set()
         list_input.focus_set()
 
-    def _choose_custom_image(self, parent):
+    def _choose_custom_image(self, parent, face_label=""):
         path = filedialog.askopenfilename(
             parent=parent,
-            title="Image conseillée : 750 × 1050 px minimum (300 DPI), format 63,5 × 88,9 mm",
+            title=(f"{face_label} · " if face_label else "")
+                  + "Image conseillée : 750 × 1050 px minimum (300 DPI), format 63,5 × 88,9 mm",
             filetypes=[("Images PNG et JPEG", "*.png *.jpg *.jpeg")],
         )
         if not path:
@@ -3490,13 +3516,22 @@ class DeckPrintApp:
             messagebox.showerror("Image invalide", str(exc), parent=parent)
             return None
 
-    def _custom_printing(self, name, image, language="fr"):
+    def _custom_printing(self, name, image, language="fr", back_image=None):
         uri, dpi = image
-        return {"id": "custom-" + hashlib.sha256(uri.encode()).hexdigest(),
+        card = {"id": "custom-" + hashlib.sha256(
+                    (uri + (back_image[0] if back_image else "")).encode()).hexdigest(),
                 "name": name, "lang": language, "set": "CUSTOM",
                 "set_name": "Personnalisée", "collector_number": "—",
                 "image_uris": {"png": uri}, "image_status": "highres_scan",
-                "source": "Personnalisée"}, dpi
+                "source": "Personnalisée"}
+        if back_image:
+            card.pop("image_uris")
+            card["card_faces"] = [
+                {"image_uris": {"png": uri}},
+                {"image_uris": {"png": back_image[0]}},
+            ]
+            dpi = min(dpi, back_image[1])
+        return card, dpi
 
     def _add_custom_card(self, parent):
         if self.preparation_loading or self.adding_cards or self.process is not None:
@@ -3513,8 +3548,11 @@ class DeckPrintApp:
         quantity = tk.StringVar(master=dialog, value="1")
         type_name = tk.StringVar(master=dialog)
         image_label = tk.StringVar(master=dialog, value="Aucun visuel choisi")
+        back_label = tk.StringVar(master=dialog, value="Aucun visuel choisi")
+        double_faced = tk.BooleanVar(master=dialog, value=False)
         error = tk.StringVar(master=dialog)
         chosen_image = []
+        chosen_back = []
         types = {
             "Créature": "Creature", "Planeswalker": "Planeswalker", "Bataille": "Battle",
             "Éphémère": "Instant", "Rituel": "Sorcery", "Artefact": "Artifact",
@@ -3533,7 +3571,7 @@ class DeckPrintApp:
         ttk.Label(form, text="Visuel *").grid(row=3, column=0, sticky="w", pady=4)
 
         def pick_image():
-            selected = self._choose_custom_image(dialog)
+            selected = self._choose_custom_image(dialog, "Face 1")
             if selected:
                 chosen_image[:] = [selected]
                 image_label.set(f"Visuel sélectionné · {selected[1]:.0f} DPI")
@@ -3544,8 +3582,30 @@ class DeckPrintApp:
         ttk.Label(image_row, textvariable=image_label).pack(side="left", padx=8)
         ttk.Label(form, text="750 × 1 050 px minimum · 300 DPI · format vertical",
                   style="Muted.TLabel").grid(row=4, column=1, sticky="w")
+        ttk.Checkbutton(form, text="Carte à deux faces", variable=double_faced).grid(
+            row=5, column=1, sticky="w", pady=(6, 0))
+        back_row = ttk.Frame(form)
+        back_row.grid(row=6, column=1, sticky="w", pady=4)
+
+        def pick_back():
+            selected = self._choose_custom_image(dialog, "Face 2")
+            if selected:
+                chosen_back[:] = [selected]
+                back_label.set(f"Face 2 · {selected[1]:.0f} DPI")
+
+        ttk.Button(back_row, text="Choisir la face 2", command=pick_back).pack(side="left")
+        ttk.Label(back_row, textvariable=back_label).pack(side="left", padx=8)
+
+        def toggle_back(*_args):
+            if double_faced.get():
+                back_row.grid()
+            else:
+                back_row.grid_remove()
+
+        double_faced.trace_add("write", toggle_back)
+        toggle_back()
         ttk.Label(form, textvariable=error, foreground=self.ui_colors["error"]).grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         def close():
             dialog.destroy()
@@ -3557,18 +3617,22 @@ class DeckPrintApp:
                 count = int(quantity.get())
             except ValueError:
                 count = 0
-            if not name.get().strip() or type_name.get() not in types or count < 1 or not chosen_image:
-                error.set("Renseigne le nom, le type, une quantité positive et le visuel.")
+            if (not name.get().strip() or type_name.get() not in types or count < 1
+                    or not chosen_image or (double_faced.get() and not chosen_back)):
+                error.set("Renseigne le nom, le type, la quantité et chaque visuel requis.")
                 return
             image = chosen_image[0]
-            card, dpi = self._custom_printing(name.get().strip(), image)
+            back_image = chosen_back[0] if double_faced.get() else None
+            card, dpi = self._custom_printing(name.get().strip(), image, back_image=back_image)
             card["type_line"] = types[type_name.get()]
             index = len(self.rows)
             row = {"input_name": name.get().strip(), "quantity": count, "board": "mainboard", "line": 0}
             item = {"kind": "card", "index": index, "name": name.get().strip(), "quantity": count,
                     "board": "mainboard", "candidates": [card], "selected": card, "warning": "",
                     "candidate_dpis": {0: dpi}}
-            self.image_dpis[image[0]] = dpi
+            self.image_dpis[image[0]] = image[1]
+            if back_image:
+                self.image_dpis[back_image[0]] = back_image[1]
             self.rows.append(row)
             self.card_items.append(item)
             self.quality_enabled = True
@@ -3586,7 +3650,7 @@ class DeckPrintApp:
             close()
 
         actions = ttk.Frame(form)
-        actions.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        actions.grid(row=8, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(actions, text="Annuler", command=close).pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Ajouter", style="Accent.TButton", command=submit).pack(side="left")
         dialog.protocol("WM_DELETE_WINDOW", close)
@@ -3600,13 +3664,27 @@ class DeckPrintApp:
         state = self.copy_popup_state
         if state is None:
             return
-        image = self._choose_custom_image(state["window"])
-        if image is None:
-            return
         item = state["item"]
         current = state["rows"][state["active_copy"]]["choice"].current()
+        source = item["candidates"][current] if current >= 0 else {}
+        two_faces = len(card_face_uris(source)) == 2 and not generator.shares_printed_side(source)
+        back_image = None
+        if two_faces and messagebox.askyesno(
+            "Visuel personnalisé", "Ajouter deux images, une pour chaque face ?",
+            parent=state["window"],
+        ):
+            image = self._choose_custom_image(state["window"], "Face 1")
+            if image is None:
+                return
+            back_image = self._choose_custom_image(state["window"], "Face 2")
+            if back_image is None:
+                return
+        else:
+            image = self._choose_custom_image(state["window"])
+        if image is None:
+            return
         language = item["candidates"][current].get("lang", "fr") if current >= 0 else "fr"
-        card, dpi = self._custom_printing(item["name"], image, language)
+        card, dpi = self._custom_printing(item["name"], image, language, back_image)
         index = next((i for i, existing in enumerate(item["candidates"])
                       if existing.get("id") == card["id"]), -1)
         added = index < 0
@@ -3615,12 +3693,15 @@ class DeckPrintApp:
             item["candidates"].append(card)
         old_dpi = item.setdefault("candidate_dpis", {}).get(index)
         old_image_dpi = self.image_dpis.get(image[0])
+        old_back_dpi = self.image_dpis.get(back_image[0]) if back_image else None
         old_extension = state["extension"].get()
         row = state["rows"][state["active_copy"]]
         old_selected = row.get("selected_id")
         try:
             item["candidate_dpis"][index] = dpi
-            self.image_dpis[image[0]] = dpi
+            self.image_dpis[image[0]] = image[1]
+            if back_image:
+                self.image_dpis[back_image[0]] = back_image[1]
             state["extension"].set("Toutes les extensions")
             self._refresh_copy_popup_candidates(item)
             self._select_copy_edition(state["active_copy"], index)
@@ -3635,6 +3716,11 @@ class DeckPrintApp:
                 self.image_dpis.pop(image[0], None)
             else:
                 self.image_dpis[image[0]] = old_image_dpi
+            if back_image:
+                if old_back_dpi is None:
+                    self.image_dpis.pop(back_image[0], None)
+                else:
+                    self.image_dpis[back_image[0]] = old_back_dpi
             state["extension"].set(old_extension)
             row["choice"].current(current)
             row["selected_id"] = old_selected
@@ -5881,9 +5967,16 @@ class DeckPrintApp:
         if not 0 <= index < len(state["item"]["candidates"]):
             return
         self._end_copy_hover(state)
+        selected_row = rows[state["active_copy"]]
+        back_id = selected_row.get("back_id")
+        back_explicit = selected_row.get("back_explicit", False)
         for position, row in enumerate(rows):
             if row["choice"].current() != index:
                 self._select_copy_edition(position, index)
+            row["back_id"] = back_id
+            row["back_explicit"] = back_explicit
+            row.pop("render_key", None)
+        self._queue_copy_popup_preview(state["active_copy"])
         self._refresh_copy_popup_details(state["item"])
 
     def _step_copy_popup_edition(self, row_index: int, delta: int) -> None:
@@ -5934,6 +6027,8 @@ class DeckPrintApp:
         active = row_index == state["active_copy"]
         if row.get("selected_id") != printing_id:
             row["selected_id"] = printing_id
+            if not row.get("back_explicit"):
+                row["back_id"] = printing_id
             row.pop("render_key", None)
             if state["copy_list"] is not None:
                 state["copy_list"].set_row(row_index, self._copy_row(state, row_index))
@@ -5945,8 +6040,20 @@ class DeckPrintApp:
                 state["gallery"].select(index)
                 self._update_copy_edition_arrows()
                 self._refresh_copy_popup_details(state["item"])
+        if active:
+            self._sync_back_edition_choice(state)
         if not active:
             return
+        back_id = row.get("back_id")
+        if back_id and back_id != printing_id:
+            back = next((candidate for candidate in cards
+                         if str(candidate.get("id")) == back_id), None)
+            if back is not None and len(card_face_uris(card)) == 2:
+                try:
+                    card = mixed_face_printing(card, back)
+                    printing_id = card["id"]
+                except ValueError:
+                    pass
         label = state["image"]
         uris = card_face_uris(card)
         bounds = self._copy_image_bounds(state)
@@ -6081,8 +6188,42 @@ class DeckPrintApp:
             previous.pop("render_key", None)
         state["active_copy"] = copy_index
         state["gallery"].select(state["rows"][copy_index]["choice"].current())
+        self._sync_back_edition_choice(state)
         self._update_copy_edition_arrows()
         self._queue_copy_popup_preview(copy_index)
+
+    def _sync_back_edition_choice(self, state: dict) -> None:
+        """Show the back-printing choice of the active exemplar."""
+        row = state["rows"][state["active_copy"]]
+        index = row["choice"].current()
+        cards = state["item"]["candidates"]
+        front = cards[index] if 0 <= index < len(cards) else {}
+        picker = state["back_choice"]
+        if len(card_face_uris(front)) != 2 or generator.shares_printed_side(front):
+            picker.pack_forget()
+            return
+        if not picker.winfo_manager():
+            picker.pack(side="left", padx=(8, 0))
+        back_id = row.get("back_id") or str(front.get("id", ""))
+        ids = state["back_ids"]
+        if not ids:
+            picker.pack_forget()
+            return
+        fallback = ids.index(str(front["id"])) if str(front.get("id")) in ids else 0
+        picker.current(ids.index(back_id) if back_id in ids else fallback)
+
+    def _back_edition_changed(self, _event=None) -> None:
+        state = self.copy_popup_state
+        if state is None:
+            return
+        index = state["back_choice"].current()
+        if index < 0:
+            return
+        row = state["rows"][state["active_copy"]]
+        row["back_id"] = state["back_ids"][index]
+        row["back_explicit"] = True
+        row.pop("render_key", None)
+        self._queue_copy_popup_preview(state["active_copy"])
 
     def _copy_row(self, state: dict, row_index: int) -> CopyRow:
         """The printing chosen for one copy, as the list of copies shows it."""
@@ -6092,7 +6233,17 @@ class DeckPrintApp:
         dpi = "DPI …"
         if 0 <= index < len(cards):
             mode = ("both", "face1", "face2")[state["face_choice"].current()]
-            uris = [preview_uri(cards[index], face) for face in print_face_indexes(cards[index], mode)]
+            card = cards[index]
+            back_id = state["rows"][row_index].get("back_id")
+            if back_id and back_id != str(card.get("id")):
+                back = next((candidate for candidate in cards
+                             if str(candidate.get("id")) == back_id), None)
+                if back is not None and len(card_face_uris(card)) == 2:
+                    try:
+                        card = mixed_face_printing(card, back)
+                    except ValueError:
+                        pass
+            uris = [preview_uri(card, face) for face in print_face_indexes(card, mode)]
             scores = [self.image_dpis.get(uri) for uri in uris]
             if (index in state["item"].get("candidate_dpi_errors", set())
                     or any(uri in self.image_dpis and self.image_dpis[uri] is None for uri in uris)):
@@ -6489,6 +6640,18 @@ class DeckPrintApp:
         modes = ("both", "face1", "face2")
         mode = item.get("face_mode", "both")
         face_choice.current(modes.index(mode) if mode in modes else 0)
+        back_choices = [card for card in candidates
+                        if len(card_face_uris(card)) == 2
+                        and not generator.shares_printed_side(card)
+                        and not card.get("mixed_face_source_ids")]
+        back_ids = [str(card["id"]) for card in back_choices]
+        back_choice = ttk.Combobox(
+            details, state="readonly", width=42,
+            values=[f"Face 2 · {card.get('set_name') or card.get('set')} "
+                    f"#{card.get('collector_number', '?')} · {str(card.get('lang', '')).upper()}"
+                    for card in back_choices],
+        )
+        back_choice.bind("<<ComboboxSelected>>", self._back_edition_changed)
         details_link = ttk.Button(
             details, text="Chercher sur Scryfall",
             command=lambda: self._search_scryfall(kind, grid_index),
@@ -6559,7 +6722,8 @@ class DeckPrintApp:
         state = {
             "window": popup, "generation": object(), "item": item,
             "kind": kind, "grid_index": grid_index, "rows": [], "single": single,
-            "extension": extension, "face_choice": face_choice, "details": details,
+            "extension": extension, "face_choice": face_choice,
+            "back_choice": back_choice, "back_ids": back_ids, "details": details,
             "details_label": details_label, "details_link": details_link,
             "controls": controls, "panes": panes, "card_pane": card_pane,
             "list_pane": list_pane, "image": image, "gallery": gallery, "count": count,
@@ -6579,13 +6743,18 @@ class DeckPrintApp:
         by_id = {str(card.get("id", "")): index for index, card in enumerate(candidates)}
         default_index = by_id.get(str((item.get("selected") or {}).get("id", "")), 0)
         for copy_index in range(quantity):
-            selected_index = by_id.get(ids[copy_index], default_index)
+            saved = candidates[by_id[ids[copy_index]]] if ids[copy_index] in by_id else {}
+            sources = saved.get("mixed_face_source_ids") or []
+            selected_index = by_id.get(sources[0] if sources else ids[copy_index], default_index)
             state["rows"].append({
                 "choice": CopyChoice(
                     lambda: self._extension_indices(item, extension), selected_index
                 ),
                 "preview": image,
                 "selected_id": str(candidates[selected_index].get("id", "")),
+                "back_id": sources[1] if len(sources) == 2 else
+                           str(candidates[selected_index].get("id", "")),
+                "back_explicit": bool(sources),
                 "photo": None,
             })
         if copy_list is not None:
@@ -6664,6 +6833,30 @@ class DeckPrintApp:
             self.copy_popup_ratios[state["single"]] = state["sash_ratio"]
         item = state["item"]
         if apply:
+            candidates = item["candidates"]
+            by_id = {str(card.get("id")): card for card in candidates}
+            for row in state["rows"]:
+                front_id = str(row["selected_id"])
+                back_id = row.get("back_id")
+                if back_id and back_id != front_id:
+                    front, back = by_id.get(front_id), by_id.get(back_id)
+                    if front is None or back is None:
+                        messagebox.showerror(
+                            "Face introuvable", "Une édition de face n’est plus disponible.",
+                            parent=popup,
+                        )
+                        self.copy_popup_state = state
+                        return False
+                    try:
+                        mixed = mixed_face_printing(front, back)
+                    except ValueError as exc:
+                        messagebox.showerror("Faces incompatibles", str(exc), parent=popup)
+                        self.copy_popup_state = state
+                        return False
+                    if mixed["id"] not in by_id:
+                        candidates.append(mixed)
+                        by_id[mixed["id"]] = mixed
+                    row["selected_id"] = mixed["id"]
             item["face_mode"] = ("both", "face1", "face2")[state["face_choice"].current()]
             if (choice := item.get("face_mode_widget")) is not None:
                 choice.current(state["face_choice"].current())
@@ -6742,6 +6935,16 @@ class DeckPrintApp:
             return
         self._populate_extensions(state["extension"], (item,))
         candidates = item["candidates"]
+        back_choices = [card for card in candidates
+                        if len(card_face_uris(card)) == 2
+                        and not generator.shares_printed_side(card)
+                        and not card.get("mixed_face_source_ids")]
+        state["back_ids"] = [str(card["id"]) for card in back_choices]
+        state["back_choice"].configure(values=[
+            f"Face 2 · {card.get('set_name') or card.get('set')} "
+            f"#{card.get('collector_number', '?')} · {str(card.get('lang', '')).upper()}"
+            for card in back_choices
+        ])
         by_id = {str(card.get("id", "")): index for index, card in enumerate(candidates)}
         for row in state["rows"]:
             selected_index = by_id.get(row.get("selected_id", ""))
@@ -6764,6 +6967,7 @@ class DeckPrintApp:
             for index in range(len(state["rows"])):
                 state["copy_list"].set_row(index, self._copy_row(state, index))
         self._refresh_copy_popup_details(item)
+        self._sync_back_edition_choice(state)
 
     def _show_copy_popup_preview(
         self,
