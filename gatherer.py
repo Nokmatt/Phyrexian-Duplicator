@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -248,6 +249,33 @@ def resolve_token_refs(refs: list[dict], lookup: Callable[[str], dict | None]) -
     return [*identified.values(), *by_unresolved_name.values()]
 
 
+def _unwrap_front_alias(name: str, lines: list[str], number: int,
+                        sections: dict[str, str]) -> tuple[str, int]:
+    """Accept 'front // back ou front' only when the repeated name agrees."""
+    front, separator, back = name.partition("//")
+    if not separator or not front.strip():
+        return name, number
+
+    # A copied description may wrap once on each side of "ou". Never join
+    # unrelated rows on the strength of a line break or a shared prefix alone.
+    expected = norm(front)
+    for end in range(number, min(number + 2, len(lines)) + 1):
+        if end > number:
+            continuation = lines[end - 1]
+            if (not continuation or continuation.startswith("#")
+                    or "//" in continuation or norm(continuation) in sections
+                    or re.match(r"^(?:\d+\s*x?\s+|commander\s*:)", continuation, re.I)):
+                break
+            if end == number + 1 and not re.search(r"\bou\b", back + " " + continuation, re.I):
+                break
+            back += " " + continuation
+        parts = re.split(r"\s+ou\s+", back, maxsplit=1, flags=re.I)
+        if len(parts) == 2 and parts[0].strip() and expected and norm(parts[1]) == expected:
+            _validate_deck_entry(name, number)
+            return front.strip(), end
+    return name, number
+
+
 def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
     rows, section = [], "mainboard"
     section_headers = {
@@ -262,9 +290,14 @@ def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
         "token": "tokens",
         "tokens": "tokens",
     }
-    for n, raw in enumerate(text.lstrip("\ufeff").splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
+    # Keep visible accents, but remove invisible clipboard formatting before
+    # comparing names and computing the keys used by both providers.
+    invisible = str.maketrans("", "", "\ufeff\u200b\u2060\u00ad")
+    cleaned = unicodedata.normalize("NFC", text.translate(invisible))
+    lines = [line.strip() for line in cleaned.splitlines()]
+    consumed = 0
+    for n, line in enumerate(lines, 1):
+        if n <= consumed or not line or line.startswith("#"):
             continue
 
         # Support both Moxfield-style // section markers and conventional labels.
@@ -282,6 +315,7 @@ def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
             name = commander_match.group(1).strip()
             if len(name) >= 2 and name[0] == name[-1] and name[0] in {"\"", "'"}:
                 name = name[1:-1].strip()
+            name, consumed = _unwrap_front_alias(name, lines, n, section_headers)
             name = _strip_printing_suffix(name)
             _validate_deck_entry(name, n)
             if name:
@@ -298,7 +332,8 @@ def parse_list_text(text: str, *, allow_bare_names: bool = False) -> list[dict]:
         else:
             print(f"[AVERTISSEMENT] Ligne {n} ignorée : {line}", file=sys.stderr)
             continue
-        name = _strip_printing_suffix(raw_name)
+        name, consumed = _unwrap_front_alias(raw_name, lines, n, section_headers)
+        name = _strip_printing_suffix(name)
         _validate_deck_entry(name, n)
         rows.append({"quantity": quantity, "input_name": name, "line": n, "board": section})
     return rows
