@@ -42,6 +42,98 @@ def visible_widgets(widget: tk.Misc) -> Iterator[tk.Misc]:
         yield from visible_widgets(child)
 
 
+WRAPPED_DECK = (
+    "Sephiroth, Fabled SOLDIER // Sephiroth\n"
+    "One-Winged Angel ou Sephiroth\n"
+    "Fabled SOLDIER \n"
+    "Trône de la Capitaine sinistre\n"
+    "Boggart au bâton vipérin"
+)
+
+
+def test_pasted_wrapped_alias_is_one_card_and_preserves_line_numbers() -> None:
+    """Le texte copié tel quel représente trois cartes, sans quantité explicite."""
+    rows = parse_list_text(WRAPPED_DECK, allow_bare_names=True)
+    assert [(row["input_name"], row["quantity"], row["line"]) for row in rows] == [
+        ("Sephiroth, Fabled SOLDIER", 1, 1),
+        ("Trône de la Capitaine sinistre", 1, 4),
+        ("Boggart au bâton vipérin", 1, 5),
+    ]
+
+
+def test_wrapped_alias_keeps_quantity_section_and_explicit_repeats() -> None:
+    """Une autre carte peut avoir la même présentation et de vrais doublons."""
+    rows = parse_list_text(
+        "//Commander\r\n2x Nicol Bolas, the Ravager // Nicol Bolas\r\n"
+        "the Arisen OU Nicol Bolas\r\nthe Ravager\r\n"
+        "//Deck\r\nIsland\r\nIsland",
+        allow_bare_names=True,
+    )
+    assert [(row["input_name"], row["quantity"], row["board"]) for row in rows] == [
+        ("Nicol Bolas, the Ravager", 2, "commander"),
+        ("Island", 1, "mainboard"),
+        ("Island", 1, "mainboard"),
+    ]
+
+
+def test_paste_keeps_distinct_cards_and_normalizes_clipboard_unicode() -> None:
+    """Deux faces complètes n'absorbent ni la ligne suivante ni une section."""
+    rows = parse_list_text(
+        "Fire // Ice\nWear // Tear\nPile ou Face\n//Tokens\nTreasure\n"
+        "//Deck\nBo\u200bggart au ba\u0302ton vipe\u0301rin",
+        allow_bare_names=True,
+    )
+    assert [row["input_name"] for row in rows] == [
+        "Fire // Ice", "Wear // Tear", "Pile ou Face", "Treasure",
+        "Boggart au bâton vipérin",
+    ]
+    assert rows[3]["board"] == "tokens"
+
+
+def test_alias_does_not_consume_a_quantity_or_a_different_name() -> None:
+    rows = parse_list_text(
+        "Fire // Ice\n2 Mountain ou Fire\nWear // Tear ou Other\n"
+        "Commander: Nicol Bolas, the Ravager // Nicol Bolas, the Arisen "
+        "ou Nicol Bolas, the Ravager",
+        allow_bare_names=True,
+    )
+    assert [row["input_name"] for row in rows] == [
+        "Fire // Ice", "Mountain ou Fire", "Wear // Tear ou Other",
+        "Nicol Bolas, the Ravager",
+    ]
+    assert rows[-1]["board"] == "commander"
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_wrapped_alias_is_resolved_before_catalog_queries(append: bool) -> None:
+    """Les deux parcours interrogent les catalogues uniquement pour les vrais noms."""
+    names = [
+        "Sephiroth, Fabled SOLDIER", "Trône de la Capitaine sinistre",
+        "Boggart au bâton vipérin",
+    ]
+    catalog = Mock()
+    catalog.iter_printings.return_value = [
+        (name, [{"id": name, "name": name, "lang": "fr",
+                 "image_uris": {"png": "https://example.org/card.png"}}], None)
+        for name in names
+    ]
+    catalog.printings_for_language.return_value = []
+    with (
+        _hidden_app() as app,
+        patch.object(gui.generator, "GathererCatalog", return_value=catalog),
+        patch.object(gui.generator, "scryfall_printings_for_name", return_value=[]),
+    ):
+        worker = cast(Callable[..., None], dynamic_attribute(app, "_prepare_worker"))
+        worker(WRAPPED_DECK, False, False, {"fr", "en"}, append=append)
+        catalog.iter_printings.assert_called_once_with(names, cancel=None)
+        events = cast(Queue[tuple[str, object]], dynamic_attribute(app, "events"))
+        kind, payload = list(events.queue)[-1]
+        assert kind == ("cards_added" if append else "prepared")
+        cards = cast(list[Item], cast(Item, payload)["cards"])
+        assert [card["name"] for card in cards] == names
+        assert all(card["selected"] and card["candidates"] for card in cards)
+
+
 def test_append_syntax_defaults_to_one_copy_and_keeps_decklist_sections() -> None:
     rows = parse_list_text(
         '# Nouvelle liste\nSol Ring\n2x Forest (M21) 313\ncommander: "Savra"\n'
