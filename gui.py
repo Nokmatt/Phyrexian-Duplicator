@@ -48,7 +48,10 @@ from edition_gallery import (
     EditionGallery,
     GalleryEntry,
 )
-from edition_picker import EditionPicker, EditionRow, hover_preview_position, monitor_work_area
+from edition_picker import (
+    EditionPicker, EditionRow, attach_extension_typeahead,
+    hover_preview_position, monitor_work_area,
+)
 from src.app import deck_session, windows_shell
 from src.app.core.edition_gallery import (
     DIALOG_MIN_SIZE,
@@ -5202,6 +5205,7 @@ class DeckPrintApp:
         picker.current(0)
         picker.pack(side="left")
         picker.bind("<<ComboboxSelected>>", lambda _event: on_select(picker))
+        attach_extension_typeahead(picker)
         return picker
 
     @staticmethod
@@ -6602,11 +6606,6 @@ class DeckPrintApp:
         if not single:
             copies_pane = ttk.Frame(card_pane)
             copies_pane.pack(side="left", fill="y", padx=(0, 10))
-            apply_all = ttk.Button(
-                copies_pane, text="Appliquer à tous", style="Quiet.TButton",
-                command=self._apply_edition_to_all_copies,
-            )
-            apply_all.pack(side="bottom", fill="x", pady=(6, 0))
             copy_list = CopyList(
                 copies_pane, self.ui_colors,
                 on_select=self._activate_copy,
@@ -6652,6 +6651,7 @@ class DeckPrintApp:
                     for card in back_choices],
         )
         back_choice.bind("<<ComboboxSelected>>", self._back_edition_changed)
+        attach_extension_typeahead(back_choice)
         details_link = ttk.Button(
             details, text="Chercher sur Scryfall",
             command=lambda: self._search_scryfall(kind, grid_index),
@@ -6707,6 +6707,12 @@ class DeckPrintApp:
             on_visible=self._request_gallery_thumbnails,
         )
         gallery.pack(fill="both", expand=True)
+        if not single:
+            apply_all = ttk.Button(
+                list_pane, text="Appliquer à tous", style="Quiet.TButton",
+                command=self._apply_edition_to_all_copies,
+            )
+            apply_all.pack(side="bottom", before=gallery, anchor="e", pady=(6, 0))
 
         # Full-width footer: card navigation on the left, the decision on the right.
         footer = ttk.Frame(outer)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
+import time
+import unicodedata
 from collections.abc import Callable
 from contextlib import suppress
 from tkinter import font, ttk
@@ -17,6 +19,67 @@ MENU_OPACITY = 0.75
 # Card proportions (63.5 x 88.9 mm) for the opaque preview shown beside the list.
 HOVER_PREVIEW_BOUNDS = (250, 350)
 HOVER_PREVIEW_GAP = 8
+
+
+def extension_match(values: tuple[str, ...], query: str) -> int | None:
+    """Find an extension by name or code, ignoring accents and case."""
+    def normalized(value: str) -> str:
+        decomposed = unicodedata.normalize("NFKD", value).casefold()
+        return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+    needle = normalized(query)
+    if not needle:
+        return None
+    labels = [normalized(value) for value in values]
+    return next((i for i, label in enumerate(labels) if label.startswith(needle)),
+                next((i for i, label in enumerate(labels) if needle in label), None))
+
+
+def attach_extension_typeahead(picker: ttk.Combobox) -> None:
+    """Move the open native dropdown to the edition typed by the user."""
+    popdown = str(picker.tk.call("ttk::combobox::PopdownWindow", str(picker)))
+    listbox = f"{popdown}.f.l"
+    query = ""
+    last_key = 0.0
+
+    def reset(_event: tk.Event | None = None) -> None:
+        nonlocal query, last_key
+        query = ""
+        last_key = 0.0
+
+    def typed(keysym: str, char: str) -> str:
+        nonlocal query, last_key
+        if not bool(int(picker.tk.call("winfo", "ismapped", popdown))):
+            return ""
+        now = time.monotonic()
+        if now - last_key > 1.0:
+            query = ""
+        last_key = now
+        if keysym == "BackSpace":
+            query = query[:-1]
+        elif char and char.isprintable():
+            query += char
+        else:
+            return ""
+        values = tuple(str(value) for value in picker.cget("values"))
+        match = extension_match(values, query)
+        if match is None and len(query) > 1:
+            query = char
+            match = extension_match(values, query)
+        if match is not None:
+            picker.tk.call(listbox, "selection", "clear", 0, "end")
+            picker.tk.call(listbox, "selection", "set", match)
+            picker.tk.call(listbox, "activate", match)
+            picker.tk.call(listbox, "see", match)
+        return "break"
+
+    command = picker.register(typed)
+    picker.tk.call(
+        "bind", listbox, "<KeyPress>",
+        f'if {{[{command} %K %A] eq "break"}} break',
+    )
+    for sequence in ("<ButtonPress-1>", "<F4>", "<Down>", "<Up>", "<space>"):
+        picker.bind(sequence, reset, add="+")
 
 
 class EditionRow(NamedTuple):
