@@ -9,7 +9,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import cast
 from urllib.parse import unquote, urlsplit
-from urllib.request import url2pathname
 
 VERSION = 1
 _LANGUAGES: tuple[list[str], ...] = (["en"], ["fr"], ["en", "fr"])
@@ -41,7 +40,12 @@ def snapshot_item(item: Mapping[str, object]) -> dict[str, object]:
 
 
 def _local_path(uri: str) -> Path:
-    return Path(url2pathname(unquote(urlsplit(uri).path)))
+    path = unquote(urlsplit(uri).path)
+    # Path.as_uri() prefixes Windows drive letters with '/'. Remove only that
+    # prefix; other leading slashes are part of POSIX absolute paths.
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:/", path):
+        path = path[1:]
+    return Path(path)
 
 
 def _assets(value: object, directory: Path, *, writing: bool) -> object:
