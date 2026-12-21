@@ -28,10 +28,10 @@ from benchmarks.harness import Context
 from benchmarks.jsontypes import JsonObject, JsonValue
 from benchmarks.scenarios.common import add_activity, add_steps, preparation_targets
 from benchmarks.scenarios.edition import (
+    close_window,
     gallery_of,
     gallery_quiet,
     open_state,
-    press,
     thumbnails_ready,
 )
 from benchmarks.scenarios.pdf import one_export
@@ -110,7 +110,7 @@ def _edition(context: Context, handle: AppHandle) -> None:
     )
     context.add("edition.thumbnails_ms", (time.perf_counter_ns() - start) / _NS_PER_MS)
     context.add("edition.drawn_cells", len(gallery_of(state).drawn))
-    handle.pump.timed_action("annuler", lambda: press(state, "Annuler"))
+    handle.pump.timed_action("fermer", lambda: close_window(state))
     handle.background_idle("après l’édition", timeout_s=600)
 
 

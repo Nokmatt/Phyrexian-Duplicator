@@ -377,11 +377,12 @@ PREVIEW_TYPE_ICONS = {
         "tokens": (((6, 2), (14, 2), (14, 10)), ((2, 6), (10, 6), (10, 14), (2, 14), (2, 6))),
     }.items()
 }
-# First button of the type filter, shown while a type narrows the grid.
-ALL_TYPES_LABEL = "Tout afficher"
+# First button of the type filter, shown while a type narrows the grid: a funnel
+# struck by a cross, with the label as its hover hint only.
+ALL_TYPES_LABEL = "Retirer les filtres de type"
 PREVIEW_TYPE_ICONS[ALL_TYPES_LABEL] = (
-    ((1, 2), (7, 2), (7, 7), (1, 7), (1, 2)), ((9, 2), (15, 2), (15, 7), (9, 7), (9, 2)),
-    ((1, 9), (7, 9), (7, 14), (1, 14), (1, 9)), ((9, 9), (15, 9), (15, 14), (9, 14), (9, 9)),
+    ((1, 2), (13, 2), (8, 8), (8, 14), (6, 12), (6, 8), (1, 2)),
+    ((10, 9), (15, 14)), ((15, 9), (10, 14)),
 )
 
 
@@ -596,14 +597,13 @@ ACTION_ICON_STROKES = {
 
 ACTION_ICON_SIZE = 20
 SEARCH_CLEAR_ICON_SIZE = 12
-COPY_REMOVE_ICON_SIZE = 30
-# The edition window's « Retirer de l’impression » icon: a card crossed out.
+COPY_REMOVE_ICON_SIZE = 22
+# « Retirer de l’impression », on the tiles and in the edition window: a card crossed out.
 REMOVE_CARD_VIEWBOX = (166, 217)
-REMOVE_CARD_CROSS = "#9A2222"
 
 
-def draw_remove_card_icon(color: str, height: int, *, disabled: bool = False) -> Image.Image:
-    """The card outline in ``color`` and a red cross over its top-right corner."""
+def draw_remove_card_icon(color: str, cross: str, height: int) -> Image.Image:
+    """The card outline in ``color`` and a ``cross`` over its top-right corner."""
     scale = 2
     width_box, height_box = REMOVE_CARD_VIEWBOX
     image = Image.new("RGBA", (width_box * scale, height_box * scale))
@@ -612,7 +612,6 @@ def draw_remove_card_icon(color: str, height: int, *, disabled: bool = False) ->
         (4 * scale, 34.5 * scale, 129 * scale, 212.5 * scale),
         radius=12 * scale, outline=color, width=8 * scale,
     )
-    cross = color if disabled else REMOVE_CARD_CROSS
     stroke = 21 * scale
     for start, end in (((155, 130.5), (35, 10.5)), ((155, 10.5), (35, 130.5))):
         points = [(x * scale, y * scale) for x, y in (start, end)]
@@ -1421,7 +1420,7 @@ class DeckPrintApp:
         style.configure("TFrame", background=colors["background"])
         style.configure("App.TFrame", background=colors["background"])
         style.configure("Surface.TFrame", background=colors["surface"])
-        style.configure("Preview.TFrame", background=colors["surface_alt"])
+        style.configure("Preview.TFrame", background=colors["surface"])
         style.configure(
             "Card.TFrame", background=colors["surface"], relief="solid",
             borderwidth=1, bordercolor=colors["border"],
@@ -1456,7 +1455,7 @@ class DeckPrintApp:
         # The edition window's removal: as tall as the footer buttons around it.
         style.configure(
             "CopyRemove.TButton", background=colors["surface"], bordercolor=colors["border"],
-            borderwidth=1, relief="solid", padding=(10, 0),
+            borderwidth=1, relief="solid", padding=(10, 4),
         )
         style.map(
             "CopyRemove.TButton",
@@ -1510,6 +1509,11 @@ class DeckPrintApp:
         )
         style.configure(
             "SectionTitle.TLabel", background=colors["surface"],
+            foreground=colors["text"], font=("Segoe UI", 10, "bold"),
+        )
+        # The same title straight on the page, as above the settings.
+        style.configure(
+            "PageTitle.TLabel", background=colors["background"],
             foreground=colors["text"], font=("Segoe UI", 10, "bold"),
         )
         style.configure(
@@ -1614,18 +1618,18 @@ class DeckPrintApp:
             bordercolor=[("focus", colors["accent"]), ("selected", colors["accent_soft"])],
         )
         style.configure(
-            "PreviewType.TButton", background=colors["surface_alt"],
+            "PreviewType.TButton", background=colors["surface"],
             foreground=colors["muted"], borderwidth=0, relief="flat",
             padding=(7, 3), font=("Segoe UI", 8),
         )
         style.map(
             "PreviewType.TButton",
-            background=[("!disabled", colors["surface_alt"])],
+            background=[("!disabled", colors["surface"])],
             foreground=[("selected", colors["accent_pressed"]), ("!selected", colors["muted"])],
             focuscolor=[("focus", colors["accent"])],
         )
         style.configure(
-            "PreviewFilter.TLabel", background=colors["surface_alt"], foreground=colors["muted"],
+            "PreviewFilter.TLabel", background=colors["surface"], foreground=colors["muted"],
             font=("Segoe UI", 9),
         )
         self._setup_selection_indicators(style)
@@ -1866,7 +1870,9 @@ class DeckPrintApp:
         self, icon: str, color: str, size: int = ACTION_ICON_SIZE, *, disabled: bool = False,
     ) -> ImageTk.PhotoImage:
         if icon == "remove-card":
-            image = draw_remove_card_icon(color, size, disabled=disabled)
+            # The cross takes the theme's error colour; greyed with the outline.
+            cross = color if disabled else self.ui_colors["error"]
+            image = draw_remove_card_icon(color, cross, size)
             return ImageTk.PhotoImage(image, master=self.root)
         image = Image.new("RGBA", (60, 60))
         draw = ImageDraw.Draw(image)
@@ -1881,7 +1887,8 @@ class DeckPrintApp:
         icon_size: int = ACTION_ICON_SIZE,
     ) -> ttk.Button:
         foreground_key = "on_accent" if style.endswith("Accent.TButton") else (
-            "error" if style in {"Remove.TButton", "TileRemove.TButton"}
+            "error" if style == "Remove.TButton"
+            else "muted" if style == "TileRemove.TButton"
             else "text" if style == "CopyRemove.TButton" else "accent_pressed"
         )
         button = ttk.Button(
@@ -2213,7 +2220,7 @@ class DeckPrintApp:
         source_heading.columnconfigure(0, weight=1)
         # Expanded: section title. Folded: one-line summary of the next preparation.
         self.settings_title = ttk.Label(
-            source_heading, text=SETTINGS_TITLE, style="SectionTitle.TLabel"
+            source_heading, text=SETTINGS_TITLE, style="PageTitle.TLabel"
         )
         self.settings_title.grid(row=0, column=0, sticky="w")
         settings_actions = ttk.Frame(source_heading, style="App.TFrame")
@@ -2418,10 +2425,12 @@ class DeckPrintApp:
         self.preview_tag_bar.grid(row=0, column=1, sticky="ew")
         self.preview_tag_bar.bind("<Configure>", self._layout_preview_type_tags)
         self.preview_all_types = ttk.Button(
-            self.preview_tag_bar, text=ALL_TYPES_LABEL, style="PreviewType.TButton",
-            compound="left", image=self._preview_type_image_spec(ALL_TYPES_LABEL),
+            self.preview_tag_bar, style="PreviewType.TButton",
+            compound="image", image=self._preview_type_image_spec(ALL_TYPES_LABEL),
             command=self._toggle_all_preview_types,
         )
+        self.preview_all_types.action_hint_text = ALL_TYPES_LABEL
+        self.preview_all_types.bindtags(("DeckAction", *self.preview_all_types.bindtags()))
         self.preview_type_hint = ttk.Label(
             self.preview_tag_bar, text="Les filtres apparaissent après la préparation.",
             style="PreviewFilter.TLabel",
@@ -2604,7 +2613,7 @@ class DeckPrintApp:
 
         for label, button in self.preview_type_buttons.items():
             button.state(("selected",) if label in self.active_preview_types else ("!selected",))
-        # « Tout afficher » only appears, first, while a type narrows the grid.
+        # The clear-filters button only appears, first, while a type narrows the grid.
         if bool(self.active_preview_types) != bool(self.preview_all_types.winfo_manager()):
             self._layout_preview_type_tags()
         if self.preview_review_items is None:
@@ -5642,7 +5651,7 @@ class DeckPrintApp:
         plus.grid(row=0, column=action_column + 2)
         # The card image itself opens the edition window: no extra button.
         remove_button = self._icon_button(
-            actions, "remove", text="Retirer de l’impression…",
+            actions, "remove-card", text="Retirer de l’impression…",
             style="TileRemove.TButton",
             command=lambda t=tile: self._remove_tile_copies(t),
         )
@@ -6173,7 +6182,6 @@ class DeckPrintApp:
             row.pop("render_key", None)
         self._queue_copy_popup_preview(state["active_copy"])
         self._refresh_copy_popup_details(state["item"])
-        self._schedule_copy_commit(state)
 
     def _refresh_copy_edition_info(self) -> None:
         """Extension, resolution and image size of the copy shown in large."""
@@ -6218,8 +6226,8 @@ class DeckPrintApp:
                 row["back_id"] = printing_id
             row.pop("render_key", None)
             row.pop("pixel_sizes", None)
-            # A choice applies to the deck at once, without closing the window.
-            self._schedule_copy_commit(state)
+            # The choice is kept at once; the deck takes it when the window closes
+            # or moves to another card, so its downloads never delay this window.
             if state["copy_list"] is not None:
                 state["copy_list"].set_row(row_index, self._copy_row(state, row_index))
             if active:
@@ -6414,7 +6422,6 @@ class DeckPrintApp:
         row["back_explicit"] = True
         row.pop("render_key", None)
         self._queue_copy_popup_preview(state["active_copy"])
-        self._schedule_copy_commit(state)
 
     def _copy_row(self, state: dict, row_index: int) -> CopyRow:
         """The printing chosen for one copy, as the list of copies shows it."""
@@ -6934,7 +6941,6 @@ class DeckPrintApp:
         self.copy_popup_state = state
         def face_mode_chosen(_event: tk.Event) -> None:
             self._refresh_copy_popup_candidates(item)
-            self._schedule_copy_commit(state)
 
         face_choice.bind("<<ComboboxSelected>>", face_mode_chosen)
         by_id = {str(card.get("id", "")): index for index, card in enumerate(candidates)}
@@ -6963,7 +6969,7 @@ class DeckPrintApp:
         )
         state["apply_previous"].action_hint_text = "Revenir à la carte précédente"
         state["apply_previous"].pack(side="left")
-        # Larger than the other icons: a card crossed out in red.
+        # A card crossed out, in the theme's text and error colours.
         state["remove_copies"] = self._icon_button(
             footer_start, "remove-card", text="Retirer de l’impression…",
             style="CopyRemove.TButton", command=self._remove_copy_popup_copies,
@@ -7005,33 +7011,14 @@ class DeckPrintApp:
         popup.grab_set()
         self._schedule_variant_scan(kind, grid_index)
 
-    def _schedule_copy_commit(self, state: dict) -> None:
-        """Apply the window's choices once the current action has settled."""
-        if not state.get("commit_job"):
-            state["commit_job"] = self.root.after_idle(lambda: self._run_copy_commit(state))
-
-    def _run_copy_commit(self, state: dict) -> None:
-        state["commit_job"] = None
-        if self.copy_popup_state is state:
-            self._commit_copy_popup(state)
-
-    def _cancel_copy_commit(self, state: dict) -> None:
-        if job := state.get("commit_job"):
-            self.root.after_cancel(job)
-            state["commit_job"] = None
-
     def _commit_copy_popup(self, state: dict) -> bool:
-        """Apply the copies' printings and face mode to the deck; the window stays open."""
-        self._cancel_copy_commit(state)
+        """Apply the copies' printings and face mode to the deck, as the window closes."""
         # The deck refresh must not reach back into the window being applied.
         self.copy_popup_state = None
         try:
-            applied = self._apply_copy_choices(state)
+            return self._apply_copy_choices(state)
         finally:
             self.copy_popup_state = state
-        if applied:
-            self._refresh_copy_popup_candidates(state["item"])
-        return applied
 
     def _apply_copy_choices(self, state: dict) -> bool:
         item = state["item"]
@@ -7101,7 +7088,6 @@ class DeckPrintApp:
         state = self.copy_popup_state
         if state is None:
             return False
-        self._cancel_copy_commit(state)
         if apply and not self._commit_copy_popup(state):
             return False
         self._end_copy_hover(state, restore=False)

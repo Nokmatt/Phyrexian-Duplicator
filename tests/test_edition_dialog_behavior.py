@@ -2,7 +2,7 @@
 
 Seuls les adaptateurs ci-dessous connaissent la structure de la fenêtre : les
 tests décrivent ce que l’utilisateur obtient (édition retenue par exemplaire,
-filtres, faces, application immédiate), pas les widgets qui le permettent.
+filtres, faces, choix gardés sans « Appliquer »), pas les widgets qui le permettent.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ def _printing(card_id: str, **fields: object) -> Printing:
     }
 
 
-def test_a_chosen_visual_applies_at_once_and_keeps_the_window_open(
+def test_a_chosen_visual_is_kept_without_apply_and_reaches_the_deck_on_close(
     tmp_path: Path,
 ) -> None:
     deck = LocalDeck(tmp_path, 1)
@@ -104,10 +104,12 @@ def test_a_chosen_visual_applies_at_once_and_keeps_the_window_open(
         assert selected_ids(app) == ["two"]
         app.root.update()
         assert dynamic_attribute(app, "copy_popup_state") is not None
-        assert deck.item["copy_printing_ids"] == ["two"]
-        assert cast(Printing, deck.item["selected"])["id"] == "two"
+        # The deck refresh (tile, downloads, DPI) waits for the window to close,
+        # so it never queues ahead of the window's own images.
+        assert cast(Printing, deck.item["selected"])["id"] == "front"
         close(app)
         assert deck.item["copy_printing_ids"] == ["two"]
+        assert cast(Printing, deck.item["selected"])["id"] == "two"
 
 
 def test_closing_the_window_keeps_every_choice(tmp_path: Path) -> None:

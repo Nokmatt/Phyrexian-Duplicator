@@ -220,7 +220,7 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
             if isinstance(widget, ttk.Button):
                 buttons.append(widget)
             pending.extend(widget.winfo_children())
-        # Each choice applies at once: no « Appliquer » or « Annuler ».
+        # Each choice is kept at once: no « Appliquer » or « Annuler ».
         assert {button.cget("text") for button in buttons} == {
             "Carte suivante", "Carte précédente", "Passer à l’impression",
             "Retirer de l’impression…",

@@ -327,7 +327,7 @@ def test_thumbnail_downloads_the_reduced_scryfall_image(tmp_path: Path) -> None:
         close_dialog(state)
 
 
-def test_keyboard_moves_apply_at_once_and_escape_closes(tmp_path: Path) -> None:
+def test_keyboard_moves_are_kept_and_escape_closes(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
@@ -346,8 +346,6 @@ def test_keyboard_moves_apply_at_once_and_escape_closes(tmp_path: Path) -> None:
         assert row["selected_id"] == "front"
         canvas.event_generate("<Right>")
         assert row["selected_id"] == "two"
-        app.root.update()
-        assert deck.item["copy_printing_ids"] == ["two"]
         canvas.event_generate("<Escape>")
         assert dynamic_attribute(app, "copy_popup_state") is None
         assert deck.item["copy_printing_ids"] == ["two"]
@@ -450,8 +448,8 @@ def test_every_size_keeps_the_card_the_list_and_the_footer_visible(
         close_dialog(state)
 
 
-def test_apply_all_gives_every_copy_the_active_edition_at_once(tmp_path: Path) -> None:
-    """« Appliquer à tous » change les exemplaires et le deck sans fermer la fenêtre."""
+def test_apply_all_gives_every_copy_the_active_edition(tmp_path: Path) -> None:
+    """« Appliquer à tous » change les exemplaires ; le deck suit à la fermeture."""
     deck = LocalDeck(tmp_path, 3)
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
@@ -468,7 +466,6 @@ def test_apply_all_gives_every_copy_the_active_edition_at_once(tmp_path: Path) -
         assert [row.candidate for row in copies.rows] == [1, 1, 1]
         assert [row["selected_id"] for row in popup_rows(state)] == ["two"] * 3
         assert dynamic_attribute(app, "copy_popup_state") is state
-        assert deck.item["copy_printing_ids"] == ["two"] * 3
         close_dialog(state)
         assert deck.item["copy_printing_ids"] == ["two"] * 3
 
@@ -1011,6 +1008,7 @@ def test_switches_sit_beside_the_custom_visual_and_removal_is_a_large_icon(
         assert str(remove.cget("compound")) == "image"
         icon = str(remove.cget("image")[0])
         assert int(remove.tk.call("image", "height", icon)) == gui.COPY_REMOVE_ICON_SIZE
-        assert gui.COPY_REMOVE_ICON_SIZE > gui.ACTION_ICON_SIZE
+        # A little taller than the icons beside it.
+        assert 0 < gui.COPY_REMOVE_ICON_SIZE - gui.ACTION_ICON_SIZE <= 4
         assert abs(remove.winfo_height() - previous.winfo_height()) <= 2
         close_dialog(state)

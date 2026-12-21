@@ -2,8 +2,9 @@
 
 Per round: open the window from the card's tile, wait for the large image
 and the visible thumbnails, scroll the list step by step (wheel), switch the
-edition a few times, then cancel. The in-memory thumbnail cache is emptied
-before each round; the images stay on disk after the first round.
+edition a few times, then close it with its cross (which keeps the choice).
+The in-memory thumbnail cache is emptied before each round; the images stay
+on disk after the first round.
 """
 
 from __future__ import annotations
@@ -60,15 +61,10 @@ def gallery_quiet(state: State) -> bool:
     return getattr(gallery_of(state), "_paint_job", None) is None
 
 
-def press(state: State, label: str) -> None:
-    pending: list[tk.Misc] = [cast(tk.Toplevel, state["window"])]
-    while pending:
-        widget = pending.pop()
-        if isinstance(widget, ttk.Button) and widget.cget("text") == label:
-            widget.invoke()
-            return
-        pending.extend(widget.winfo_children())
-    raise LookupError(f"Bouton absent : {label}")
+def close_window(state: State) -> None:
+    """Close the window as its cross does: the choices are kept."""
+    window = cast(tk.Toplevel, state["window"])
+    window.tk.call(window.protocol("WM_DELETE_WINDOW"))
 
 
 def _timed_wait(
@@ -145,7 +141,7 @@ def _one_round(context: Context, handle: AppHandle, item: Item, steps: int) -> N
         )
         context.add("switch.ui_ms", sync + busy)
 
-    close_ms = handle.pump.timed_action("annuler", lambda: press(state, "Annuler"))
+    close_ms = handle.pump.timed_action("fermer", lambda: close_window(state))
     _closed, busy = _timed_wait(handle, lambda: _state(handle) is None, "fermeture")
     context.add("close.ui_ms", close_ms + busy)
     handle.background_idle("après fermeture")

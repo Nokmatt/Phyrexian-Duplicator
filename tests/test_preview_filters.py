@@ -192,13 +192,19 @@ def test_filters_stay_visible_and_several_types_combine() -> None:
             app.preview_type_buttons[label].instate(["selected"])
             for label in ("Créatures", "Artefacts")
         )
-        # « Tout afficher » appears first, drawn like the other types.
+        # The clear-filters button appears first: a funnel icon, its label as a hint.
         assert everything.winfo_manager() == "place"
         assert str(everything.cget("style")) == "PreviewType.TButton"
         assert bool(everything.cget("image"))
+        assert not everything.cget("text")
+        assert str(everything.cget("compound")) == "image"
+        assert vars(everything)["action_hint_text"] == "Retirer les filtres de type"
+        assert "DeckAction" in everything.bindtags()
         app.root.update()
-        assert everything.winfo_x() < min(
-            button.winfo_x() for button in app.preview_type_buttons.values()
+        # First in reading order: the types may wrap onto a second row at x = 0.
+        assert (everything.winfo_y(), everything.winfo_x()) < min(
+            (button.winfo_y(), button.winfo_x())
+            for button in app.preview_type_buttons.values()
         )
 
         app.preview_type_buttons["Créatures"].invoke()
@@ -499,8 +505,45 @@ def test_tiles_open_the_edition_window_from_the_image_only() -> None:
                 labels.append(str(widget.cget("text")))
             pending.extend(widget.winfo_children())
         assert not any("Choisir l’édition" in label for label in labels)
+        # The removal shows the card crossed out, the cross in the theme's error colour.
+        remove = cast(gui.ttk.Button, cards[0]["remove_button"])
+        icons = cast(
+            dict[gui.ttk.Button, tuple[str, str, int]],
+            dynamic_attribute(app, "action_button_icons"),
+        )
+        icon, foreground, _size = icons[remove]
+        assert (icon, foreground) == ("remove-card", "muted")
         with patch.object(app, "_open_copy_editions") as open_editions:
             cast(list[gui.ttk.Label], cards[0]["image_widgets"])[0].event_generate(
                 "<Button-1>"
             )
         open_editions.assert_called_once_with("card", cards[0]["grid_index"])
+
+
+def test_preparation_texts_have_no_band_behind_them() -> None:
+    """Chaque libellé et case de l’écran Préparation a le fond de son conteneur."""
+    with _hidden_app() as app:
+        _install_virtual_items(app, _virtual_items(2))
+        app.root.update()
+        style = gui.ttk.Style(app.root)
+
+        def background(widget: gui.ttk.Widget) -> str:
+            name = str(widget.cget("style")) or widget.winfo_class()
+            return str(style.lookup(name, "background", widget.state()))
+
+        prep_tab = cast(gui.ttk.Frame, dynamic_attribute(app, "prep_tab"))
+        pending: list[gui.tk.Misc] = [prep_tab]
+        checked: list[str] = []
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            if not isinstance(widget, gui.ttk.Label | gui.ttk.Checkbutton):
+                continue
+            if not widget.winfo_manager():
+                continue
+            parent = widget.nametowidget(widget.winfo_parent())
+            if not isinstance(parent, gui.ttk.Frame | gui.ttk.Labelframe):
+                continue  # A placeholder drawn over a text field.
+            assert background(widget) == background(parent), widget.cget("text")
+            checked.append(str(widget.cget("text")))
+        assert {"Types de carte", gui.SETTINGS_TITLE, "Foil"} <= set(checked)
