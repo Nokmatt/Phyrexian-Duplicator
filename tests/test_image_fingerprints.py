@@ -219,7 +219,12 @@ def test_theme_images_drawn_by_the_application() -> None:
         return real_photo(image, size, **options)
 
     result: Json = {}
-    with patch.object(ImageTk, "PhotoImage", recording_photo), _hidden_app() as app:
+    # Keep the reference at 96 DPI even on a scaled Windows desktop.
+    with (
+        patch("tkinter.Tk.winfo_fpixels", return_value=24.0),
+        patch.object(ImageTk, "PhotoImage", recording_photo),
+        _hidden_app() as app,
+    ):
         result["startup"] = drawn.copy()
         for step, toggle in (
             ("light", "_toggle_theme"),
