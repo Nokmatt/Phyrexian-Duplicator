@@ -143,6 +143,11 @@ class EditionGallery(ttk.Frame):
         # Keep a visible printing at the same screen position while results
         # are inserted or removed above it. Prefer one that remains in the list.
         old_top = self.canvas.canvasy(0)
+        # New DPI results above the first row must not move an untouched view.
+        if old_top + int(self.canvas.cget("highlightthickness")) <= 0:
+            self.set_entries(entries, self.selected, reveal=False)
+            self.scroll_to(0)
+            return
         visible = visible_cells(
             old_top,
             self.canvas.winfo_height(),
@@ -194,6 +199,7 @@ class EditionGallery(ttk.Frame):
 
     def scroll_to(self, position: int) -> None:
         """Put the row of ``position`` at the top of the view."""
+        self._viewport_anchor = None
         top = self.cell_box(position)[1] - CELL_GAP
         total = float(self.canvas.cget("scrollregion").split()[-1] or 1)
         self.canvas.yview_moveto(max(0, top) / total)
@@ -236,7 +242,11 @@ class EditionGallery(ttk.Frame):
             self.clear_thumbnails()
         self.row_height = bounds[1] + 3 * self.line + 2 * CELL_PAD + 12 + CELL_GAP
         rows = -(-len(self.entries) // self.columns)
-        height = rows * self.row_height + CELL_GAP
+        # Tk confines either edge when the scroll region is shorter than
+        # the viewport. Make the only valid origin for short lists the top.
+        height = max(
+            rows * self.row_height + CELL_GAP, self.canvas.winfo_height() - 2 * inset
+        )
         self.canvas.configure(scrollregion=(0, 0, width, max(height, 1)))
 
     def cell_box(self, position: int) -> tuple[int, int, int, int]:
@@ -619,7 +629,11 @@ class CopyList(ttk.Frame):
 
     def _layout(self) -> None:
         width = max(1, self.canvas.winfo_width())
-        height = len(self.rows) * COPY_ROW_HEIGHT + COPY_ROW_PAD
+        height = max(
+            len(self.rows) * COPY_ROW_HEIGHT + COPY_ROW_PAD,
+            self.canvas.winfo_height()
+            - 2 * int(self.canvas.cget("highlightthickness")),
+        )
         self.canvas.configure(scrollregion=(0, 0, width, max(height, 1)))
         self.repaint()
 

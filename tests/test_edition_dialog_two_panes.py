@@ -1012,3 +1012,43 @@ def test_switches_sit_beside_the_custom_visual_and_removal_is_a_large_icon(
         assert 0 < gui.COPY_REMOVE_ICON_SIZE - gui.ACTION_ICON_SIZE <= 4
         assert abs(remove.winfo_height() - previous.winfo_height()) <= 2
         close_dialog(state)
+
+
+@pytest.mark.parametrize("quantity", [1, 3])
+def test_open_at_first_row_even_when_last_printing_is_selected(
+    tmp_path: Path, quantity: int
+) -> None:
+    deck = LocalDeck(tmp_path, quantity)
+    deck.cards.extend(dict(deck.cards[0], id=f"other-{i}") for i in range(40))
+    deck.item["selected"] = deck.cards[-1]
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        gallery = gallery_of(state)
+        app.root.update()
+        assert gallery.selected == len(deck.cards) - 1
+        assert scrolled(gallery) == 0
+        gallery.canvas.yview_moveto(0.7)
+        close_dialog(state)
+        reopened = deck.open_dialog(app)
+        app.root.update()
+        assert scrolled(gallery_of(reopened)) == 0
+        close_dialog(reopened)
+
+
+def test_short_gallery_never_scrolls_above_first_row(tmp_path: Path) -> None:
+    deck = LocalDeck(tmp_path, 1)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        gallery = gallery_of(state)
+        canvas = gallery.canvas
+        app.root.update()
+        entries = gallery.entries
+        gallery.update_entries(entries[:1])
+        inset = int(canvas.cget("highlightthickness"))
+        for direction in (-1, 1, -1):
+            canvas.yview_scroll(direction * 50, "units")
+            app.root.update()
+            assert canvas.canvasy(inset) == 0
+        gallery.update_entries(entries)
+        assert canvas.canvasy(inset) == 0
+        close_dialog(state)
