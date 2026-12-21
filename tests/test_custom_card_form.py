@@ -96,7 +96,14 @@ def test_custom_add_button_is_next_to_existing_button() -> None:
         parent = app.add_cards_button.master
         buttons = [w for w in parent.winfo_children() if isinstance(w, ttk.Button)]
         assert buttons[0] is app.add_cards_button
-        assert buttons[1].cget("text") == "+ Carte personnalisée"
+        custom = buttons[1]
+        assert custom is app.custom_card_button
+        # Same look as « Ajouter des cartes »: an icon (two stars), then the text.
+        assert custom.cget("text") == "Carte personnalisée"
+        assert str(custom.cget("style")) == str(app.add_cards_button.cget("style"))
+        assert str(custom.cget("compound")) == "left"
+        assert bool(custom.cget("image"))
+        assert custom.winfo_reqheight() == app.add_cards_button.winfo_reqheight()
 
 
 

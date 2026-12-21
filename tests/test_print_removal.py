@@ -16,7 +16,7 @@ from PIL import Image
 
 import gatherer
 import gui
-from tests.support import dynamic_attribute
+from tests.support import click_card_image, dynamic_attribute
 from tests.test_edition_previews import finish_dialog, popup_rows
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
@@ -141,9 +141,7 @@ def test_removals_flow_from_tk_controls_to_pdf(
             patch.object(app, "_maybe_search_placeholder_editions"),
             patch.object(app.preview_jobs, "put"),
         ):
-            token_button = cast(ttk.Button, kept_token["copy_choice_button"])
-            assert token_button.winfo_manager() == "grid"
-            token_button.invoke()
+            click_card_image(kept_token)
             state = cast(
                 dict[str, object], dynamic_attribute(app, "copy_popup_state")
             )
@@ -227,8 +225,8 @@ def test_quantity_stepper_can_restore_a_card_or_token_from_zero() -> None:
                        items if kind == "token" else [])
             minus = cast(ttk.Button, item["quantity_minus"])
             plus = cast(ttk.Button, item["quantity_plus"])
-            editions = cast(ttk.Button, item["copy_choice_button"])
-            assert editions.winfo_manager() == "grid"
+            image = cast(list[ttk.Label], item["image_widgets"])[0]
+            assert str(image.cget("cursor")) == "hand2"
             minus.invoke()
             _sync_virtual_tiles_now(app)
             assert item["quantity"] == 0
@@ -236,9 +234,9 @@ def test_quantity_stepper_can_restore_a_card_or_token_from_zero() -> None:
             assert minus.instate(["disabled"])
             assert app.generate_button.instate(["disabled"])
             assert item["quantity_plus"] is plus
-            assert not editions.winfo_manager()
+            assert str(image.cget("cursor")) == ""
             plus.invoke()
             assert item["quantity"] == 1
-            assert editions.winfo_manager() == "grid"
+            assert str(image.cget("cursor")) == "hand2"
             assert item["copy_printing_ids"] == ["printing-0"]
             assert app.generate_button.instate(["!disabled"])

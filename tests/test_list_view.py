@@ -18,7 +18,7 @@ from PIL import Image, ImageTk
 import gui
 from edition_gallery import EditionGallery
 from edition_picker import EditionPicker, hover_preview_position
-from tests.support import dynamic_attribute
+from tests.support import click_card_image, dynamic_attribute
 from tests.test_edition_previews import choose_edition, finish_dialog, wait_for
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
@@ -275,7 +275,6 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
             "quantity_plus",
             "quantity_minus",
             "remove_button",
-            "copy_choice_button",
         ):
             assert cast(ttk.Button, item[field]).winfo_ismapped()
 
@@ -328,7 +327,11 @@ def copy_dialog(app: gui.DeckPrintApp) -> Item:
 
 
 def open_editions(item: Item) -> None:
-    cast(ttk.Button, item.get("list_title") or item["copy_choice_button"]).invoke()
+    title = item.get("list_title")
+    if title is None:
+        click_card_image(item)
+    else:
+        cast(ttk.Button, title).invoke()
 
 
 def test_apply_next_obeys_search_sections_and_skips_unprintable_entries() -> None:

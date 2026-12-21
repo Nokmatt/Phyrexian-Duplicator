@@ -109,7 +109,8 @@ def test_modern_theme_styles_keep_primary_actions_and_card_controls():
         assert app.deck_text.cget("background") == app.ui_colors["surface"]
         assert app.log.cget("background") == app.ui_colors["surface_alt"]
         assert app.preview_canvas.cget("background") == app.ui_colors["surface_alt"]
-        assert int(app.preview_canvas.cget("highlightthickness")) == 1
+        # Light layout: the card area has no outline of its own.
+        assert int(app.preview_canvas.cget("highlightthickness")) == 0
 
 def _prepare_worker() -> Callable[[gui.DeckPrintApp, str, bool, bool, set[str]], None]:
     return cast(

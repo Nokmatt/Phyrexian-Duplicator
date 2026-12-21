@@ -26,7 +26,7 @@ from edition_picker import (
     popup_geometry,
 )
 from src.app.core.edition_gallery import stack_faces
-from tests.support import dynamic_attribute
+from tests.support import click_card_image, dynamic_attribute
 from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
 
 Printing = dict[str, object]
@@ -109,11 +109,11 @@ class LocalDeck:
                     "is_url": False,
                 }
             )
-            wait_for(app.root, lambda: "copy_choice_button" in self.item)
+            wait_for(app.root, lambda: "image_widgets" in self.item)
             yield app
 
     def open_dialog(self, app: gui.DeckPrintApp) -> dict[str, object]:
-        cast(ttk.Button, self.item["copy_choice_button"]).invoke()
+        click_card_image(self.item)
         return cast(dict[str, object], dynamic_attribute(app, "copy_popup_state"))
 
 
@@ -244,8 +244,8 @@ def test_popup_measures_both_faces_before_opening_grid_and_resizes(
     with deck.visible(tmp_path, token=token) as app:
         if app.dark_mode != dark:
             app.theme_button.invoke()
-        button = cast(ttk.Button, deck.item["copy_choice_button"])
-        assert button.winfo_viewable()
+        image = cast(list[ttk.Label], deck.item["image_widgets"])[0]
+        assert image.winfo_viewable() and str(image.cget("cursor")) == "hand2"
         state = deck.open_dialog(app)
         assert state["single"] is True
         (row,) = popup_rows(state)

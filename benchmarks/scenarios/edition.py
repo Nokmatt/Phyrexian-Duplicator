@@ -81,9 +81,11 @@ def _timed_wait(
 
 def _one_round(context: Context, handle: AppHandle, item: Item, steps: int) -> None:
     cast("OrderedDict[object, object]", attr(handle.app, "gallery_thumbnails")).clear()
-    button = cast(ttk.Button, item["copy_choice_button"])
+    image = cast(list[ttk.Label], item["image_widgets"])[0]
     start = time.perf_counter_ns()
-    sync_ms = handle.pump.timed_action("ouvrir l’édition", button.invoke)
+    sync_ms = handle.pump.timed_action(
+        "ouvrir l’édition", lambda: image.event_generate("<Button-1>")
+    )
     state = open_state(handle)
     window = cast(tk.Toplevel, state["window"])
     opened, busy = _timed_wait(

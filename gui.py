@@ -91,8 +91,6 @@ PREVIEW_DIR = CACHE_DIR / "previews"
 IMAGES_DIR = CACHE_DIR.parent / "images"
 UI_EVENT_BUDGET_MS = 8.0
 SETTINGS_TITLE = "Paramètres de la prochaine préparation"
-# Longest active-filter summary shown beside « Filtres »; the hint keeps the rest.
-FILTERS_SUMMARY_CHARS = 48
 PREVIEW_TILE_BIND_BUDGET_MS = 6.0
 PREVIEW_PHOTO_CACHE_SIZE = 96
 PREVIEW_WHEEL_FRAME_MS = 12
@@ -379,6 +377,12 @@ PREVIEW_TYPE_ICONS = {
         "tokens": (((6, 2), (14, 2), (14, 10)), ((2, 6), (10, 6), (10, 14), (2, 14), (2, 6))),
     }.items()
 }
+# First button of the type filter, shown while a type narrows the grid.
+ALL_TYPES_LABEL = "Tout afficher"
+PREVIEW_TYPE_ICONS[ALL_TYPES_LABEL] = (
+    ((1, 2), (7, 2), (7, 7), (1, 7), (1, 2)), ((9, 2), (15, 2), (15, 7), (9, 7), (9, 2)),
+    ((1, 9), (7, 9), (7, 14), (1, 14), (1, 9)), ((9, 9), (15, 9), (15, 14), (9, 14), (9, 9)),
+)
 
 
 # Screen-only palettes, keyed by (palette, dark mode). PDF rendering never reads them.
@@ -535,12 +539,22 @@ def _arc_stroke(
     )
 
 
+def _star_stroke(cx: float, cy: float, radius: float) -> tuple[tuple[float, float], ...]:
+    """Closed outline of a five-pointed star, its first point at the top."""
+    points = []
+    for corner in range(11):
+        angle = math.radians(-90 + 36 * corner)
+        reach = radius if corner % 2 == 0 else radius * 0.45
+        points.append((cx + reach * math.cos(angle), cy + reach * math.sin(angle)))
+    return tuple(points)
+
+
 # Small action glyphs use the same 16 px stroke grid as the type filters.
 ACTION_ICON_STROKES = {
+    # Custom card: a large star overlapped by a smaller one.
+    "stars": (_star_stroke(6.5, 9.5, 6), _star_stroke(12, 4.5, 3.6)),
     "up": (((3, 10), (8, 5), (13, 10)),),
     "down": (((3, 6), (8, 11), (13, 6)),),
-    "filters-open": (((2, 3), (14, 3)), ((4, 6), (12, 6)), ((4, 13), (8, 9), (12, 13))),
-    "filters-closed": (((2, 3), (14, 3)), ((4, 6), (12, 6)), ((4, 10), (8, 14), (12, 10))),
     "import": (((2, 10), (2, 14), (14, 14), (14, 10)), ((8, 1), (8, 10)), ((5, 7), (8, 10), (11, 7))),
     "prepare": (((9, 3), (2, 3), (2, 14), (14, 14), (14, 7)),
                 ((2, 12), (6, 8), (9, 11), (11, 9), (14, 12)),
@@ -578,6 +592,35 @@ ACTION_ICON_STROKES = {
     "grid": (((1, 2), (7, 2), (7, 7), (1, 7), (1, 2)), ((9, 2), (15, 2), (15, 7), (9, 7), (9, 2)),
              ((1, 9), (7, 9), (7, 14), (1, 14), (1, 9)), ((9, 9), (15, 9), (15, 14), (9, 14), (9, 9))),
 }
+
+
+ACTION_ICON_SIZE = 20
+SEARCH_CLEAR_ICON_SIZE = 12
+# The edition window's « Retirer de l’impression » icon: a card crossed out.
+REMOVE_CARD_VIEWBOX = (166, 217)
+REMOVE_CARD_CROSS = "#9A2222"
+
+
+def draw_remove_card_icon(color: str, height: int, *, disabled: bool = False) -> Image.Image:
+    """The card outline in ``color`` and a red cross over its top-right corner."""
+    scale = 2
+    width_box, height_box = REMOVE_CARD_VIEWBOX
+    image = Image.new("RGBA", (width_box * scale, height_box * scale))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle(
+        (4 * scale, 34.5 * scale, 129 * scale, 212.5 * scale),
+        radius=12 * scale, outline=color, width=8 * scale,
+    )
+    cross = color if disabled else REMOVE_CARD_CROSS
+    stroke = 21 * scale
+    for start, end in (((155, 130.5), (35, 10.5)), ((155, 10.5), (35, 130.5))):
+        points = [(x * scale, y * scale) for x, y in (start, end)]
+        draw.line(points, fill=cross, width=stroke)
+        for x, y in points:  # Round caps, as stroke-linecap="round".
+            radius = stroke / 2
+            draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=cross)
+    width = max(1, round(height * width_box / height_box))
+    return image.resize((width, height), Image.Resampling.LANCZOS)
 
 
 @cache
@@ -1288,8 +1331,12 @@ class DeckPrintApp:
         self.preview_search_text = tk.StringVar(value="")
         self.preview_search_text.trace_add("write", self._on_preview_search_changed)
 
-        self.action_icons: dict[tuple[str, str], tuple[ImageTk.PhotoImage, ImageTk.PhotoImage]] = {}
-        self.action_button_icons: WeakKeyDictionary[ttk.Button, tuple[str, str]] = WeakKeyDictionary()
+        self.action_icons: dict[
+            tuple[str, str, int], tuple[ImageTk.PhotoImage, ImageTk.PhotoImage]
+        ] = {}
+        self.action_button_icons: WeakKeyDictionary[
+            ttk.Button, tuple[str, str, int]
+        ] = WeakKeyDictionary()
         self.action_hint_button: ttk.Button | None = None
         self.action_hint_job: str | None = None
         self.action_hint: tk.Toplevel | None = None
@@ -1299,7 +1346,6 @@ class DeckPrintApp:
             self.root.bind_class("DeckAction", event, self._hide_action_hint)
 
         # Folded until opened; the choice is kept for the rest of the session.
-        self.filters_expanded = False
         self.preview_toolbar_wrapped = False
         self.toolbar_layout_job: str | None = None
         self._build()
@@ -1447,11 +1493,15 @@ class DeckPrintApp:
             foreground=colors["text"], font=("Segoe UI", 10, "bold"),
         )
         style.configure(
-            "TNotebook", background=colors["background"], borderwidth=0, tabmargins=(0, 0, 0, 0)
+            "TNotebook", background=colors["background"], borderwidth=0, tabmargins=(0, 0, 0, 0),
+            bordercolor=colors["background"], lightcolor=colors["background"],
+            darkcolor=colors["background"],
         )
         style.configure(
             "TNotebook.Tab", background=colors["background"], foreground=colors["muted"],
-            padding=(15, 10), borderwidth=0, font=("Segoe UI", 10, "bold"),
+            padding=(14, 7), borderwidth=0, font=("Segoe UI", 10, "bold"),
+            bordercolor=colors["background"], lightcolor=colors["background"],
+            darkcolor=colors["background"],
         )
         style.map(
             "TNotebook.Tab",
@@ -1460,7 +1510,8 @@ class DeckPrintApp:
         )
         style.configure(
             "TLabelframe", background=colors["surface"], foreground=colors["text"],
-            bordercolor=colors["border"], borderwidth=1, relief="solid", padding=10,
+            bordercolor=colors["surface"], lightcolor=colors["surface"],
+            darkcolor=colors["surface"], borderwidth=0, relief="flat", padding=10,
         )
         style.configure(
             "TLabelframe.Label", background=colors["surface"],
@@ -1570,6 +1621,7 @@ class DeckPrintApp:
             "Surface.TCheckbutton", background=colors["surface"], foreground=colors["text"],
             padding=(2, 3),
         )
+        style.map("Surface.TCheckbutton", background=[("active", colors["surface"])])
         style.configure(
             "TRadiobutton", background=colors["surface"], foreground=colors["text"],
             padding=(2, 3),
@@ -1585,6 +1637,16 @@ class DeckPrintApp:
         style.map(
             "TEntry", bordercolor=[("focus", colors["accent"])],
             fieldbackground=[("disabled", colors["surface_alt"])],
+        )
+        # Room on the left for the cross that clears the search.
+        style.configure("Searching.TEntry", padding=(9 + SEARCH_CLEAR_ICON_SIZE + 6, 7, 9, 7))
+        style.configure(
+            "SearchClear.TButton", background=colors["surface"], borderwidth=0,
+            relief="flat", padding=1,
+        )
+        style.map(
+            "SearchClear.TButton",
+            background=[("active", colors["accent_soft"]), ("!active", colors["surface"])],
         )
         style.configure(
             "CardName.TEntry", fieldbackground=colors["surface"], foreground=colors["text"],
@@ -1711,31 +1773,37 @@ class DeckPrintApp:
             })])
 
     def _action_icon(
-        self, icon: str, *, foreground: str | None = None,
+        self, icon: str, *, foreground: str | None = None, size: int = ACTION_ICON_SIZE,
     ) -> tuple[ImageTk.PhotoImage, str, ImageTk.PhotoImage]:
         foreground = foreground or self.ui_colors["accent_pressed"]
-        key = icon, foreground
+        key = icon, foreground, size
         images = self.action_icons.get(key)
         if images is None:
             images = (
-                self._draw_action_icon(icon, foreground),
-                self._draw_action_icon(icon, self.ui_colors["muted"]),
+                self._draw_action_icon(icon, foreground, size),
+                self._draw_action_icon(icon, self.ui_colors["muted"], size, disabled=True),
             )
             self.action_icons[key] = images
         normal, disabled = images
         return normal, "disabled", disabled
 
-    def _draw_action_icon(self, icon: str, color: str) -> ImageTk.PhotoImage:
+    def _draw_action_icon(
+        self, icon: str, color: str, size: int = ACTION_ICON_SIZE, *, disabled: bool = False,
+    ) -> ImageTk.PhotoImage:
+        if icon == "remove-card":
+            image = draw_remove_card_icon(color, size, disabled=disabled)
+            return ImageTk.PhotoImage(image, master=self.root)
         image = Image.new("RGBA", (60, 60))
         draw = ImageDraw.Draw(image)
         for stroke in ACTION_ICON_STROKES[icon]:
             points = [((x + 2) * 3, (y + 2) * 3) for x, y in stroke]
             draw.line(points, fill=color, width=5, joint="curve")
-        return ImageTk.PhotoImage(image.resize((20, 20), Image.Resampling.LANCZOS), master=self.root)
+        return ImageTk.PhotoImage(image.resize((size, size), Image.Resampling.LANCZOS), master=self.root)
 
     def _icon_button(
         self, parent: tk.Misc, icon: str, *, text: str, command: Callable[[], object],
         style: str = "TButton", state: str = "normal", compound: str = "image",
+        icon_size: int = ACTION_ICON_SIZE,
     ) -> ttk.Button:
         foreground_key = "on_accent" if style.endswith("Accent.TButton") else (
             "error" if style in {"Remove.TButton", "TileRemove.TButton"} else "accent_pressed"
@@ -1743,16 +1811,19 @@ class DeckPrintApp:
         button = ttk.Button(
             parent, text=text, compound=compound, command=command, style=style, state=state,
         )
-        self._set_action_icon(button, icon, foreground_key)
+        self._set_action_icon(button, icon, foreground_key, icon_size)
         tags = button.bindtags()
         button.bindtags((tags[0], "DeckAction", *tags[1:]))
         return button
 
     def _set_action_icon(
         self, button: ttk.Button, icon: str, foreground: str = "accent_pressed",
+        size: int = ACTION_ICON_SIZE,
     ) -> None:
-        self.action_button_icons[button] = icon, foreground
-        button.configure(image=self._action_icon(icon, foreground=self.ui_colors[foreground]))
+        self.action_button_icons[button] = icon, foreground, size
+        button.configure(
+            image=self._action_icon(icon, foreground=self.ui_colors[foreground], size=size)
+        )
 
     def _toggle_theme(self) -> None:
         self.dark_mode = not self.dark_mode
@@ -1786,12 +1857,13 @@ class DeckPrintApp:
         self.preview_canvas.itemconfigure("section-divider", fill=colors["border"])
 
         self.action_icons.clear()
-        for button, (icon, foreground) in list(self.action_button_icons.items()):
+        for button, (icon, foreground, size) in list(self.action_button_icons.items()):
             if button.winfo_exists():
-                self._set_action_icon(button, icon, foreground)
+                self._set_action_icon(button, icon, foreground, size)
         self.preview_type_images.clear()
         for label, button in self.preview_type_buttons.items():
             button.configure(image=self._preview_type_image_spec(label))
+        self.preview_all_types.configure(image=self._preview_type_image_spec(ALL_TYPES_LABEL))
         self.theme_button.configure(text=self._theme_button_text())
         self._set_action_icon(self.theme_button, self._theme_button_icon())
         self.palette_button.configure(text=self._palette_button_text())
@@ -1998,17 +2070,18 @@ class DeckPrintApp:
         self._queue_item_quality(item)
 
     def _build(self):
-        outer = ttk.Frame(self.root, padding=18, style="App.TFrame")
+        # Light layout: a thin margin, so the tabs use almost the whole window.
+        outer = ttk.Frame(self.root, padding=(8, 6, 8, 6), style="App.TFrame")
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(0, weight=1)
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.grid(row=0, column=0, sticky="nsew")
-        self.prep_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
-        self.pdf_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
-        self.decks_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
-        self.log_tab = ttk.Frame(self.notebook, padding=12, style="App.TFrame")
+        self.prep_tab = ttk.Frame(self.notebook, padding=(8, 8, 8, 6), style="App.TFrame")
+        self.pdf_tab = ttk.Frame(self.notebook, padding=(8, 8, 8, 6), style="App.TFrame")
+        self.decks_tab = ttk.Frame(self.notebook, padding=(8, 8, 8, 6), style="App.TFrame")
+        self.log_tab = ttk.Frame(self.notebook, padding=(8, 8, 8, 6), style="App.TFrame")
         self.notebook.add(self.prep_tab, text="1. Préparation")
         self.notebook.add(self.pdf_tab, text="2. Génération du PDF")
         self.notebook.add(self.decks_tab, text="Gestion des decks")
@@ -2020,8 +2093,8 @@ class DeckPrintApp:
         self.notebook.bind("<<NotebookTabChanged>>", self._saved_decks_tab_changed, add="+")
         self._refresh_cache_size()
 
-        status = ttk.Frame(outer, style="Status.TFrame", padding=(2, 8, 2, 0))
-        status.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        status = ttk.Frame(outer, style="Status.TFrame", padding=(2, 4, 2, 0))
+        status.grid(row=1, column=0, sticky="ew", pady=(2, 0))
         status.columnconfigure(0, weight=1)
         self.progress = ttk.Progressbar(
             status, mode="determinate", maximum=100,
@@ -2100,7 +2173,7 @@ class DeckPrintApp:
         self.settings_content = ttk.Frame(source_section, style="App.TFrame")
         self.settings_content.grid(row=1, column=0, sticky="ew")
         self.settings_content.columnconfigure(0, weight=1)
-        source_fields = ttk.Frame(self.settings_content, padding=(10, 8), style="Section.TFrame")
+        source_fields = ttk.Frame(self.settings_content, padding=(10, 6), style="Surface.TFrame")
         source_fields.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         source_fields.columnconfigure(0, weight=1)
         choices = ttk.Frame(source_fields, style="Surface.TFrame")
@@ -2153,7 +2226,7 @@ class DeckPrintApp:
         for variable in (self.mode, self.include_tokens, self.language_fr, self.language_en):
             variable.trace_add("write", lambda *_args: self._refresh_settings_title())
 
-        preview_frame = ttk.LabelFrame(self.prep_tab, padding=(6, 2, 6, 6), style="TLabelframe")
+        preview_frame = ttk.LabelFrame(self.prep_tab, padding=(6, 2, 6, 4), style="TLabelframe")
         preview_frame.grid(row=1, column=0, sticky="nsew")
         preview_frame.rowconfigure(2, weight=1)
         preview_frame.columnconfigure(0, weight=1)
@@ -2188,10 +2261,11 @@ class DeckPrintApp:
             command=self._open_add_cards, state="disabled", compound="left",
         )
         self.add_cards_button.pack(side="left")
-        ttk.Button(
-            add_actions, text="+ Carte personnalisée", style="Quiet.TButton",
-            command=lambda: self._add_custom_card(self.root),
-        ).pack(side="left", padx=(6, 0))
+        self.custom_card_button = self._icon_button(
+            add_actions, "stars", text="Carte personnalisée", style="Quiet.TButton",
+            command=lambda: self._add_custom_card(self.root), compound="left",
+        )
+        self.custom_card_button.pack(side="left", padx=(6, 0))
         self.preview_review_exit = self._icon_button(
             preview_toolbar, "back", text="Quitter la vue qualité",
             command=self._leave_preview_review, style="Quiet.TButton", compound="left",
@@ -2212,25 +2286,12 @@ class DeckPrintApp:
         ttk.Label(
             search_bar, textvariable=self.preview_search_result, style="SurfaceMuted.TLabel"
         ).grid(row=0, column=2, sticky="e", padx=(8, 4))
+        # A small cross inside the field, on its left, while a search is typed.
         self.preview_search_clear = self._icon_button(
-            search_bar, "close", text="Effacer la recherche", style="Quiet.TButton",
-            command=lambda: self.preview_search_text.set(""),
+            search_bar, "close", text="Effacer la recherche", style="SearchClear.TButton",
+            command=self._clear_preview_search, icon_size=SEARCH_CLEAR_ICON_SIZE,
         )
-        self.preview_search_clear.grid(row=0, column=3, sticky="e")
-        filters_control = ttk.Frame(preview_toolbar, style="Surface.TFrame")
-        filters_control.grid(row=0, column=3, sticky="w", padx=(10, 0))
-        self.filters_toggle_button = self._icon_button(
-            filters_control, "filters-closed", text="Filtres", style="Quiet.TButton",
-            compound="left", command=lambda: self._set_filters_expanded(
-                not self.preview_filter_panel.winfo_manager()
-            ),
-        )
-        self.filters_toggle_button.pack(side="left")
-        # Active filters stay readable when the panel is folded.
-        self.filters_summary = ttk.Label(
-            filters_control, text="", style="SurfaceMuted.TLabel"
-        )
-        self.filters_summary.pack(side="left", padx=(6, 0))
+        self._sync_preview_search_clear()
         self.preview_display_controls = display_controls = ttk.Frame(
             preview_toolbar, style="Surface.TFrame"
         )
@@ -2267,52 +2328,46 @@ class DeckPrintApp:
         )
         preview_toolbar.bind("<Configure>", self._layout_preview_toolbar)
 
-        # Secondary filters: folded by default, opened with « Filtres ».
+        # The filters stay in view: they are part of reading the deck.
         self.preview_filter_panel = filter_panel = ttk.Frame(preview_frame, style="Surface.TFrame")
-        filter_panel.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        filter_panel.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         filter_panel.columnconfigure(0, weight=1)
-        self.preview_filters = ttk.Frame(filter_panel, style="Preview.TFrame", padding=(7, 4))
+        self.preview_filters = ttk.Frame(filter_panel, style="Preview.TFrame", padding=(7, 2))
         self.preview_filters.grid(row=0, column=0, sticky="ew")
         self.preview_filters.columnconfigure(1, weight=1)
         ttk.Label(
             self.preview_filters, text="Types de carte", style="PreviewFilter.TLabel",
-        ).grid(row=0, column=0, sticky="nw", padx=(0, 9), pady=(4, 0))
+        ).grid(row=0, column=0, sticky="nw", padx=(0, 9), pady=(3, 0))
         self.preview_tag_bar = ttk.Frame(self.preview_filters, style="Preview.TFrame")
         self.preview_tag_bar.grid(row=0, column=1, sticky="ew")
         self.preview_tag_bar.bind("<Configure>", self._layout_preview_type_tags)
         self.preview_all_types = ttk.Button(
-            self.preview_filters, text="Tout afficher", style="Quiet.TButton",
+            self.preview_tag_bar, text=ALL_TYPES_LABEL, style="PreviewType.TButton",
+            compound="left", image=self._preview_type_image_spec(ALL_TYPES_LABEL),
             command=self._toggle_all_preview_types,
         )
-        self.preview_all_types.grid(row=0, column=2, sticky="ne", padx=(8, 0))
-        self.preview_all_types.grid_remove()
         self.preview_type_hint = ttk.Label(
             self.preview_tag_bar, text="Les filtres apparaissent après la préparation.",
             style="PreviewFilter.TLabel",
         )
         self.preview_type_hint.grid(row=0, column=0, sticky="w", pady=4)
         format_bar = ttk.Frame(filter_panel, style="Surface.TFrame")
-        format_bar.grid(row=1, column=0, sticky="w", pady=(5, 0))
+        format_bar.grid(row=1, column=0, sticky="w", pady=(3, 0))
         self.edition_filters = [tk.BooleanVar(value=False) for _ in range(3)]
         self.edition_languages = {
             lang: tk.BooleanVar(master=self.root, value=True) for lang in ("fr", "en")
         }
-        self._add_edition_filters(format_bar)
-        self.extension_picker = self._extension_picker(format_bar, self._apply_deck_extension)
-        self.extension_picker.bind(
-            "<<ComboboxSelected>>", lambda _event: self._update_filters_badge(), add="+"
+        self._add_edition_filters(format_bar, surface=True)
+        self.extension_picker = self._extension_picker(
+            format_bar, self._apply_deck_extension, surface=True
         )
-        for variable in (*self.edition_filters, *self.edition_languages.values()):
-            variable.trace_add("write", lambda *_args: self._update_filters_badge())
-        self._bind_escape_to_close_filters(filter_panel)
-        self._set_filters_expanded(self.filters_expanded)
         self.preview_canvas_host = ttk.Frame(preview_frame, style="App.TFrame")
         self.preview_canvas_host.grid(row=2, column=0, sticky="nsew")
         self.preview_canvas_host.rowconfigure(0, weight=1)
         self.preview_canvas_host.columnconfigure(0, weight=1)
         self.preview_canvas = tk.Canvas(
             self.preview_canvas_host, background=self.ui_colors["surface_alt"],
-            highlightthickness=1, highlightbackground=self.ui_colors["border"],
+            highlightthickness=0, highlightbackground=self.ui_colors["border"],
             highlightcolor=self.ui_colors["border"], bd=0, yscrollincrement=1,
         )
         self.preview_scrollbar = ttk.Scrollbar(
@@ -2390,7 +2445,24 @@ class DeckPrintApp:
             normalized = item["normalized_search_names"]
         return any(query in name for name in normalized)
 
+    def _sync_preview_search_clear(self) -> None:
+        """Show the cross, and leave room for it in the field, only while searching."""
+        entry, clear = self.preview_search_entry, self.preview_search_clear
+        searching = bool(self.preview_search_text.get())
+        if searching and not clear.winfo_manager():
+            entry.configure(style="Searching.TEntry")
+            clear.place(in_=entry, x=5, rely=0.5, anchor="w")
+        elif not searching and clear.winfo_manager():
+            clear.place_forget()
+            entry.configure(style="TEntry")
+
+    def _clear_preview_search(self) -> None:
+        self.preview_search_text.set("")
+        self.preview_search_entry.focus_set()
+
     def _on_preview_search_changed(self, *_args) -> None:
+        if hasattr(self, "preview_search_clear"):
+            self._sync_preview_search_clear()
         if not hasattr(self, "preview_canvas") or not self.preview_canvas.winfo_exists():
             return
         if self.preview_search_job is not None:
@@ -2447,7 +2519,7 @@ class DeckPrintApp:
             for label in labels:
                 if label not in buttons:
                     buttons[label] = ttk.Button(
-                        self.preview_tag_bar, text=label, style="PreviewType.TButton", compound="top",
+                        self.preview_tag_bar, text=label, style="PreviewType.TButton", compound="left",
                         image=self._preview_type_image_spec(label),
                         command=lambda label=label: self._toggle_preview_type(label),
                     )
@@ -2456,21 +2528,17 @@ class DeckPrintApp:
 
         for label, button in self.preview_type_buttons.items():
             button.state(("selected",) if label in self.active_preview_types else ("!selected",))
-        if labels:
-            self.preview_all_types.configure(
-                state="normal" if self.active_preview_types else "disabled"
-            )
-            self.preview_all_types.grid()
-        else:
-            self.preview_all_types.grid_remove()
+        # « Tout afficher » only appears, first, while a type narrows the grid.
+        if bool(self.active_preview_types) != bool(self.preview_all_types.winfo_manager()):
+            self._layout_preview_type_tags()
         if self.preview_review_items is None:
             self.preview_review_exit.grid_remove()
         else:
             self.preview_review_exit.grid()
-        self._update_filters_badge()
 
     def _layout_preview_type_tags(self, _event=None) -> None:
         if not self.preview_type_buttons:
+            self.preview_all_types.place_forget()
             self.preview_type_hint.grid()
             self.preview_tag_bar.configure(height=0)
             return
@@ -2482,7 +2550,12 @@ class DeckPrintApp:
         if width <= 1:
             width = max(240, self.preview_filters.winfo_width() - 120)
         x = y = height = 0
-        for button in self.preview_type_buttons.values():
+        buttons = list(self.preview_type_buttons.values())
+        if self.active_preview_types:
+            buttons.insert(0, self.preview_all_types)
+        else:
+            self.preview_all_types.place_forget()
+        for button in buttons:
             requested = button.winfo_reqwidth()
             if x and x + requested > width:
                 y += height + 4
@@ -2498,7 +2571,8 @@ class DeckPrintApp:
         self._apply_preview_search()
 
     def _toggle_preview_type(self, label: str) -> None:
-        self.active_preview_types = set() if label in self.active_preview_types else {label}
+        """Add or remove one type: the grid shows the cards of every selected type."""
+        self.active_preview_types ^= {label}
         self._apply_preview_search()
 
     def _show_preview_review(self, items: list[dict], *, update_findings: bool) -> None:
@@ -2529,54 +2603,6 @@ class DeckPrintApp:
         self._leave_preview_review()
         self.notebook.select(self.pdf_tab)
 
-    def _set_filters_expanded(self, expanded: bool) -> None:
-        self.filters_expanded = expanded
-        if expanded:
-            self.preview_filter_panel.grid()
-            self._set_action_icon(self.filters_toggle_button, "filters-open")
-        else:
-            self.preview_filter_panel.grid_remove()
-            self._set_action_icon(self.filters_toggle_button, "filters-closed")
-        self._update_filters_badge()
-
-    def _active_filter_labels(self) -> list[str]:
-        """Readable list of the filters narrowing the grid or the edition menus."""
-        labels: list[str] = []
-        if self.active_preview_types:
-            labels.append(", ".join(sorted(self.active_preview_types)))
-        for label, variable in zip(
-            ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
-        ):
-            if variable.get():
-                labels.append(label)
-        languages = [code.upper() for code, variable in self.edition_languages.items() if variable.get()]
-        # No language ticked shows every edition, like all of them ticked.
-        if 0 < len(languages) < len(self.edition_languages):
-            labels.append("Éditions " + " + ".join(languages))
-        extension = self.extension_picker.get()
-        if extension and extension != "Toutes les extensions":
-            labels.append(extension)
-        return labels
-
-    def _update_filters_badge(self) -> None:
-        if not hasattr(self, "filters_summary"):
-            return
-        labels = self._active_filter_labels()
-        count = len(labels)
-        self.filters_toggle_button.configure(text=f"Filtres ({count})" if count else "Filtres")
-        summary = " · ".join(labels)
-        action = "Masquer les filtres" if self.filters_expanded else "Afficher les filtres"
-        self.filters_toggle_button.action_hint_text = (
-            f"{action} · {summary}" if summary else action
-        )
-        if self.filters_expanded or not summary:
-            self.filters_summary.configure(text="")
-        elif len(summary) > FILTERS_SUMMARY_CHARS:
-            self.filters_summary.configure(text=summary[:FILTERS_SUMMARY_CHARS - 1].rstrip() + "…")
-        else:
-            self.filters_summary.configure(text=summary)
-        self._schedule_toolbar_layout()
-
     def _schedule_toolbar_layout(self) -> None:
         """Lay the toolbar out once Tk has measured the labels that just changed."""
         if self.toolbar_layout_job is None:
@@ -2585,20 +2611,6 @@ class DeckPrintApp:
     def _run_toolbar_layout(self) -> None:
         self.toolbar_layout_job = None
         self._layout_preview_toolbar()
-
-    def _bind_escape_to_close_filters(self, panel: ttk.Frame) -> None:
-        self.root.bind_all(
-            "<Escape>", lambda _event: self._close_filters_on_escape(panel), add="+",
-        )
-
-    def _close_filters_on_escape(self, panel: ttk.Frame) -> str | None:
-        """Fold the filters when Escape is pressed with the focus inside them."""
-        focus = self.root.focus_get()
-        if not self.filters_expanded or focus is None or not str(focus).startswith(str(panel)):
-            return None
-        self._set_filters_expanded(False)
-        self.filters_toggle_button.focus_set()
-        return "break"
 
     def _preview_toolbar_needed_width(self) -> int:
         """Width the tools and the display settings need on a single line."""
@@ -2972,7 +2984,7 @@ class DeckPrintApp:
         tile.preview_item = None
         for field in (
             "choice_widget", "name_entry", "quantity_var", "quantity_plus", "quantity_minus",
-            "copy_choice_button", "remove_button", "image_widgets", "edition_bar",
+            "remove_button", "image_widgets", "edition_bar",
             "face_container", "tile",
             "dpi_capsule", "face_mode_widget", "canvas_window",
             "list_title", "grid_edition_label", "mana_label", "rendered_rect",
@@ -3247,7 +3259,10 @@ class DeckPrintApp:
         self.custom_back_uri = tk.StringVar(master=self.root, value="")
         self.custom_back_label = tk.StringVar(master=self.root, value="Dos Magic")
         self.custom_back_dpi = None
-        ttk.Checkbutton(output, text="Imprimer en recto verso", variable=self.pdf_duplex).grid(
+        ttk.Checkbutton(
+            output, text="Imprimer en recto verso", variable=self.pdf_duplex,
+            style="Surface.TCheckbutton",
+        ).grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
         duplex_hint = ttk.Label(
             output, text="Recto verso : A4, taille réelle (100 %), retournement sur le bord long.",
@@ -3255,9 +3270,11 @@ class DeckPrintApp:
         )
         duplex_hint.grid(row=4, column=0, columnspan=2, sticky="w")
         duplex_hint.grid_remove()
-        back_options = ttk.Frame(output)
+        back_options = ttk.Frame(output, style="Surface.TFrame")
         back_options.grid(row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
-        ttk.Label(back_options, textvariable=self.custom_back_label).pack(side="left", padx=(0, 8))
+        ttk.Label(
+            back_options, textvariable=self.custom_back_label, style="Surface.TLabel",
+        ).pack(side="left", padx=(0, 8))
         custom_back_button = ttk.Button(
             back_options, text="Choisir un dos personnalisé", command=self._choose_custom_back,
         )
@@ -3288,9 +3305,11 @@ class DeckPrintApp:
 
         self.pdf_duplex.trace_add("write", show_duplex_options)
 
-        filename = ttk.Frame(output)
+        filename = ttk.Frame(output, style="Surface.TFrame")
         filename.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Label(filename, text="Nom du PDF").pack(side="left", padx=(0, 8))
+        ttk.Label(filename, text="Nom du PDF", style="Surface.TLabel").pack(
+            side="left", padx=(0, 8)
+        )
         ttk.Entry(filename, textvariable=self.pdf_name).pack(side="left", fill="x", expand=True)
 
         # Resolution check right above the generation, where it cannot be missed.
@@ -5238,27 +5257,39 @@ class DeckPrintApp:
         item["rendered_rect"] = rect
         self._bind_preview_tile(tile, state, kind, item, grid_index, window_id)
 
-    def _add_edition_filters(self, bar, languages_bar=None):
-        """Edition filters; the languages go on their own line when a bar is given."""
+    def _add_edition_filters(self, bar, languages_bar=None, *, surface=False):
+        """Edition filters; the languages go on their own line when a bar is given.
+
+        ``surface`` matches the labels and boxes to a bar drawn on the surface color.
+        """
         def changed():
             if self.copy_popup_state:
                 self._refresh_copy_gallery()
 
+        prefix = "Surface." if surface else ""
         for label, variable in zip(
             ("Full art", "Foil", "200 DPI ou plus"), self.edition_filters, strict=True
         ):
-            ttk.Checkbutton(bar, text=label, variable=variable, command=changed).pack(side="left")
+            ttk.Checkbutton(
+                bar, text=label, variable=variable, command=changed,
+                style=f"{prefix}TCheckbutton",
+            ).pack(side="left")
         languages = bar if languages_bar is None else languages_bar
-        ttk.Label(languages, text="Langues des éditions").pack(
+        ttk.Label(languages, text="Langues des éditions", style=f"{prefix}TLabel").pack(
             side="left", padx=(12 if languages_bar is None else 0, 4)
         )
         for language, variable in self.edition_languages.items():
             ttk.Checkbutton(
                 languages, text=language.upper(), variable=variable, command=changed,
+                style=f"{prefix}TCheckbutton",
             ).pack(side="left")
 
-    def _extension_picker(self, parent, on_select, *, label_padding=12, width=25):
-        ttk.Label(parent, text="Extension").pack(side="left", padx=(label_padding, 4))
+    def _extension_picker(
+        self, parent, on_select, *, label_padding=12, width=25, surface=False,
+    ):
+        ttk.Label(
+            parent, text="Extension", style="Surface.TLabel" if surface else "TLabel",
+        ).pack(side="left", padx=(label_padding, 4))
         picker = ttk.Combobox(parent, state="readonly", width=width,
                               values=("Toutes les extensions",))
         picker.current(0)
@@ -5289,8 +5320,6 @@ class DeckPrintApp:
         previous = picker.get()
         picker.configure(values=values)
         picker.set(previous if previous in values else values[0])
-        if picker is self.extension_picker:
-            self._update_filters_badge()
 
     def _extension_matches(self, item, picker):
         key = picker.get().rsplit(" (", 1)[-1].casefold()
@@ -5488,13 +5517,7 @@ class DeckPrintApp:
             command=lambda t=tile: self._change_tile_quantity(t, 1),
         )
         plus.grid(row=0, column=action_column + 2)
-        copy_button = None
-        if not in_list:
-            copy_button = self._icon_button(
-                actions, "swap", text="Choisir l’édition", style=action_style,
-                command=lambda t=tile: self._open_tile_copy_editions(t),
-            )
-            copy_button.grid(row=0, column=3, padx=(4, 0))
+        # The card image itself opens the edition window: no extra button.
         remove_button = self._icon_button(
             actions, "remove", text="Retirer de l’impression…",
             style="TileRemove.TButton",
@@ -5528,7 +5551,6 @@ class DeckPrintApp:
             "quantity_minus": minus,
             "quantity_plus": plus,
             "actions": actions,
-            "copy_choice_button": copy_button,
             "remove_button": remove_button,
             "dpi_capsule": dpi_capsule,
             "face_mode_widget": None,
@@ -5620,7 +5642,6 @@ class DeckPrintApp:
         item["face_container"] = state["face_container"]
         item["tile"] = tile
         item["canvas_window"] = window_id
-        item["copy_choice_button"] = state["copy_choice_button"]
         item["remove_button"] = state["remove_button"]
         item["dpi_capsule"] = state["dpi_capsule"]
         item["face_mode_widget"] = state.get("face_mode_widget")
@@ -5898,24 +5919,12 @@ class DeckPrintApp:
         self._queue_item_quality(item)
 
     def _update_copy_choice_button(self, item: dict):
+        """The card image opens the edition window: show it with a hand cursor."""
         available = preview_can_choose_edition(item)
         for picture in item.get("image_widgets", []):
             picture.configure(cursor="hand2" if available else "")
         if (title := item.get("list_title")) is not None:
             title.configure(state="normal" if item.get("quantity", 0) > 0 else "disabled")
-        button = item.get("copy_choice_button")
-        if button is None:
-            return
-        quantity = int(item.get("quantity", 1))
-        if not available:
-            button.grid_remove()
-            return
-        label = (
-            "Choisir l’édition" if quantity <= 1
-            else f"Choisir l’édition par exemplaire ({quantity})"
-        )
-        button.configure(text=label)
-        button.grid()
 
     def _commit_preview_quantity(self, item: dict, delta: int = 0) -> None:
         variable = item.get("quantity_var")

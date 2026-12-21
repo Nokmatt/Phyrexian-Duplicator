@@ -9,6 +9,7 @@ from tests.support import dynamic_attribute
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
+    _sync_virtual_tiles_now,  # pyright: ignore[reportPrivateUsage]
     _virtual_items,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -47,7 +48,8 @@ def test_type_filter_row_exists_before_the_first_window_layout() -> None:
         assert creature.winfo_manager() == "place"
         assert app.preview_type_hint.winfo_manager() == ""
         assert int(app.preview_tag_bar.cget("height")) >= creature.winfo_reqheight()
-        assert str(creature.cget("compound")) == "top"
+        # The icon sits beside the label: the row stays short.
+        assert str(creature.cget("compound")) == "left"
         assert bool(creature.cget("image"))
         assert not creature.instate(["selected"])
 
@@ -170,62 +172,69 @@ def test_preparation_and_pdf_durations_remain_visible() -> None:
         assert app.progress_clock.get() == "Préparation 1 min 17 s · PDF 0 min 08 s"
 
 
-def test_filter_panel_can_fold_without_resetting_the_filters() -> None:
-    """Le panneau de filtres se replie sans perdre les filtres actifs.
-
-    En-tête compact : la recherche reste toujours visible dans la barre d’outils,
-    seuls les filtres secondaires se replient (ils se repliaient avec elle avant).
-    """
+def test_filters_stay_visible_and_several_types_combine() -> None:
+    """Filtres toujours affichés ; plusieurs types montrent leurs cartes ensemble."""
     with _hidden_app() as app:
-        cards = _virtual_items(2)
-        _make_card(cards[1], "Artefact de test", "Artifact")
+        cards = _virtual_items(3)
+        _make_card(cards[1], "Anneau", "Artifact")
+        _make_card(cards[2], "Île", "Land")
         _install_virtual_items(app, cards)
-        app.filters_toggle_button.invoke()
+        app.root.update()
         assert app.preview_filter_panel.winfo_manager() == "grid"
+        everything = app.preview_all_types
+        assert not everything.winfo_manager()
+
+        app.preview_type_buttons["Créatures"].invoke()
         app.preview_type_buttons["Artefacts"].invoke()
-        _search(app, "Artefact")
-        assert _visible_items(app) == {id(cards[1])}
-
-        app.filters_toggle_button.invoke()
-        assert not app.preview_filter_panel.winfo_manager()
-        assert app.preview_search_entry.winfo_manager() == "grid"
-        assert _visible_items(app) == {id(cards[1])}
-
-        app.filters_toggle_button.invoke()
-        assert app.preview_filter_panel.winfo_manager() == "grid"
-        assert app.preview_search_text.get() == "Artefact"
-        assert app.preview_type_buttons["Artefacts"].instate(["selected"])
-        assert _visible_items(app) == {id(cards[1])}
-
-
-def test_filters_button_icon_badge_and_folded_summary() -> None:
-    """L’icône, le badge et le résumé suivent les filtres, panneau replié ou non."""
-    with _hidden_app() as app:
-        _install_virtual_items(app, _virtual_items(2))
-        action = app.filters_toggle_button
-        assert "DeckAction" in action.bindtags()
-        assert not app.filters_expanded and not app.preview_filter_panel.winfo_manager()
-        assert action.cget("text") == "Filtres"
-        folded = str(action.cget("image"))
-
-        app.edition_filters[1].set(True)
-        app.edition_languages["en"].set(False)
-        assert action.cget("text") == "Filtres (2)"
-        assert app.filters_summary.cget("text") == "Foil · Éditions FR"
-        assert dynamic_attribute(action, "action_hint_text") == (
-            "Afficher les filtres · Foil · Éditions FR"
+        assert app.active_preview_types == {"Créatures", "Artefacts"}
+        assert _visible_items(app) == {id(cards[0]), id(cards[1])}
+        assert all(
+            app.preview_type_buttons[label].instate(["selected"])
+            for label in ("Créatures", "Artefacts")
+        )
+        # « Tout afficher » appears first, drawn like the other types.
+        assert everything.winfo_manager() == "place"
+        assert str(everything.cget("style")) == "PreviewType.TButton"
+        assert bool(everything.cget("image"))
+        app.root.update()
+        assert everything.winfo_x() < min(
+            button.winfo_x() for button in app.preview_type_buttons.values()
         )
 
-        action.invoke()
-        assert app.filters_expanded and str(action.cget("image")) != folded
-        assert app.filters_summary.cget("text") == ""
         app.preview_type_buttons["Créatures"].invoke()
-        assert action.cget("text") == "Filtres (3)"
+        assert app.active_preview_types == {"Artefacts"}
+        everything.invoke()
+        assert not app.active_preview_types
+        assert not everything.winfo_manager()
+        assert _visible_items(app) == {id(item) for item in cards}
 
-        app.preview_all_types.invoke()
-        app.edition_filters[1].set(False)
-        app.edition_languages["en"].set(True)
-        assert action.cget("text") == "Filtres"
+
+def test_search_cross_sits_inside_the_field_only_while_searching() -> None:
+    with _hidden_app() as app:
+        app.root.deiconify()
+        _install_virtual_items(app, _virtual_items(2))
+        app.root.update()
+        entry, clear = app.preview_search_entry, app.preview_search_clear
+        assert not clear.winfo_manager()
+
+        entry.insert(0, "test")
+        app.root.update()
+        assert clear.winfo_manager() == "place"
+        assert str(entry.cget("style")) == "Searching.TEntry"
+        # Small, inside the field, on its left.
+        assert clear.winfo_width() < 24
+        assert entry.winfo_rootx() < clear.winfo_rootx() < entry.winfo_rootx() + 12
+        assert entry.winfo_rooty() <= clear.winfo_rooty()
+        assert (
+            clear.winfo_rooty() + clear.winfo_height()
+            <= entry.winfo_rooty() + entry.winfo_height()
+        )
+
+        clear.invoke()
+        app.root.update()
+        assert app.preview_search_text.get() == ""
+        assert not clear.winfo_manager()
+        assert str(entry.cget("style")) == "TEntry"
 
 
 def test_preview_starts_with_six_columns_and_switches_using_the_segments() -> None:
@@ -277,7 +286,7 @@ def test_bulk_filter_restores_types_without_clearing_search() -> None:
         _make_card(cards[1], "Anneau", "Artifact")
         _install_virtual_items(app, cards)
         action = app.preview_all_types
-        assert action.instate(["disabled"])
+        assert not action.winfo_manager()
         app.preview_type_buttons["Créatures"].invoke()
         _search(app, "Anneau")
         assert not _visible_items(app)
@@ -455,3 +464,43 @@ def test_continuing_to_pdf_exits_single_card_quality_review() -> None:
         assert _visible_items(app) == {id(cards[0]), id(cards[1])}
         assert app.preview_type_buttons["Artefacts"].instate(["selected"])
         assert not app.preview_review_exit.winfo_manager()
+
+
+def test_filter_bar_labels_share_the_panel_background() -> None:
+    """« Extension », « Langues des éditions » et les cases ont le fond du panneau."""
+    with _hidden_app() as app:
+        style = gui.ttk.Style(app.root)
+        bar = app.extension_picker.master
+        panel = style.lookup(str(cast(gui.ttk.Frame, bar).cget("style")), "background")
+        assert panel == app.ui_colors["surface"]
+        widgets = [
+            child
+            for child in bar.winfo_children()
+            if isinstance(child, gui.ttk.Label | gui.ttk.Checkbutton)
+        ]
+        texts = {str(widget.cget("text")) for widget in widgets}
+        assert {"Extension", "Langues des éditions", "Foil"} <= texts
+        for widget in widgets:
+            assert style.lookup(str(widget.cget("style")), "background") == panel
+
+
+def test_tiles_open_the_edition_window_from_the_image_only() -> None:
+    """Plus de bouton « Choisir l’édition » sous le visuel : l’image suffit."""
+    with _hidden_app() as app:
+        cards = _virtual_items(1)
+        _install_virtual_items(app, cards)
+        _sync_virtual_tiles_now(app)
+        tile = cast(gui.ttk.Frame, cards[0]["tile"])
+        pending: list[gui.tk.Misc] = [tile]
+        labels: list[str] = []
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, gui.ttk.Button):
+                labels.append(str(widget.cget("text")))
+            pending.extend(widget.winfo_children())
+        assert not any("Choisir l’édition" in label for label in labels)
+        with patch.object(app, "_open_copy_editions") as open_editions:
+            cast(list[gui.ttk.Label], cards[0]["image_widgets"])[0].event_generate(
+                "<Button-1>"
+            )
+        open_editions.assert_called_once_with("card", cards[0]["grid_index"])

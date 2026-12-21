@@ -58,7 +58,8 @@ def test_header_leaves_most_of_a_full_hd_window_to_the_cards() -> None:
 def test_cards_start_to_show_at_1280_by_720() -> None:
     """À 1280×720, le canevas montre au moins le haut d’une rangée de cartes."""
     with _sized_app(1280, 720) as app:
-        assert _header_ratio(app) <= 0.30
+        # The filters are always shown now (two short rows): about a third.
+        assert _header_ratio(app) <= 0.34
         assert app.preview_canvas.winfo_height() >= 300
 
 
@@ -77,9 +78,10 @@ def test_minimum_window_keeps_every_control_usable() -> None:
         right = app.root.winfo_rootx() + app.root.winfo_width()
         controls = (
             app.add_cards_button,
+            app.custom_card_button,
             app.preview_search_entry,
-            app.preview_search_clear,
-            app.filters_toggle_button,
+            app.preview_filter_panel,
+            app.extension_picker,
             *app.preview_column_segments.winfo_children(),
             *app.preview_layout_segments.winfo_children(),
             app.clear_cache_button,
@@ -103,35 +105,6 @@ def test_minimum_window_keeps_every_control_usable() -> None:
         app.root.geometry(f"{width}x{height}")
         for _ in range(4):
             app.root.update()
-        assert app.preview_toolbar_wrapped
-
-
-def test_a_longer_folded_summary_wraps_the_toolbar_without_resizing() -> None:
-    """Le résumé replié élargit la barre : elle repasse sur deux lignes seule."""
-    with _hidden_app() as app:
-        app.root.deiconify()
-        app.root.geometry("1600x900+0+0")
-        _install_virtual_items(app, _virtual_items(4))
-        app._set_settings_expanded(False)  # pyright: ignore[reportPrivateUsage]
-        for _ in range(4):
-            app.root.update()
-        if app.preview_toolbar_wrapped:
-            pytest.skip("Barre déjà sur deux lignes à cette échelle.")
-        toolbar = app.preview_toolbar
-        needed = app._preview_toolbar_needed_width()  # pyright: ignore[reportPrivateUsage]
-        margin = app.root.winfo_width() - toolbar.winfo_width()
-        app.root.geometry(f"{needed + margin + 4}x900")
-        for _ in range(4):
-            app.root.update()
-        assert not app.preview_toolbar_wrapped
-
-        for variable in app.edition_filters:
-            variable.set(True)
-        app.edition_languages["en"].set(False)
-        app._update_filters_badge()  # pyright: ignore[reportPrivateUsage]
-        for _ in range(4):
-            app.root.update()
-        assert app.filters_summary.cget("text")
         assert app.preview_toolbar_wrapped
 
 
@@ -217,8 +190,8 @@ def test_every_preview_tool_is_still_reachable() -> None:
         assert app.list_hover_toggle.winfo_manager() == "pack"
         layouts[0].invoke()
 
-        app.filters_toggle_button.invoke()
         panel = app.preview_filter_panel
+        assert panel.winfo_manager() == "grid"
         checks = [
             widget
             for widget in panel.winfo_children()[1].winfo_children()
@@ -233,7 +206,6 @@ def test_every_preview_tool_is_still_reachable() -> None:
         ]
         checks[0].invoke()
         assert app.edition_filters[0].get()
-        assert app.filters_toggle_button.cget("text") == "Filtres (1)"
         assert str(app.extension_picker.cget("values")[0]) == "Toutes les extensions"
         app.preview_type_buttons["Créatures"].invoke()
         assert app.active_preview_types == {"Créatures"}
@@ -241,45 +213,7 @@ def test_every_preview_tool_is_still_reachable() -> None:
         assert not app.active_preview_types
 
 
-def test_escape_closes_the_filter_panel_from_inside_only() -> None:
-    with _hidden_app() as app:
-        app.root.deiconify()
-        _install_virtual_items(app, _virtual_items(2))
-        app.filters_toggle_button.invoke()
-        app.root.update()
-        panel = app.preview_filter_panel
-        close = app._close_filters_on_escape  # pyright: ignore[reportPrivateUsage]
-        # The OS may refuse the real focus to a background window: fake it.
-        with patch.object(app.root, "focus_get", return_value=app.extension_picker):
-            assert close(panel) == "break"
-        assert not app.filters_expanded and not panel.winfo_manager()
-
-        app.filters_toggle_button.invoke()
-        with patch.object(app.root, "focus_get", return_value=app.preview_search_entry):
-            assert close(panel) is None
-        assert app.filters_expanded
-
-        app.filters_toggle_button.invoke()
-        with patch.object(app.root, "focus_get", return_value=app.extension_picker):
-            assert close(panel) is None  # Already folded: Escape is left alone.
-        assert not app.filters_expanded
-        assert app.root.bind_all("<Escape>")
-
-
-def test_unticking_every_edition_language_is_not_a_filter() -> None:
-    """Aucune langue cochée montre toutes les éditions : rien n’est compté."""
-    with _hidden_app() as app:
-        for variable in app.edition_languages.values():
-            variable.set(False)
-        app._update_filters_badge()  # pyright: ignore[reportPrivateUsage]
-        assert app.filters_toggle_button.cget("text") == "Filtres"
-        app.edition_languages["fr"].set(True)
-        app._update_filters_badge()  # pyright: ignore[reportPrivateUsage]
-        assert app.filters_toggle_button.cget("text") == "Filtres (1)"
-        assert app.filters_summary.cget("text") == "Éditions FR"
-
-
-def test_a_new_preparation_clears_the_extension_from_the_badge() -> None:
+def test_a_new_preparation_resets_the_extension_filter() -> None:
     with _hidden_app() as app:
         items = _virtual_items(2)
         for item in items:
@@ -290,22 +224,18 @@ def test_a_new_preparation_clears_the_extension_from_the_badge() -> None:
         assert label in app.extension_picker.cget("values")
         app.extension_picker.set(label)
         app.extension_picker.event_generate("<<ComboboxSelected>>")
-        assert app.filters_toggle_button.cget("text") == "Filtres (1)"
 
         app._clear_preview()  # pyright: ignore[reportPrivateUsage]
-        assert app.filters_toggle_button.cget("text") == "Filtres"
-        assert app.filters_summary.cget("text") == ""
+        assert app.extension_picker.get() == "Toutes les extensions"
 
 
-def test_folded_state_survives_a_new_deck_and_theme_changes() -> None:
-    """Repli gardé pendant la session ; les couleurs suivent le thème."""
+def test_filters_stay_visible_through_a_new_deck_and_theme_changes() -> None:
+    """Les filtres restent affichés ; les couleurs suivent le thème."""
     with _hidden_app() as app:
+        assert app.preview_filter_panel.winfo_manager() == "grid"
         _install_virtual_items(app, _virtual_items(2))
-        app.filters_toggle_button.invoke()
         _install_virtual_items(app, _virtual_items(3))
-        assert (
-            app.filters_expanded and app.preview_filter_panel.winfo_manager() == "grid"
-        )
+        assert app.preview_filter_panel.winfo_manager() == "grid"
 
         style = ttk.Style(app.root)
         for _ in range(2):
@@ -315,7 +245,7 @@ def test_folded_state_survives_a_new_deck_and_theme_changes() -> None:
             assert (
                 style.lookup("PreviewTitle.TLabel", "background") == colors["surface"]
             )
-            assert app.filters_toggle_button.cget("image")
+            assert app.preview_all_types.cget("image")
 
 
 def test_labelled_actions_show_their_hint_on_keyboard_focus() -> None:
