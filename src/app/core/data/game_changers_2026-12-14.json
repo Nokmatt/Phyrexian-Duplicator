@@ -1,0 +1,32 @@
+{
+  "source": "https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-december-14-2026",
+  "updated": "2026-12-14",
+  "categories": {
+    "disruption": [
+      "Aura Shards", "Braids, Cabal Minion", "Cyclonic Rift", "Drannith Magistrate",
+      "Farewell", "Fierce Guardianship", "Force of Will", "Glacial Chasm",
+      "Grand Arbiter Augustin IV", "Humility", "Narset, Parter of Veils", "Notion Thief",
+      "Opposition Agent", "Orcish Bowmasters", "Teferi's Protection",
+      "Tergrid, God of Fright", "The Tabernacle at Pendrell Vale"
+    ],
+    "tutors": [
+      "Crop Rotation", "Demonic Consultation", "Demonic Tutor", "Enlightened Tutor",
+      "Entomb", "Gamble", "Gifts Ungiven", "Imperial Seal", "Intuition",
+      "Mystical Tutor", "Natural Order", "Survival of the Fittest", "Tainted Pact",
+      "Vampiric Tutor", "Worldly Tutor"
+    ],
+    "resource_advantage": [
+      "Bolas's Citadel", "Field of the Dead", "Griselbrand", "Jeska's Will",
+      "Mana Drain", "Necropotence", "Rhystic Study", "Seedborn Muse",
+      "Smothering Tithe", "Sylvan Primordial", "The One Ring"
+    ],
+    "permanent_fast_mana": [
+      "Ancient Tomb", "Chrome Mox", "Gaea's Cradle", "Gemstone Caverns",
+      "Grim Monolith", "Lion's Eye Diamond", "Mana Vault", "Mishra's Workshop",
+      "Mox Amber", "Mox Diamond", "Mox Opal", "Serra's Sanctum"
+    ],
+    "combo_pieces": [
+      "Ad Nauseam", "Displacer Kitten", "Thassa's Oracle", "Underworld Breach"
+    ]
+  }
+}
