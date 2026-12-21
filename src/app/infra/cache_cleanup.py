@@ -1,6 +1,7 @@
 """Remove downloaded card visuals so they are fetched again on demand."""
 
 import os
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,33 @@ def clear_directories(directories: Iterable[Path]) -> CleanupResult:
         if directory.is_dir() and not _is_link(directory):
             _empty(directory, totals)
     return CleanupResult(files=totals[0], freed_bytes=totals[1], failures=totals[2])
+
+
+def clear_downloads(directories: Iterable[Path]) -> CleanupResult:
+    """In configurable folders, never descend or remove unrelated files."""
+    files = freed = failures = 0
+    for directory in set(directories):
+        if not directory.is_dir() or _is_link(directory):
+            continue
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            failures += 1
+            continue
+        for path in entries:
+            if not re.fullmatch(
+                r"[a-f0-9]{64}\.(?:img|png|webp)(?:\.part)?", path.name
+            ):
+                continue
+            try:
+                if not _is_link(path) and path.is_file():
+                    size = path.stat().st_size
+                    path.unlink()
+                    freed += size
+                    files += 1
+            except OSError:
+                failures += 1
+    return CleanupResult(files, freed, failures)
 
 
 def directory_size(directories: Iterable[Path]) -> int:

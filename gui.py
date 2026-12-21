@@ -64,7 +64,7 @@ from src.app.core.edition_gallery import (
     stack_faces,
 )
 from src.app.core.mana_cost import mana_symbols
-from src.app.infra import cache_cleanup, perf_trace, saved_decks
+from src.app.infra import cache_cleanup, perf_trace, saved_decks, storage
 
 BASE_DIR = Path(__file__).resolve().parent
 APP_NAME = "Phyrexian Duplicator"
@@ -80,15 +80,31 @@ DATA_DIR_OVERRIDE = (
     Path(os.environ[DATA_DIR_ENV]).expanduser().resolve()
     if os.environ.get(DATA_DIR_ENV) else None
 )
-WORK_DIR = (
-    DATA_DIR_OVERRIDE / "output" if DATA_DIR_OVERRIDE is not None
-    else (user_data_path(APP_NAME, appauthor=False) / "output") if FROZEN
-    else BASE_DIR / "output"
-)
-CACHE_DIR = WORK_DIR / "cache"
-PREVIEW_DIR = CACHE_DIR / "previews"
-# Full-size card images the generator downloads for the PDF.
-IMAGES_DIR = CACHE_DIR.parent / "images"
+DATA_HOME = DATA_DIR_OVERRIDE or user_data_path(APP_NAME, appauthor=False)
+SETTINGS_FILE = DATA_HOME / "folders.json"
+DEFAULT_FOLDERS = {
+    "session": DATA_HOME,
+    "decks": (DATA_DIR_OVERRIDE or (Path(sys.executable).resolve().parent if FROZEN else BASE_DIR)) / "decks",
+    "work": (DATA_HOME if FROZEN or DATA_DIR_OVERRIDE else BASE_DIR) / "output",
+    "downloads": DATA_HOME / "downloads" if DATA_DIR_OVERRIDE else user_downloads_path(),
+}
+SETTINGS_ERROR = None
+try:
+    FOLDER_CHOICES = storage.load(SETTINGS_FILE)
+    if FOLDER_CHOICES:
+        storage.check_layout(storage.locations(DEFAULT_FOLDERS, FOLDER_CHOICES))
+except (ValueError, OSError) as exc:
+    FOLDER_CHOICES = {}
+    SETTINGS_ERROR = str(exc)
+FOLDERS = storage.locations(DEFAULT_FOLDERS, FOLDER_CHOICES)
+WORK_DIR = FOLDERS["work"]
+CACHE_DIR = FOLDERS["cache"]
+PREVIEW_DIR = FOLDERS["previews"]
+IMAGES_DIR = FOLDERS["images"]
+CACHE_OVERRIDES = {key: FOLDERS[key] for key in ("gatherer", "scryfall", "previews")
+                   if key in FOLDER_CHOICES}
+if CACHE_OVERRIDES:
+    generator.configure_cache(CACHE_DIR, CACHE_OVERRIDES)
 UI_EVENT_BUDGET_MS = 8.0
 SETTINGS_TITLE = "Paramètres de la prochaine préparation"
 PREVIEW_TILE_BIND_BUDGET_MS = 6.0
@@ -1229,10 +1245,8 @@ class DeckPrintApp:
         self.resume_items = None
         self.copy_popup_sizes = {}
         self.copy_popup_ratios: dict[bool, float] = {}
-        self.output_dir = tk.StringVar(value=str(
-            DATA_DIR_OVERRIDE / "downloads" if DATA_DIR_OVERRIDE is not None
-            else user_downloads_path()
-        ))
+        self.folder_choices = FOLDER_CHOICES.copy()
+        self.output_dir = tk.StringVar(value=str(FOLDERS["downloads"]))
         self.include_tokens = tk.BooleanVar(value=True)
         self.language_fr = tk.BooleanVar(value=True)
         self.language_en = tk.BooleanVar(value=True)
@@ -2169,6 +2183,9 @@ class DeckPrintApp:
         self.notebook.add(self.pdf_tab, text="2. Génération du PDF")
         self.notebook.add(self.decks_tab, text="Gestion des decks")
         self.notebook.add(self.log_tab, text="Journal")
+        self.folders_button = ttk.Button(outer, text="⚙", width=3, style="Quiet.TButton",
+                                         command=self._open_storage_settings)
+        self.folders_button.place(relx=1, x=-2, y=1, anchor="ne")
         self._build_preparation_tab()
         self._build_pdf_tab()
         self._build_saved_decks_tab()
@@ -3509,6 +3526,105 @@ class DeckPrintApp:
             self.deck_text.grid_remove()
             self.url_entry.grid()
 
+    def _open_storage_settings(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title("Dossiers de l’application")
+        dialog.transient(self.root)
+        dialog.resizable(True, False)
+        panel = ttk.Frame(dialog, padding=14)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(1, weight=1)
+        ttk.Label(panel, text="Enregistrement automatique · Effet au prochain démarrage",
+                  style="Section.TLabel").grid(row=0, columnspan=4, sticky="w")
+        ttk.Label(panel, text="Les fichiers existants ne sont pas déplacés. Les images d’une sauvegarde restent avec son JSON.",
+                  wraplength=690).grid(row=1, columnspan=4, sticky="w", pady=(3, 10))
+        fields = {}
+        buttons = []
+        status = tk.StringVar()
+        pending = False
+
+        def refresh():
+            paths = storage.locations(DEFAULT_FOLDERS, self.folder_choices)
+            for key, field in fields.items():
+                field.set(str(paths[key]))
+
+        def change(key, reset=False):
+            nonlocal pending
+            choices = self.folder_choices.copy()
+            if reset:
+                choices.pop(key, None)
+            else:
+                value = filedialog.askdirectory(parent=dialog, title=storage.LABELS[key],
+                                                initialdir=fields[key].get())
+                if not value:
+                    return
+                choices[key] = Path(value)
+            if choices == self.folder_choices:
+                return
+            pending = True
+            for button in buttons:
+                button.configure(state="disabled")
+            status.set("Enregistrement…")
+            result = queue.SimpleQueue()
+
+            def write():
+                try:
+                    storage.check_layout(storage.locations(DEFAULT_FOLDERS, choices))
+                    storage.save(SETTINGS_FILE, choices, key)
+                except Exception as exc:
+                    result.put(exc)
+                else:
+                    result.put(None)
+
+            def done():
+                nonlocal pending
+                try:
+                    error = result.get_nowait()
+                except queue.Empty:
+                    dialog.after(40, done)
+                    return
+                pending = False
+                for button in buttons:
+                    button.configure(state="normal")
+                if error is not None:
+                    status.set("Modification non enregistrée")
+                    messagebox.showerror("Dossier indisponible", str(error), parent=dialog)
+                    return
+                self.folder_choices = choices
+                refresh()
+                status.set("Enregistré · Redémarre l’application pour appliquer les changements.")
+
+            threading.Thread(target=write, daemon=True).start()
+            dialog.after(40, done)
+
+        def close():
+            if pending:
+                dialog.after(60, close)
+            else:
+                dialog.destroy()
+
+        for row, (key, label) in enumerate(storage.LABELS.items(), 2):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w")
+            fields[key] = tk.StringVar()
+            ttk.Entry(panel, textvariable=fields[key], state="readonly", width=52).grid(
+                row=row, column=1, sticky="ew", padx=8, pady=2)
+            for column, (text, reset) in enumerate((("Choisir…", False), ("Par défaut", True)), 2):
+                button = ttk.Button(panel, text=text, style="Quiet.TButton",
+                                    command=lambda k=key, r=reset: change(k, r))
+                button.grid(row=row, column=column, padx=2)
+                buttons.append(button)
+        refresh()
+        footer = len(fields) + 2
+        ttk.Label(panel, textvariable=status).grid(row=footer, columnspan=3, sticky="w")
+        ttk.Button(panel, text="Fermer", command=close, style="Accent.TButton").grid(
+            row=footer, column=3, pady=(10, 0))
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.bind("<Escape>", lambda _event: close())
+        self._center_dialog(dialog)
+        dialog.deiconify()
+        dialog.grab_set()
+
     def _center_dialog(
         self, dialog: tk.Toplevel, size: tuple[int, int] | None = None,
         work: tuple[int, int, int, int] | None = None,
@@ -3619,7 +3735,7 @@ class DeckPrintApp:
                 dpi = min(image.width / 2.5, image.height / 3.5)
             data = source.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
-            directory = WORK_DIR / "custom-assets"
+            directory = FOLDER_CHOICES.get("assets", WORK_DIR / "custom-assets")
             directory.mkdir(parents=True, exist_ok=True)
             target = directory / (digest + source.suffix.lower())
             if not target.exists():
@@ -3912,7 +4028,9 @@ class DeckPrintApp:
             # Always report back, or the button would stay disabled.
             try:
                 result: cache_cleanup.CleanupResult | Exception = (
-                    cache_cleanup.clear_directories((PREVIEW_DIR, IMAGES_DIR))
+                    cache_cleanup.clear_downloads((PREVIEW_DIR, IMAGES_DIR))
+                    if FOLDER_CHOICES.keys() & {"cache", "work", "previews", "images"}
+                    else cache_cleanup.clear_directories((PREVIEW_DIR, IMAGES_DIR))
                 )
             except Exception as exc:
                 result = exc
@@ -4007,8 +4125,8 @@ class DeckPrintApp:
         return True
 
     def _default_decks_directory(self) -> Path:
-        if DATA_DIR_OVERRIDE is not None:
-            directory = DATA_DIR_OVERRIDE / "decks"
+        if DATA_DIR_OVERRIDE is not None or "decks" in FOLDER_CHOICES:
+            directory = FOLDERS["decks"]
             directory.mkdir(parents=True, exist_ok=True)
             return directory
         root = Path(sys.executable).resolve().parent if FROZEN else BASE_DIR
@@ -4480,7 +4598,7 @@ class DeckPrintApp:
         self.include_tokens.set(data.get("include_tokens", True))
         self.language_fr.set("fr" in data.get("languages", ["fr", "en"]))
         self.language_en.set("en" in data.get("languages", ["fr", "en"]))
-        self.output_dir.set(data["output"])
+        self.output_dir.set(str(FOLDER_CHOICES.get("downloads", data["output"])))
         self.pdf_name.set(data["pdf_name"])
         self.auto_pdf_name = data["auto_pdf_name"]
         self.custom_back_uri.set(data.get("custom_back", ""))
@@ -6533,7 +6651,7 @@ class DeckPrintApp:
             ))
         return entries
 
-    def _refresh_copy_gallery(self, state: dict | None = None, *, reset: bool = False) -> None:
+    def _refresh_copy_gallery(self, state: dict | None = None, *, reset: bool = False, renumbered: bool = False) -> None:
         """Show the printings the filters keep, with their current resolution."""
         state = state or self.copy_popup_state
         if state is None or self.copy_popup_state is not state:
@@ -6543,8 +6661,12 @@ class DeckPrintApp:
         entries = self._gallery_entries(item, indices)
         gallery = state["gallery"]
         selected = state["rows"][state["active_copy"]]["choice"].current()
-        if reset:
-            gallery.set_entries(entries, selected)
+        if reset or renumbered:
+            # An explicit opening starts at the top. Background additions can
+            # renumber candidates, but must not interrupt manual scrolling.
+            gallery.set_entries(entries, selected, reveal=False)
+            if reset:
+                gallery.scroll_to(0)
         else:
             gallery.update_entries(entries)
         count_text = (
@@ -7179,7 +7301,7 @@ class DeckPrintApp:
                 ticket.set()
             state["thumb_tickets"].clear()
             state["gallery"].clear_thumbnails()
-        self._refresh_copy_gallery(state, reset=reset)
+        self._refresh_copy_gallery(state, renumbered=reset)
         if state["copy_list"] is not None:
             for index in range(len(state["rows"])):
                 state["copy_list"].set_row(index, self._copy_row(state, index))
@@ -8441,10 +8563,14 @@ class DeckPrintApp:
         # The standalone executable runs the generator itself, in a child process.
         generator_entry = GENERATE_FLAG if FROZEN else str(BASE_DIR / "prototype.py")
         command = [str(executable), generator_entry,
-                   "--out", str(CACHE_DIR.parent), "--cache-dir", str(CACHE_DIR),
+                   "--out", str(WORK_DIR if "cache" in FOLDER_CHOICES else CACHE_DIR.parent), "--cache-dir", str(CACHE_DIR),
                    "--pdf-path", str(pdf_path),
                    "--prepared-deck", str(prepared_path), "--selections", str(selection_path),
                    "--languages", ",".join(sorted(self.prepared_languages))]
+        if "images" in FOLDER_CHOICES:
+            command.extend(["--images-dir", str(IMAGES_DIR)])
+        for key, path in CACHE_OVERRIDES.items():
+            command.extend([f"--{key}-dir", str(path)])
         if self.pdf_duplex.get():
             command.append("--duplex")
             if self.custom_back_uri.get():
@@ -8894,8 +9020,9 @@ def main():
     # Prime the small, read-only catalog before Tk starts servicing events.
     generator.token_artwork_index()
     root = tk.Tk()
-    data_dir = DATA_DIR_OVERRIDE or user_data_path(APP_NAME, appauthor=False)
-    DeckPrintApp(root, session_path=data_dir / "last-deck.json")
+    if SETTINGS_ERROR:
+        messagebox.showwarning("Dossiers par défaut", f"Réglages illisibles. {SETTINGS_ERROR}", parent=root)
+    DeckPrintApp(root, session_path=FOLDERS["session"] / "last-deck.json")
     root.mainloop()
 
 
