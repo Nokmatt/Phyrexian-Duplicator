@@ -119,6 +119,28 @@ def test_scryfall_batches_and_caches_by_query(tmp_path: Path) -> None:
     ]
 
 
+def test_unpriced_printings_take_the_price_of_the_default_printing(
+    tmp_path: Path,
+) -> None:
+    french: dict[str, object] = {
+        **SCRYFALL_CARD,
+        "id": "fr-id",
+        "lang": "fr",
+        "prices": {},
+    }
+    english: dict[str, object] = {
+        **SCRYFALL_CARD,
+        "id": "en-id",
+        "prices": {"eur": "0.25"},
+    }
+    session = FakeSession([(200, {"data": [french]}), (200, {"data": [english]})])
+    oracle = ScryfallOracle(client(session, tmp_path))
+    found = oracle.resolve([CardQuery("Délivreur de secrets", "fr-id")])
+    card = found["délivreur de secrets"]
+    assert card.price == 0.25
+    assert session.sent[1][2] == {"identifiers": [{"name": "Delver of Secrets"}]}
+
+
 def test_server_errors_become_source_unavailable(tmp_path: Path) -> None:
     session = FakeSession([(503, {}), (503, {}), (500, {})])
     with pytest.raises(SourceUnavailable):

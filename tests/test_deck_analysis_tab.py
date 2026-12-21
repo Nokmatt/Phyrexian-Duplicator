@@ -127,8 +127,11 @@ def test_role_click_filters_the_card_list() -> None:
         tab.role_choice.set("Terrains")
         tab._clear_filters()  # pyright: ignore[reportPrivateUsage] -- resets every filter
         assert len(tab.card_table.get_children()) == everything
+        assert tab.filter_text.get() == "100 cartes"
         tab.search.set("filler 1")
         assert 0 < len(tab.card_table.get_children()) < everything
+        assert tab.filter_text.get().startswith("Filtre actif : « filler 1 »")
+        assert tab.filter_text.get().endswith("sur 100")
     finally:
         root.destroy()
 
