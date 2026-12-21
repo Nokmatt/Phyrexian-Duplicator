@@ -2,6 +2,15 @@
 """Two-step desktop interface for preparing and printing an MTG deck."""
 from __future__ import annotations
 
+# A double-click may use the system Python instead of the synced environment.
+# Relaunch before importing any application dependency (including Pydantic).
+if __name__ == "__main__":
+    from pathlib import Path as _StartupPath
+
+    from src.app.infra.source_startup import relaunch_in_project_environment
+
+    relaunch_in_project_environment(_StartupPath(__file__).resolve().parent)
+
 # Python 3.15+ loads these on first use (PEP 810), off the startup path;
 # older versions ignore the list.
 __lazy_modules__ = ["concurrent.futures", "glob", "requests", "webbrowser"]
