@@ -23,7 +23,7 @@ from edition_gallery import CopyList, CopyRow, EditionGallery
 from tests.support import dynamic_attribute
 from tests.test_edition_previews import (
     LocalDeck,
-    finish_dialog,
+    close_dialog,
     photo_size,
     popup_rows,
     shown,
@@ -119,7 +119,7 @@ def test_two_panes_share_the_width_and_remember_the_sash(tmp_path: Path) -> None
         panes.event_generate("<ButtonRelease-1>")
         window.geometry("1000x720")
         window.update()
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
         assert cast(
             dict[bool, tuple[int, int]], dynamic_attribute(app, "copy_popup_sizes")
         )[True] == (1000, 720)
@@ -133,7 +133,7 @@ def test_two_panes_share_the_width_and_remember_the_sash(tmp_path: Path) -> None
         window.update()
         assert (window.winfo_width(), window.winfo_height()) == (1000, 720)
         assert sash(panes) / panes.winfo_width() == pytest.approx(0.5, abs=0.02)
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_click_selects_and_hover_previews_until_the_pointer_leaves(
@@ -166,7 +166,7 @@ def test_click_selects_and_hover_previews_until_the_pointer_leaves(
         assert row["selected_id"] == "two" and gallery.selected == 1
         wait_for(app.root, lambda: row.get("photo") is not selected_photo)
         assert shown(image) == str(row["photo"])
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert deck.item["copy_printing_ids"] == ["two"]
 
 
@@ -191,7 +191,7 @@ def test_selected_cell_is_marked_by_more_than_color(tmp_path: Path) -> None:
             and item_option(canvas, item, "outline") == app.ui_colors["accent"]
         }
         assert borders == {3.0}
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_sources_are_told_apart_by_text_and_tint(tmp_path: Path) -> None:
@@ -203,7 +203,7 @@ def test_sources_are_told_apart_by_text_and_tint(tmp_path: Path) -> None:
         sources = [entry.source for entry in gallery.entries]
         assert sources[:2] == ["Gatherer", "Scryfall"]
         assert [entry.scryfall for entry in gallery.entries][:2] == [False, True]
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 @pytest.mark.parametrize("dark", [False, True], ids=["clair", "sombre"])
@@ -231,7 +231,7 @@ def test_dpi_capsules_use_the_theme_colors(tmp_path: Path, dark: bool) -> None:
             "150 DPI !": colors["warning"],
             "DPI ?": colors["muted"],
         }
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_five_hundred_printings_open_fast_with_bounded_widgets(tmp_path: Path) -> None:
@@ -287,7 +287,7 @@ def test_five_hundred_printings_open_fast_with_bounded_widgets(tmp_path: Path) -
                 if index not in cast(dict[int, object], state["thumb_tickets"])
             )
             assert len(gallery.drawn) <= 18
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_thumbnail_downloads_the_reduced_scryfall_image(tmp_path: Path) -> None:
@@ -324,10 +324,10 @@ def test_thumbnail_downloads_the_reduced_scryfall_image(tmp_path: Path) -> None:
         assert [uri for uri in downloads if "/x/new." in uri] == [small]
         width, height = photo_size(gallery.photos[3])
         assert width <= 146 and height <= 204
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
-def test_keyboard_moves_applies_and_cancels(tmp_path: Path) -> None:
+def test_keyboard_moves_are_kept_and_escape_closes(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
@@ -348,36 +348,40 @@ def test_keyboard_moves_applies_and_cancels(tmp_path: Path) -> None:
         assert row["selected_id"] == "two"
         canvas.event_generate("<Escape>")
         assert dynamic_attribute(app, "copy_popup_state") is None
-        assert deck.item.get("copy_printing_ids") in (None, ["front"])
+        assert deck.item["copy_printing_ids"] == ["two"]
 
         state = deck.open_dialog(app)
         canvas = gallery_of(state).canvas
         canvas.focus_force()
         app.root.update()
-        canvas.event_generate("<Right>")
+        canvas.event_generate("<Left>")
         canvas.event_generate("<Return>")
         assert dynamic_attribute(app, "copy_popup_state") is None
-        assert deck.item["copy_printing_ids"] == ["two"]
+        assert deck.item["copy_printing_ids"] == ["front"]
+
+
+def _last_option(options: list[int]) -> int:
+    return options[-1]
 
 
 def test_enter_on_a_focused_button_presses_that_button(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
-        cancel = next(
+        button = next(
             widget
-            for widget in cast(ttk.Frame, state["footer_end"]).winfo_children()
-            if isinstance(widget, ttk.Button) and widget.cget("text") == "Annuler"
+            for widget in cast(ttk.Frame, state["list_pane"]).winfo_children()
+            for widget in (widget, *widget.winfo_children())
+            if isinstance(widget, ttk.Button) and widget.cget("text") == "Aléatoire"
         )
-        choose = cast(
-            Callable[[int, int], None], dynamic_attribute(app, "_select_copy_edition")
-        )
-        choose(0, 1)
-        cancel.focus_force()
+        button.focus_force()
         app.root.update()
-        cancel.event_generate("<Return>")
-        assert dynamic_attribute(app, "copy_popup_state") is None
-        assert deck.item.get("copy_printing_ids") in (None, ["front"])
+        with patch.object(gui.random, "choice", side_effect=_last_option):
+            button.event_generate("<Return>")
+        # The button ran: the window stays open on the new printing.
+        assert dynamic_attribute(app, "copy_popup_state") is state
+        assert popup_rows(state)[0]["selected_id"] == "broken"
+        close_dialog(state)
 
 
 def test_wheel_over_the_list_pane_scrolls_the_list(tmp_path: Path) -> None:
@@ -399,7 +403,7 @@ def test_wheel_over_the_list_pane_scrolls_the_list(tmp_path: Path) -> None:
         with patch.object(window, "winfo_containing", return_value=image):
             image.event_generate("<MouseWheel>", delta=-120)
         assert scrolled(gallery) == top
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 @pytest.mark.usefixtures("large_screen")
@@ -441,28 +445,29 @@ def test_every_size_keeps_the_card_the_list_and_the_footer_visible(
                 assert x + widget.winfo_width() <= window.winfo_width()
                 assert y + widget.winfo_height() <= window.winfo_height()
             pending.extend(widget.winfo_children())
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
-def test_apply_all_stages_active_edition_and_allows_cancel(tmp_path: Path) -> None:
-    """Only the current card changes, and only after confirming the dialog."""
+def test_apply_all_gives_every_copy_the_active_edition(tmp_path: Path) -> None:
+    """« Appliquer à tous » change les exemplaires ; le deck suit à la fermeture."""
     deck = LocalDeck(tmp_path, 3)
     with deck.visible(tmp_path) as app:
-        for confirm in (False, True):
-            state = deck.open_dialog(app)
-            copies = copy_list_of(state)
-            app.root.update()
-            x, y = row_point(copies, 2)
-            copies.canvas.event_generate("<Button-1>", x=x, y=y)
-            gallery_of(state).choose(1)
-            button = cast(ttk.Button, state["apply_all"])
-            assert button.winfo_viewable()
-            button.invoke()
-            assert state["active_copy"] == 2
-            assert [row.candidate for row in copies.rows] == [1, 1, 1]
-            assert [row["selected_id"] for row in popup_rows(state)] == ["two"] * 3
-            finish_dialog(state, "Appliquer" if confirm else "Annuler")
-            assert deck.item["copy_printing_ids"] == ["two" if confirm else "front"] * 3
+        state = deck.open_dialog(app)
+        copies = copy_list_of(state)
+        app.root.update()
+        x, y = row_point(copies, 2)
+        copies.canvas.event_generate("<Button-1>", x=x, y=y)
+        gallery_of(state).choose(1)
+        button = cast(ttk.Button, state["apply_all"])
+        assert button.winfo_viewable()
+        button.invoke()
+        app.root.update()
+        assert state["active_copy"] == 2
+        assert [row.candidate for row in copies.rows] == [1, 1, 1]
+        assert [row["selected_id"] for row in popup_rows(state)] == ["two"] * 3
+        assert dynamic_attribute(app, "copy_popup_state") is state
+        close_dialog(state)
+        assert deck.item["copy_printing_ids"] == ["two"] * 3
 
 
 def test_single_copy_needs_no_apply_all_button(tmp_path: Path) -> None:
@@ -510,7 +515,7 @@ def test_copy_list_edits_one_copy_at_a_time(tmp_path: Path) -> None:
         assert state["active_copy"] == 1
         copies.canvas.event_generate("<Right>")
         assert state["active_copy"] == 1
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert deck.item["copy_printing_ids"] == ["front", "front", "two"]
 
 
@@ -534,7 +539,7 @@ def test_copy_list_shows_the_thumbnail_of_each_chosen_printing(
         # Another printing for one copy brings its own thumbnail.
         gallery_of(state).choose(1)
         wait_for(app.root, lambda: bool(copies.photos.get(1)))
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_wheel_over_the_copy_list_scrolls_it_not_the_gallery(tmp_path: Path) -> None:
@@ -559,7 +564,7 @@ def test_wheel_over_the_copy_list_scrolls_it_not_the_gallery(tmp_path: Path) -> 
         copies.canvas.event_generate("<End>")
         assert state["active_copy"] == 29
         assert yview()[1] > 0.99
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_a_single_copy_has_no_list(tmp_path: Path) -> None:
@@ -567,7 +572,7 @@ def test_a_single_copy_has_no_list(tmp_path: Path) -> None:
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
         assert state["copy_list"] is None
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_filters_update_the_list_and_its_count(tmp_path: Path) -> None:
@@ -579,18 +584,15 @@ def test_filters_update_the_list_and_its_count(tmp_path: Path) -> None:
         assert count.cget("text") == "3 éditions"
         foil = next(
             widget
-            for widget in cast(ttk.Frame, state["list_pane"])
-            .winfo_children()[0]
-            .winfo_children()[0]
-            .winfo_children()
-            if isinstance(widget, ttk.Checkbutton) and widget.cget("text") == "Foil"
+            for widget in cast(list[ttk.Checkbutton], state["switches"])
+            if widget.cget("text") == "Foil"
         )
         foil.invoke()
         assert count.cget("text") == "1 édition"
         assert [entry.candidate for entry in gallery_of(state).entries] == [1]
         foil.invoke()
         assert count.cget("text") == "3 éditions"
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def hover(app: gui.DeckPrintApp) -> Callable[[int | None], None]:
@@ -616,7 +618,7 @@ def test_new_printings_during_a_hover_end_that_hover(tmp_path: Path) -> None:
         time.sleep(0.15)
         app.root.update()  # Aucun aperçu périmé ni IndexError différé.
         assert shown(cast(ttk.Label, state["image"])) == str(row["photo"])
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_leaving_the_list_restores_the_status_of_a_choice_without_image(
@@ -633,7 +635,7 @@ def test_leaving_the_list_restores_the_status_of_a_choice_without_image(
         hover(app)(None)
         assert not shown(image)
         assert image.cget("text") == "Aucun visuel disponible"
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_keyboard_choice_replaces_the_hovered_image(tmp_path: Path) -> None:
@@ -662,7 +664,7 @@ def test_keyboard_choice_replaces_the_hovered_image(tmp_path: Path) -> None:
         assert gallery.hovered is None
         wait_for(app.root, lambda: row.get("photo") is not front_photo)
         assert shown(image) == str(row["photo"])
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_wheel_over_the_scrollbar_scrolls_the_list(tmp_path: Path) -> None:
@@ -675,7 +677,7 @@ def test_wheel_over_the_scrollbar_scrolls_the_list(tmp_path: Path) -> None:
         gallery.scrollbar.event_generate("<MouseWheel>", delta=-120)
         app.root.update()
         assert scrolled(gallery) > 0
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_a_measurement_changing_the_filtered_list_keeps_the_scroll(
@@ -709,7 +711,7 @@ def test_a_measurement_changing_the_filtered_list_keeps_the_scroll(
         assert len(gallery.entries) == len(deck.cards)
         assert scrolled(gallery) == pytest.approx(before, abs=0.1)
         app.edition_filters[2].set(False)
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_a_failed_thumbnail_is_not_downloaded_again(tmp_path: Path) -> None:
@@ -745,7 +747,7 @@ def test_a_failed_thumbnail_is_not_downloaded_again(tmp_path: Path) -> None:
             app.root.update()
             assert len(attempts) == tried
             assert gallery.photos.get(3, "absent") is None
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 @pytest.mark.parametrize("quantity", [1, 3])
@@ -806,7 +808,7 @@ def test_dpi_results_preserve_visible_gallery_position(
             1
         ] - gallery.canvas.canvasy(0)
         assert offset == pytest.approx(before, abs=1)
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_custom_edition_applies_to_one_copy_and_keeps_dpi(tmp_path: Path) -> None:
@@ -825,7 +827,7 @@ def test_custom_edition_applies_to_one_copy_and_keeps_dpi(tmp_path: Path) -> Non
         copies = copy_list_of(state)
         assert copies.rows[0].dpi == "300 DPI"
         window = cast(tk.Toplevel, state["window"])
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert not window.winfo_exists()
         assert dynamic_attribute(app, "copy_popup_state") is None
         assert (
@@ -860,7 +862,7 @@ def test_each_copy_shows_its_own_measured_dpi(tmp_path: Path) -> None:
         copies = copy_list_of(state)
         assert [row.dpi for row in copies.rows] == ["300 DPI", "220 DPI"]
         assert rows[1]["selected_id"] == "two"
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 
@@ -877,7 +879,7 @@ def test_custom_image_wide_transparent_can_be_selected(tmp_path: Path) -> None:
         cast(Callable[[], None], dynamic_attribute(app, "_add_custom_edition"))()
         wait_for(app.root, lambda: popup_rows(state)[0].get("photo") is not None)
         assert str(popup_rows(state)[0]["selected_id"]).startswith("custom-")
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert cast(list[str], deck.item["copy_printing_ids"])[0].startswith("custom-")
 
 
@@ -898,7 +900,7 @@ def test_custom_image_error_keeps_edition_window_usable(tmp_path: Path) -> None:
         warning.assert_called_once()
         assert len(deck.cards) == 3
         assert popup_rows(state)[0]["selected_id"] == "front"
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_failed_apply_keeps_window_open_and_cancel_works(tmp_path: Path) -> None:
@@ -913,11 +915,11 @@ def test_failed_apply_keeps_window_open_and_cancel_works(tmp_path: Path) -> None
             patch.object(app, "_variant_changed", side_effect=tk.TclError("index")),
             patch.object(gui.messagebox, "showerror") as warning,
         ):
-            finish_dialog(state, "Appliquer")
+            close_dialog(state)
         warning.assert_called_once()
         assert window.winfo_exists()
         assert dynamic_attribute(app, "copy_popup_state") is state
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
         assert not window.winfo_exists()
 
 
@@ -963,3 +965,50 @@ def test_copy_list_dpi_text_fits_in_row(tmp_path: Path) -> None:
             if item_type(item) == "text" and item_text(item, "text") == "TRK · 297 DPI"
         )
         assert canvas.bbox(label)[2] <= copies.row_box(0)[2]
+
+
+def test_switches_sit_beside_the_custom_visual_and_removal_is_a_large_icon(
+    tmp_path: Path,
+) -> None:
+    """Interrupteurs à côté de « Visuel personnalisé » ; corbeille agrandie."""
+    deck = LocalDeck(tmp_path, 2)
+    with deck.visible(tmp_path) as app:
+        state = deck.open_dialog(app)
+        app.root.update()
+        switches = cast(list[ttk.Checkbutton], state["switches"])
+        assert [switch.cget("text") for switch in switches] == [
+            "Full art", "Foil", "200 DPI ou plus", "FR", "EN",
+        ]
+        styles = {str(switch.cget("style")) for switch in switches}
+        assert styles == {"Switch.TCheckbutton"}
+        summary = cast(ttk.Frame, state["summary"])
+        custom = next(
+            widget
+            for widget in summary.winfo_children()
+            if isinstance(widget, ttk.Button)
+            and widget.cget("text") == "+ Visuel personnalisé"
+        )
+        assert all(switch.master is summary for switch in switches)
+        # First switch on the custom visual's line, right after it.
+        first = switches[0]
+        assert first.winfo_rootx() > custom.winfo_rootx() + custom.winfo_width()
+        assert abs(
+            (first.winfo_rooty() + first.winfo_height() / 2)
+            - (custom.winfo_rooty() + custom.winfo_height() / 2)
+        ) <= 2
+        for switch in switches:
+            assert switch.winfo_viewable()
+        switches[1].invoke()
+        assert app.edition_filters[1].get()
+        switches[1].invoke()
+
+        remove = cast(ttk.Button, state["remove_copies"])
+        previous = cast(ttk.Button, state["apply_previous"])
+        assert remove.cget("text") == "Retirer de l’impression…"
+        assert str(remove.cget("compound")) == "image"
+        icon = str(remove.cget("image")[0])
+        assert int(remove.tk.call("image", "height", icon)) == gui.COPY_REMOVE_ICON_SIZE
+        # A little taller than the icons beside it.
+        assert 0 < gui.COPY_REMOVE_ICON_SIZE - gui.ACTION_ICON_SIZE <= 4
+        assert abs(remove.winfo_height() - previous.winfo_height()) <= 2
+        close_dialog(state)

@@ -75,9 +75,6 @@ def _filters(context: Context, handle: AppHandle) -> None:
         "filter.all",
         lambda: call(handle.app, "_toggle_all_preview_types"),
     )
-    panel = cast(ttk.Button, attr(handle.app, "filters_toggle_button"))
-    measure_action(context, handle, "filter.panel_open", panel.invoke)
-    measure_action(context, handle, "filter.panel_close", panel.invoke)
 
 
 def _quantities(context: Context, handle: AppHandle) -> None:
