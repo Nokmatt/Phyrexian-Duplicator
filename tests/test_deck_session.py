@@ -199,6 +199,35 @@ def test_saved_deck_reopens_with_quantities_editions_and_copy_choices(
             assert tokens[0]["quantity"] == 2
 
 
+def test_saved_token_gains_french_art_without_losing_choices(tmp_path: Path) -> None:
+    result = _prepared_result()
+    token = cast(list[dict[str, object]], result["tokens"])[0]
+    token.update(name="Treasure", oracle_id="3c549374-6c37-42e0-8d88-a8555d46732d")
+    token["copy_printing_ids"] = ["old", "custom"]
+    token["candidates"] = [{"id": "old", "lang": "en"}, {"id": "custom", "lang": "fr"}]
+    token["selected"] = {"id": "old", "lang": "en"}
+    path = tmp_path / "saved.json"
+    deck_session.save_session(path, _session_payload(deck=result))
+    with (
+        _hidden_app() as app,
+        patch.object(app, "_queue_preview"),
+        patch.object(app, "_maybe_search_placeholder_editions"),
+        patch.object(app, "_schedule_quality_refresh"),
+    ):
+        restore = cast(
+            Callable[[Path], None], dynamic_attribute(app, "_restore_session_file")
+        )
+        restore(path)
+        restored = cast(
+            list[dict[str, object]], dynamic_attribute(app, "token_items")
+        )[0]
+        assert restored["copy_printing_ids"] == ["old", "custom"]
+        assert restored["selected"] == token["selected"]
+        variants = cast(list[dict[str, object]], restored["candidates"])
+        assert len({c["id"] for c in variants}) == len(variants)
+        assert any(c["id"] == "wizards-tlci-18-fr" for c in variants)
+
+
 def test_closing_saves_the_session_to_resume_later(tmp_path: Path) -> None:
     """Fermer l’application enregistre le travail en cours pour le reprendre."""
     path = tmp_path / "last-deck.json"
@@ -600,8 +629,9 @@ def test_pinned_executable_keeps_its_embedded_icon(tmp_path: Path) -> None:
     assert configure.call_args.args[2:] == ((), f"{exe},0")
 
 
-def test_custom_image_moves_with_saved_deck(tmp_path: Path) -> None:
-    source = tmp_path / "source.png"
+@pytest.mark.parametrize("filename", ["source.png", "source.webp"])
+def test_custom_image_moves_with_saved_deck(tmp_path: Path, filename: str) -> None:
+    source = tmp_path / filename
     source.write_bytes(b"custom image bytes")
     result = _prepared_result()
     card = cast(list[dict[str, object]], result["cards"])[0]

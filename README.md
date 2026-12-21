@@ -34,6 +34,21 @@ spéciaux, comme les machinations et les plans, gardent leurs propres sections.
 Les tokens saisis dans la liste sont inclus même si la recherche de tokens
 associés est désactivée.
 
+### Jetons en français et en anglais
+
+Dans **Choisir l’édition**, utilise les filtres **FR** et **EN**. Les images
+officielles de Wizards s’ajoutent aux résultats Gatherer et Scryfall grâce à un
+catalogue local. Les decks rouverts conservent leurs choix par exemplaire.
+L’application privilégie le français, mais laisse les miniatures Wizards sous
+200 DPI en option lorsqu’une autre version exploitable est disponible.
+
+Le menu **Sources de jetons** permet d’importer un visuel FR ou EN en PNG,
+JPEG ou WebP fixe. Il propose aussi des liens externes pour identifier ou
+créer un jeton. L’application ne transmet pas le deck à ces sites.
+Les correspondances s’appuient sur les identifiants Oracle. Pour certains
+jetons et aides standardisés, un nom exact suffit. Le catalogue ne couvre
+pas toutes les extensions.
+
 La capsule DPI indique la résolution du visuel le moins défini parmi les faces
 et exemplaires retenus. Dans la fenêtre d'édition, **Carte précédente** applique
 les choix avant de revenir à la carte précédente. La poubelle retire des

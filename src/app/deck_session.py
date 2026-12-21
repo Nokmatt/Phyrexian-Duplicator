@@ -82,7 +82,7 @@ def _assets(value: object, directory: Path, *, writing: bool) -> object:
         return "custom-asset:" + target.name
     if isinstance(value, str) and not writing and value.startswith("custom-asset:"):
         name = value.removeprefix("custom-asset:")
-        if not re.fullmatch(r"[a-f0-9]{64}\.(?:png|jpg|jpeg)", name):
+        if not re.fullmatch(r"[a-f0-9]{64}\.(?:png|jpg|jpeg|webp)", name):
             raise ValueError("Référence d'image personnalisée invalide.")
         path = (directory / name).resolve()
         if not path.is_file():

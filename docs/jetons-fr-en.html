@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Jetons en français et anglais · Phyrexian Duplicator</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--accent:#ff9799;--muted:#cebdbe;--line:#48373e}
+body{margin:0 auto;max-width:1120px;padding:24px;color:#fff4e8;background:#181416;font:15px/1.45 system-ui,sans-serif}
+header,nav,figcaption{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+small,label,footer{font-size:.87rem;color:var(--muted)}
+strong,a{color:var(--accent)}
+h1{font-size:clamp(1.45rem,3vw,2rem);letter-spacing:-.04em;margin:4px 0 16px}
+h2{font-size:1.04rem;line-height:1.3;margin:0}
+main,article{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+main{grid-template-columns:minmax(245px,29%) minmax(0,1fr)}
+aside,section{background:#241d20;border:1px solid var(--line);border-radius:14px;padding:16px;min-width:0}
+input,select,button{background:#181416;border:1px solid #6b555d;border-radius:7px;padding:9px;color:inherit;font:inherit;min-height:42px}
+input,select{width:100%;margin:4px 0 12px}
+#results{height:clamp(190px,52vh,560px);margin-top:8px;font-size:.95rem}
+option{padding:5px}
+:checked{background:#762f3d}
+button{cursor:pointer;min-width:44px}
+button:hover{background:#632d39}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+figure{margin:0;min-width:0}
+img{display:block;width:100%;max-height:63vh;aspect-ratio:5/7;object-fit:contain;margin:12px auto;border-radius:4%;color:var(--muted)}
+figcaption{border-top:1px solid var(--line);padding-top:10px;font-size:.87rem}
+nav{margin-bottom:10px}
+nav div{flex:1}
+footer{padding:15px 0}
+@media(max-width:780px){body{padding:10px}main{grid-template-columns:1fr;gap:10px}#results{height:110px;margin-bottom:0}aside,section{padding:12px}article{gap:10px}img{border-radius:2%}}
+</style>
+<header><strong>Phyrexian Duplicator</strong><small>Étude · Images officielles de Wizards of the Coast</small></header>
+<h1>Jetons et aides de jeu</h1>
+<main>
+<aside>
+<label>Rechercher en français ou en anglais<input type="search" id="query" placeholder="Trésor, Orc Army…" autocomplete="off"></label>
+<label>Galerie d’origine<select id="set"><option value="">Toutes les galeries</option></select></label>
+<small role="status" id="total"></small>
+<select id="results" aria-label="Visuels disponibles" size="12"></select>
+</aside>
+<section>
+<nav><button id="prev" aria-label="Visuel précédent">←</button><div aria-live="polite"><h2 id="title"></h2><small id="source"></small></div><button id="next" aria-label="Visuel suivant">→</button></nav>
+<article id="images"></article>
+</section>
+</main>
+<footer>Les images sélectionnées sont chargées depuis Wizards via Internet. Dans le client Python mis à jour, sélectionne le jeton puis « Sources de jetons » pour importer le fichier original en FR ou EN. Vérifie ses capacités et ses caractéristiques. DPI calculés pour 63,5 × 88,9 mm.</footer>
+<script>
+"use strict";
+// Les deux URL de chaque paire ont été relevées dans les galeries FR et EN.
+// Seul le préfixe de langue diffère. Aucune autre URL ne doit être extrapolée.
+const galleries = {
+  "lci": "Les cavernes oubliées d’Ixalan",
+  "ltr": "Le Seigneur des Anneaux",
+  "woe": "Les friches d’Eldraine",
+  "mh3": "Horizons du Modern 3",
+  "dsk": "Mornebrune",
+  "tdm": "Tarkir, la tempête des dragons",
+  "fin": "Final Fantasy"
+};
+const pairs = [
+["Copie","Copy","2023/lci/fr_4f1e1b404a.png"],
+["Ange","Angel","2023/lci/fr_68df1de29a.png"],
+["Gnome et Soldat","Gnome Soldier","2023/lci/fr_e1276c0ac7.png"],
+["Vampire (blanc)","Vampire (White)","2023/lci/fr_237c4a8407.png"],
+["Ondin (défense talismanique)","Merfolk (Hexproof)","2023/lci/fr_cacb54569b.png"],
+["Chauve-souris","Bat","2023/lci/fr_928b25cc1e.png"],
+["Fongus","Fungus","2023/lci/fr_3b9272b794.png"],
+["Squelette et Pirate","Skeleton Pirate","2023/lci/fr_b239ed317b.png"],
+["Dinosaure (rouge)","Dinosaur (Red)","2023/lci/fr_d4b3610e8a.png"],
+["Dinosaure (vert)","Dinosaur (Green)","2023/lci/fr_a22ab24fee.png"],
+["Œuf de dinosaure","Dinosaur Egg","2023/lci/fr_5c83a4ddd4.png"],
+["Fongus et Dinosaure","Fungus Dinosaur","2023/lci/fr_d9ba4f6488.png"],
+["Golem","Golem","2023/lci/fr_e77f8a7b49.png"],
+["Esprit","Spirit","2023/lci/fr_08e28e09fb.png"],
+["Vampire et Démon","Vampire Demon","2023/lci/fr_a8d2f70eaf.png"],
+["Gnome","Gnome","2023/lci/fr_f4347c604f.png"],
+["Carte","Map","2023/lci/fr_74929392dc.png"],
+["Trésor","Treasure","2023/lci/fr_af990cd7f5.png"],
+["Dinosaure (REX)","Dinosaur (REX)","2023/lci/fr_f579528a52.png"],
+["Trésor (REX)","Treasure (REX)","2023/lci/fr_ce39bfe7a3.png"],
+["Carte d’aide CRV vierge","Blank DFC Helper Card","2023/lci/fr_HOT8I0s6l2Td.png"],
+["Jeton Ragavan","Ragavan Token","2023/lci/fr_b140aa9754.png"],
+["Jeton Salamandre et Guerrier","Salamander Warrior Token","2023/lci/fr_d2af5d0d0b.png"],
+["Jeton Changeforme","Shapeshifter Token","2023/lci/fr_3ec0382b5a.png"],
+["Le Monarque (aide)","The Monarch (Helper)","2023/lci/fr_600ed624fa.png"],
+["Jeton Pirate","Pirate Token","2023/lci/fr_39a448a308.png"],
+["Agrément de la cité (aide)","City's Blessing (Helper)","2023/lci/fr_228b28765d.png"],
+["Jeton Vampire (blanc-noir)","Vampire (White-Black) Token","2023/lci/fr_eea3ead1ea.png"],
+["Jeton Vampire (noir)","Vampire (Black) Token","2023/lci/fr_b34196dfca.png"],
+["Jeton Sang","Blood Token","2023/lci/fr_16583c5f3c.png"],
+["Emblème (Sorin, seigneur d'Innistrad)","Emblem (Sorin, Lord of Innistrad)","2023/lci/fr_898a41da6b.png"],
+["Jeton Oiseau","Bird Token","2023/lci/fr_a6d81bcfe9.png"],
+["Jeton Ondin","Merfolk Token","2023/lci/fr_cdcedda488.png"],
+["Jeton Bête","Beast Token","2023/lci/fr_2ad090f6c7.png"],
+["Jeton Grenouille et Lézard","Frog Lizard Token","2023/lci/fr_9256159f39.png"],
+["Jeton Sanglier","Boar Token","2023/lci/fr_67b62dc584.png"],
+["Jeton Éléphant","Elephant Token","2023/lci/fr_4824957952.png"],
+["Jeton Dinosaure","Dinosaur Token","2023/lci/fr_6a0bdf88c9.png"],
+["Jeton Dinosaure et Bête","Dinosaur Beast Token","2023/lci/fr_0c9616a9e6.png"],
+["Jeton Soldat et Humain (Gondor)","Human Soldier (Gondor) token","2023/ltr/fr_6970f6e8da.png"],
+["Jeton Soldat et Humain (Rohirrim)","Human Soldier (Rohirrim) token","2023/ltr/fr_8757ae6a86.png"],
+["Jeton Esprit","Spirit token","2023/ltr/fr_baab2004ca.png"],
+["Jeton Tentacule","Tentacle token","2023/ltr/fr_8c2d63589a.png"],
+["Jeton Orque et Armée (Sauron)","Orc Army (Sauron) token","2023/ltr/fr_ee62d1444d.png"],
+["Jeton Orque et Armée (Uruk-hai)","Orc Army (Uruk-hai) token","2023/ltr/fr_c7646be192.png"],
+["Jeton Smaug","Smaug token","2023/ltr/fr_c1d6dacca9.png"],
+["Jeton Rocher balistique","Ballistic Boulder token","2023/ltr/fr_a53706a3e7.png"],
+["Jeton Nourriture (petit-déjeuner)","Food (breakfast) token","2023/ltr/fr_164c502b3b.png"],
+["Jeton Nourriture (ferme)","Food (farmhouse) token","2023/ltr/fr_4b56cc7c1e.png"],
+["Jeton Nourriture (araignée géante)","Food (giant spider) token","2023/ltr/fr_24a7fe9f0e.png"],
+["Jeton Trésor","Treasure token","2023/ltr/fr_4c64371874.png"],
+["Jeton Humain","Human token","2023/ltr/fr_eef4930491.png"],
+["Jeton Humain et Chevalier","Human Knight token","2023/ltr/fr_90ae1cc3fb.png"],
+["Le Monarque (aide)","The Monarch (helper)","2023/ltr/fr_3c9fffb5a0.png"],
+["Jeton Sylvin","Treefolk token","2023/ltr/fr_0b97d97be3.png"],
+["Jeton Oiseau (blanc 3/3)","Bird (white 3/3) token","2023/ltr/fr_6a8ad11e97.png"],
+["Jeton Chèvre","Goat token","2023/ltr/fr_55360ae6ef.png"],
+["Jeton Soldat (lien de vie)","Soldier (lifelink) token","2023/ltr/fr_d784394dd6.png"],
+["Jeton Halfelin","Halfling token","2023/ltr/fr_75176d4e0a.png"],
+["Jeton Bête","Beast token","2023/ltr/fr_bb27972f5f.png"],
+["Jeton Elfe et Guerrier","Elf Warrior token","2023/ltr/fr_7136444aed.png"],
+["Jeton Insecte","Insect token","2023/ltr/fr_5d70fca448.png"],
+["Jeton Oiseau (bleu 2/2)","Bird (blue 2/2) token","2023/ltr/fr_02355ff8a9.png"],
+["Jeton Apparition","Wraith token","2023/ltr/fr_301f8301e6.png"],
+["Jeton Gobelin","Goblin token","2023/ltr/fr_8b8d3cc1d6.png"],
+["Jeton Dragon (6/6)","Dragon (6/6) token","2023/ltr/fr_29fd84704a.png"],
+["Oiseau","Bird","2023/woe/fr_5b4ebe0faf.png"],
+["Humain","Human","2023/woe/fr_77f4d1fbc3.png"],
+["Chevalier","Knight","2023/woe/fr_d90c9c585d.png"],
+["Souris","Mouse","2023/woe/fr_fd2a803165.png"],
+["Peuple fée","Faerie","2023/woe/fr_f397138bbc.png"],
+["Cauchemar","Nightmare","2023/woe/fr_62ef44f44b.png"],
+["Rat","Rat","2023/woe/fr_38415c5311.png"],
+["Bête","Beast","2023/woe/fr_1d232e0f90.png"],
+["Élémental (blanc-bleu)","Elemental (white-blue)","2023/woe/fr_36fd1eed2f.png"],
+["Nourriture","Food","2023/woe/fr_1041367112.png"],
+["Nourriture","Food","2023/woe/fr_62bdbe3408.png"],
+["Nourriture","Food","2023/woe/fr_209c1e82a2.png"],
+["Nourriture","Food","2023/woe/fr_f1d08d5bb8.png"],
+["Trésor","Treasure","2023/woe/fr_bc89704734.png"],
+["Rôle Monstre / Rôle Ensorceleur","Monster Role / Sorcerer Role","2023/woe/fr_0dd515b35c.png"],
+["Rôle Royal // Rôle Jeune héros","Royal Role / Young Hero Role","2023/woe/fr_5fa944eb82.png"],
+["Rôle Maléfique / Rôle Maudit","Wicked Role / Cursed Role","2023/woe/fr_1642c97aad.png"],
+["À l'aventure","On an Adventure","2023/woe/fr_9f6c000786.png"],
+["pirate","Pirate","2023/woe/fr_674b21acf9.png"],
+["Humain et Soldat","Human Soldier","2023/woe/fr_03dfccf29b.png"],
+["Pégase","Pegasus","2023/woe/fr_170d42a559.png"],
+["Fæ (bleu)","Faerie (Blue)","2023/woe/fr_c87bbe3781.png"],
+["Saprobionte","Saproling","2023/woe/fr_1b5649fd54.png"],
+["Copie","Copy","2023/woe/fr_368c17f696.png"],
+["Rôle Royal / Rôle Vertueux","Royal Role / Virtuous Role","2023/woe/fr_83754ecdd6.png"],
+["Rôle Monstre / Rôle Vertueux","Monsterous Role / Virtuous Role","2023/woe/fr_762509ab99.png"],
+["Fæ et Gredin (noir)","Faerie Rogue (Black)","2023/woe/fr_40941725e0.png"],
+["Fæ et Gredin (noir-bleu)","Faerie Rogue (Black-Blue)","2023/woe/fr_67bf5d2bce.png"],
+["Ange","Angel Token","2024/mh3/fr_9c55f3eae1.png"],
+["Chat","Cat Token","2024/mh3/fr_0edb0affda.png"],
+["Chat et Guerrier","Cat Warrior Token","2024/mh3/fr_dc09a952e2.png"],
+["Renard","Fox Token","2024/mh3/fr_b38aca400f.png"],
+["Soldat","Soldier Token","2024/mh3/fr_aa1be0717b.png"],
+["Esprit","Spirit Token (White)","2024/mh3/fr_556a9a233b.png"],
+["Oiseau","Bird Token","2024/mh3/fr_9c0064a297.png"],
+["Poisson","Fish Token","2024/mh3/fr_f1b72c5f71.png"],
+["Kraken","Kraken Token","2024/mh3/fr_36660556f4.png"],
+["Lunaréen","Moonfolk Token","2024/mh3/fr_300462825e.png"],
+["Mécanoptère","Thopter Token","2024/mh3/fr_fa056e1145.png"],
+["Baleine","Whale Token","2024/mh3/fr_ae552a4cbf.png"],
+["Illusion","Illusion Token","2024/mh3/fr_f8184cf951.png"],
+["Phyrexian et Myr","Phyrexian Myr Token (Brudiclad)","2024/mh3/fr_4f85a4eb66.png"],
+["Fanatique de Rhonas","Fanatic of Rhonas Token (Eternal)","2024/mh3/fr_c778c322b7.png"],
+["Phyrexian et Germe","Phyrexian Germ Token","2024/mh3/fr_5b3d766518.png"],
+["Phyrexian et Guivre","Phyrexian Wurm Token (1/2)","2024/mh3/fr_0ea7af02c9.png"],
+["Phyrexian et Guivre","Phyrexian Wurm Token (2/1)","2024/mh3/fr_9282fcf537.png"],
+["Rat","Rat Token","2024/mh3/fr_7c1ba8dec3.png"],
+["Serpent","Snake Token","2024/mh3/fr_0f15b0c94b.png"],
+["Zombie","Zombie Token","2024/mh3/fr_1d7561328f.png"],
+["Zombie et Armée","Zombie Army Token","2024/mh3/fr_c7c7f8e399.png"],
+["Éthérien","Aetherborn Token","2024/mh3/fr_4b8e1b7636.png"],
+["Bête","Beast Token (Black)","2024/mh3/fr_3f106c33c4.png"],
+["Marit Lage","Marit Lage Token","2024/mh3/fr_d3bf828c71.png"],
+["Gremlin","Gremlin Token (1/1)","2024/mh3/fr_ead912277d.png"],
+["Anomalie englousorts","Spellgorger Weird Token","2024/mh3/fr_b45477f074.png"],
+["Dragon","Dragon Token (Broodmate Tyrant)","2024/mh3/fr_141713a296.png"],
+["Insecte","Insect Token","2024/mh3/fr_0078090090.png"],
+["Plante","Plant Token","2024/mh3/fr_29681571aa.png"],
+["Grand singe","Ape Token","2024/mh3/fr_e308402a50.png"],
+["Bête","Beast Token (Green 3/3)","2024/mh3/fr_6effcda2c6.png"],
+["Bête","Beast Token (Green 4/4)","2024/mh3/fr_bf77b4b0fd.png"],
+["Forêt et Dryade","Forest Dryad Token","2024/mh3/fr_dfd3cdce7d.png"],
+["Hydre","Hydra Token","2024/mh3/fr_b7064b480a.png"],
+["Tarmogoyf","Tarmogoyf Token","2024/mh3/fr_3838be121c.png"],
+["Insecte","Insect Token (Black-Green)","2024/mh3/fr_cb17240dd8.png"],
+["Esprit","Spirit Token (White-Black)","2024/mh3/fr_c253b9450f.png"],
+["Copie","Copy Token","2024/mh3/fr_177b057913.png"],
+["Eldrazi et Engeance","Eldrazi Spawn Token","2024/mh3/fr_b7124a11e7.png"],
+["Eldrazi","Eldrazi Token (10/10)","2024/mh3/fr_753ba0f9f7.png"],
+["Sang","Blood Token","2024/mh3/fr_9e01266f86.png"],
+["Indice","Clue Token","2024/mh3/fr_8cbe39f629.png"],
+["Nourriture","Food Token","2024/mh3/fr_de1b7e3e6f.png"],
+["Phyrexian et Golem","Phyrexian Golem Token","2024/mh3/fr_0a39687290.png"],
+["Servo","Servo Token","2024/mh3/fr_2cb5c86f10.png"],
+["Trésor","Treasure Token","2024/mh3/fr_fa23f39630.png"],
+["Construction","Construct Token (6/12)","2024/mh3/fr_9c39ddfad7.png"],
+["Réserve d’énergie","Energy Reserve (Play Aid)","2024/mh3/fr_157207e5ce.png"],
+["Manifestation","Manifest","2024/dsk/7XfDXdOLQz5JTd87/fr_f789df9e48.png"],
+["Expérience","Experience","2025/tdm/fr_75263e0716.webp"],
+["Prédiction","Foretell","2025/fin/d7HaGQos5Ezg/fr_72686647b6.webp"]
+];
+const el = id => document.getElementById(id);
+const query = el("query"), set = el("set"), results = el("results");
+const normalize = s => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[’']/g," ");
+for (const [k,v] of Object.entries(galleries)) set.add(new Option(v,k));
+const rows = pairs.map(([fr,en,path],i) => {
+  const code = path.split("/")[1];
+  return {fr,en,path,code,number:i+1,text:normalize([fr,en,code,galleries[code]].join(" "))};
+});
+rows.sort((a,b)=>a.fr.localeCompare(b.fr,"fr"));
+function render(){
+  const item = rows[results.value];
+  const images = el("images");
+  images.replaceChildren();
+  el("prev").disabled = el("next").disabled = results.length < 2;
+  el("title").textContent = item ? item.fr+" · "+item.en : "Aucun résultat";
+  el("source").textContent = item ? galleries[item.code]+" · n° "+item.number+" dans cette sélection" : "Essaie un autre nom ou élargis la recherche.";
+  if (!item) return;
+  for (const lang of ["fr","en"]){
+    const figure = document.createElement("figure"), caption = document.createElement("figcaption");
+    const link = document.createElement("a"), status = document.createElement("small");
+    const img = new Image();
+    link.href = "https://media.wizards.com/"+item.path.replace("/fr_","/"+lang+"_");
+    link.target="_blank";
+    link.rel="noopener noreferrer";
+    link.textContent="Ouvrir le "+(item.path.endsWith(".webp")?"WebP":"PNG")+" "+lang.toUpperCase()+" ↗";
+    status.textContent="Chargement…";
+    img.alt=item[lang];
+    img.lang=lang;
+    img.onload=()=>{
+      const w=img.naturalWidth,h=img.naturalHeight;
+      status.textContent=w+" × "+h+" · "+Math.round(Math.min(w/2.5,h/3.5))+" DPI";
+    };
+    img.onerror=()=>{ status.textContent="Image inaccessible. Vérifie la connexion."; };
+    img.src=link.href;
+    caption.append(link,status);
+    figure.append(img,caption);
+    images.append(figure);
+  }
+}
+function filter(){
+  const words=normalize(query.value.trim()).split(/\s+/);
+  const old=results.value || String(rows.findIndex(r=>r.en==="Treasure" && r.code==="lci"));
+  results.replaceChildren();
+  rows.forEach((r,i)=>{
+    if ((!set.value || set.value===r.code) && words.every(w=>r.text.includes(w))){
+      const label=r.fr+" · "+r.code.toUpperCase()+" · "+r.number;
+      const option=new Option(label,String(i));
+      option.title=label+" / "+r.en;
+      results.add(option);
+    }
+  });
+  el("total").textContent=results.length+" / "+pairs.length+" paires FR et EN";
+  results.value=old;
+  if (results.selectedIndex<0 && results.length) results.selectedIndex=0;
+  render();
+}
+function move(n){
+  results.selectedIndex=(results.selectedIndex+n+results.length)%results.length;
+  render();
+}
+el("prev").onclick=()=>move(-1);
+el("next").onclick=()=>move(1);
+query.oninput=set.onchange=filter;
+results.onchange=render;
+results.addEventListener("keydown",e=>{
+  if (["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();move(e.key==="ArrowLeft"?-1:1)}
+});
+filter();
+</script>
+</html>
