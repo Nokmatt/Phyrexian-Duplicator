@@ -6,6 +6,7 @@ and every request run on the view model's worker thread.
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 import webbrowser
 from collections.abc import Callable, MutableMapping, Sequence
@@ -41,7 +42,12 @@ from src.app.core.deck_analysis.roles import (
     game_changer_category,
 )
 from src.app.core.deck_analysis.weaknesses import DEFAULT_TARGETS, Level, Target
-from src.app.viewmodels.deck_analysis_vm import DeckAnalysisViewModel, DeckLine, State
+from src.app.viewmodels.deck_analysis_vm import (
+    ANALYSIS_STEPS,
+    DeckAnalysisViewModel,
+    DeckLine,
+    State,
+)
 
 POLL_MS = 150
 PREVIEW_DELAY_MS = 120
@@ -112,6 +118,10 @@ class DeckAnalysisTab(ttk.Frame):
         self.is_dark = is_dark
         self.on_apply = on_apply
         self._poll_job: str | None = None
+        self._active_progress: list[str] | None = None
+        self._analysis_started = 0.0
+        self.progress_detail = tk.StringVar(value="")
+        self.progress_caption = tk.StringVar(value="")
         self.card_filter: Callable[[CardLine], bool] | None = None
         self.filter_text = tk.StringVar(value="")
         self.role_choice = tk.StringVar(value=ALL_ROLES)
@@ -174,6 +184,32 @@ class DeckAnalysisTab(ttk.Frame):
             command=self.reanalyze,
         )
         self.analyze_button.pack(side="left")
+        self.loading_frame = ttk.Frame(header, style="App.TFrame")
+        self.loading_frame.grid(
+            row=1, column=0, columnspan=3, sticky="ew", pady=(8, 2)
+        )
+        self.loading_frame.columnconfigure(0, weight=1)
+        self.analysis_progress = ttk.Progressbar(
+            self.loading_frame, maximum=ANALYSIS_STEPS, mode="determinate",
+            style="Accent.Horizontal.TProgressbar",
+        )
+        self.analysis_progress.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            self.loading_frame, textvariable=self.progress_caption,
+            style="Muted.TLabel",
+        ).grid(row=0, column=1, sticky="e", padx=(12, 0))
+        self.progress_label = ttk.Label(
+            self.loading_frame, textvariable=self.progress_detail,
+            style="Muted.TLabel", justify="left", wraplength=900,
+        )
+        self.progress_label.grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0)
+        )
+        self.loading_frame.bind(
+            "<Configure>",
+            lambda event: self.progress_label.configure(wraplength=max(1, event.width)),
+        )
+        self.loading_frame.grid_remove()
         self.notice_label = ttk.Label(
             self,
             textvariable=self.notice,
@@ -735,8 +771,7 @@ class DeckAnalysisTab(ttk.Frame):
         if self.model.poll():
             self.render()
         elif self.model.state == State.LOADING:
-            steps = self.model.progress
-            self.status.set(steps[-1] if steps else "Analyse en cours…")
+            self._render_progress()
         self._schedule_poll()
 
     def destroy(self) -> None:
@@ -778,13 +813,33 @@ class DeckAnalysisTab(ttk.Frame):
         self.render()
 
     # -------------------------------------------------------------- rendering
+    def _render_progress(self) -> None:
+        """Advance only at real milestones; elapsed time stays live during requests."""
+        if self._active_progress is not self.model.progress:
+            self._active_progress = self.model.progress
+            self._analysis_started = time.monotonic()
+        # The worker appends messages; one snapshot keeps stage and label aligned.
+        steps = tuple(self.model.progress)
+        stage = min(max(1, len(steps)), ANALYSIS_STEPS)
+        elapsed = max(0, int(time.monotonic() - self._analysis_started))
+        minutes, seconds = divmod(elapsed, 60)
+        self.status.set("Analyse du deck en cours…")
+        self.progress_detail.set(steps[-1] if steps else "Préparation de l’analyse…")
+        self.progress_caption.set(
+            f"Étape {stage}/{ANALYSIS_STEPS} · {minutes} min {seconds:02} s"
+        )
+        self.analysis_progress.configure(value=stage - 1)
+        self.loading_frame.grid()
+
     def render(self, *, keep_tables: bool = False) -> None:
         model = self.model
         if model.state == State.LOADING:
-            steps = model.progress
-            self.status.set(steps[-1] if steps else "Analyse en cours…")
+            self._render_progress()
             self.analyze_button.configure(state="disabled")
             return
+        self.loading_frame.grid_remove()
+        if model.state == State.READY:
+            self.analysis_progress.configure(value=ANALYSIS_STEPS)
         self.analyze_button.configure(state="normal")
         if model.state == State.ERROR:
             self.status.set(model.error)

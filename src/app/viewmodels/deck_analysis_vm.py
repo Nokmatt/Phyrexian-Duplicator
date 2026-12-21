@@ -31,6 +31,7 @@ from ..infra.json_http import SourceUnavailable
 COMMANDER_BOARDS = {"commander", "commanders"}
 COMPANION_BOARDS = {"companion", "companions"}
 MAX_CANDIDATES = 150
+ANALYSIS_STEPS = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +149,7 @@ def gather(
     """Every outside datum the analysis needs; a failing source only adds a notice."""
     steps = progress if progress is not None else []
     notices: list[str] = []
-    steps.append("Lecture des cartes (Scryfall)…")
+    steps.append(f"Lecture des cartes du deck (Scryfall) · {len(lines)} entrées…")
     found = services.oracle.resolve(
         [CardQuery(line.name, line.scryfall_id) for line in lines]
     )
@@ -158,7 +159,7 @@ def gather(
     stats: CommanderStats | None = None
     combos: ComboReport | None = None
     candidates: dict[str, OracleCard] = {}
-    steps.append("Statistiques du commandant (EDHREC)…")
+    steps.append("Statistiques du commandant et synergies (EDHREC)…")
     try:
         stats = services.stats.commander_stats(commanders)
         if stats is None and commanders:
@@ -173,25 +174,52 @@ def gather(
     except SourceUnavailable as error:
         notices.append(str(error))
     if stats is not None:
-        steps.append("Lecture des cartes suggérées (Scryfall)…")
         present = deck.names()
         ranked = sorted(
             (card for card in stats.cards if card.name.casefold() not in present),
             key=lambda card: card.synergy + card.inclusion,
             reverse=True,
         )[:MAX_CANDIDATES]
+        steps.append(
+            f"Lecture des cartes suggérées (Scryfall) · {len(ranked)} suggestions…"
+        )
         try:
             candidates = services.oracle.resolve(
                 [CardQuery(card.name) for card in ranked]
             )
         except SourceUnavailable as error:
             notices.append(str(error))
+    else:
+        steps.append("Suggestions : aucune statistique EDHREC disponible.")
     origins = {
         card.name.casefold(): line.label or line.name
         for line in lines
         if (card := found.get(line.name.casefold())) is not None
     }
     return AnalysisInputs(deck, stats, combos, candidates, tuple(notices), origins)
+
+
+def load_analysis(
+    services: Services,
+    lines: Sequence[DeckLine],
+    progress: list[str],
+    budget: float | None,
+) -> tuple[AnalysisInputs, AnalysisReport]:
+    """Gather sources and compute the initial report entirely off the UI thread."""
+    inputs = gather(services, lines, progress)
+    progress.append("Calcul de la légalité, du mana, du bracket et des améliorations…")
+    report = analyze(
+        inputs.deck, stats=inputs.stats, combos=inputs.combos,
+        candidates=inputs.candidates, target_bracket=3, budget=budget,
+    )
+    # The initial target follows the estimated bracket, as in later recomputes.
+    if report.bracket.bracket != report.target_bracket:
+        report = analyze(
+            inputs.deck, stats=inputs.stats, combos=inputs.combos,
+            candidates=inputs.candidates, target_bracket=report.bracket.bracket,
+            budget=budget,
+        )
+    return inputs, report
 
 
 @dataclass(slots=True)
@@ -209,7 +237,7 @@ class DeckAnalysisViewModel:
     target_bracket: int | None = None
     budget: float | None = None
     simulated: set[int] = field(default_factory=lambda: set[int]())
-    _future: Future[AnalysisInputs] | None = None
+    _future: Future[tuple[AnalysisInputs, AnalysisReport]] | None = None
     _lines: tuple[DeckLine, ...] = ()
     image_executor: Executor = field(
         default_factory=lambda: ThreadPoolExecutor(2, "card-images")
@@ -231,7 +259,9 @@ class DeckAnalysisViewModel:
         if not lines:
             self.state, self.error = State.ERROR, "Préparez d'abord un deck à analyser."
             return
-        self._future = self.executor.submit(gather, self.services, key, self.progress)
+        self._future = self.executor.submit(
+            load_analysis, self.services, key, self.progress, self.budget
+        )
 
     def refresh(self) -> None:
         """Analyze the same deck again (the caches still answer for fresh data)."""
@@ -247,13 +277,14 @@ class DeckAnalysisViewModel:
         if future.cancelled():
             return False
         try:
-            self.inputs = future.result()
+            inputs, report = future.result()
         except Exception as error:  # noqa: BLE001 - any failure is shown, not raised in Tk
             self.state, self.error = State.ERROR, f"Analyse impossible : {error}"
             return True
+        self.inputs = inputs
         self.simulated = set()
-        self.target_bracket = None
-        self._recompute()
+        self.target_bracket = report.target_bracket
+        self.base = self.report = report
         self.state = State.READY
         return True
 
