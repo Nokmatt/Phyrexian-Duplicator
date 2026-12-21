@@ -4,10 +4,25 @@ from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable, Iterator
+from tempfile import TemporaryDirectory
 from typing import cast
 
 import pytest
 import requests
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Isolate folder preferences before GUI imports, including child probes.
+
+    A real user's folders.json must neither influence default-path assertions
+    nor redirect test writes to their chosen storage directories.
+    """
+    profile = TemporaryDirectory(prefix="phyrexian-pytest-", ignore_cleanup_errors=True)
+    environment = pytest.MonkeyPatch()
+    environment.setenv("WIN_PD_OVERRIDE_LOCAL_APPDATA", profile.name)
+    environment.setenv("XDG_DATA_HOME", profile.name)
+    config.add_cleanup(profile.cleanup)
+    config.add_cleanup(environment.undo)
 
 
 def _offline_send(
