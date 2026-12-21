@@ -587,10 +587,23 @@ def _gatherer_matches_name(card: dict, wanted: str) -> bool:
     return bool(back and norm(f"{front} // {back}") == wanted)
 
 
+_cache_locations: dict[Path, dict[str, Path]] = {}
+
+
+def configure_cache(root: Path, overrides: dict[str, Path]) -> None:
+    """Register the GUI's cache layout before starting any download workers."""
+    _cache_locations[root] = overrides.copy()
+
+
+def cache_folder(root: Path, name: str) -> Path:
+    return _cache_locations.get(root, {}).get(name, root / name)
+
+
 class GathererCatalog:
     """Cached reader for the public card pages on Gatherer's current website."""
     def __init__(self, cache: Path, logger: ApiLogger | None = None):
-        self.cache = cache / "gatherer"
+        self.cache_root = cache
+        self.cache = cache_folder(cache, "gatherer")
         self.cache.mkdir(parents=True, exist_ok=True)
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
@@ -1033,7 +1046,7 @@ class GathererCatalog:
         if has_english_metadata:
             return refs
         if creates_token and not found and not scryfall_candidates:
-            exact = scryfall_print_for(card, self.cache.parent, self._request_session(), self.logger)
+            exact = scryfall_print_for(card, self.cache_root, self._request_session(), self.logger)
             if exact and collect([exact]) and exact.get("lang") != "fr":
                 return refs
 
@@ -1049,7 +1062,7 @@ class GathererCatalog:
         ), None)
         for search_name in search_names:
             english = scryfall_printings_for_name(
-                search_name, "en", self.cache.parent, self._request_session(), self.logger)
+                search_name, "en", self.cache_root, self._request_session(), self.logger)
             matches = [
                 candidate for candidate in english
                 if not oracle_id or candidate.get("oracle_id") == oracle_id
@@ -1060,7 +1073,7 @@ class GathererCatalog:
         if oracle_id:
             # Search by identity if the name-based listing was ambiguous.
             collect(scryfall_printings_for_name(
-                next(iter(search_names), ""), "en", self.cache.parent,
+                next(iter(search_names), ""), "en", self.cache_root,
                 self._request_session(), self.logger, oracle_id=oracle_id))
         return refs
 
@@ -1111,7 +1124,7 @@ def scryfall_print_for(card: dict, cache_dir: Path, session: requests.Session,
         return None
 
     key = hashlib.sha256(f"{set_code}/{number}/{lang}".encode("utf-8")).hexdigest()
-    cache_file = cache_dir / "scryfall" / f"print-{key}.json"
+    cache_file = cache_folder(cache_dir, "scryfall") / f"print-{key}.json"
     with _metadata_lock(cache_file):
         return _fetch_scryfall_print(set_code, number, lang, session, logger, cache_file)
 
@@ -1172,7 +1185,7 @@ def scryfall_card_by_id(card_id: str, cache_dir: Path, session: requests.Session
     """Fetch a related token card from Scryfall, with a local TTL cache."""
     if not card_id:
         return None
-    cache_file = cache_dir / "scryfall" / f"card-{hashlib.sha256(card_id.encode('utf-8')).hexdigest()}.json"
+    cache_file = cache_folder(cache_dir, "scryfall") / f"card-{hashlib.sha256(card_id.encode('utf-8')).hexdigest()}.json"
     with _metadata_lock(cache_file):
         return _fetch_scryfall_card_by_id(card_id, session, logger, cache_file)
 
@@ -1302,7 +1315,7 @@ def _scryfall_card_matches_search(card: dict, name: str, language: str,
 def _scryfall_printings_cache(cache_dir: Path, identity: str, language: str, tokens_only: bool = False) -> Path:
     scope = "/tokens-with-extras-v2" if tokens_only else "/all-print-variants-v2"
     key = hashlib.sha256(f"{identity}/{language}{scope}".encode("utf-8")).hexdigest()
-    return cache_dir / "scryfall" / f"search-{key}.json"
+    return cache_folder(cache_dir, "scryfall") / f"search-{key}.json"
 
 
 def _read_scryfall_listing(path: Path) -> list[dict] | None:
@@ -1398,7 +1411,7 @@ def scryfall_alternate_name(
     logger: ApiLogger | None = None,
 ) -> str | None:
     """Resolve an exact printed alternate name using Scryfall's complete index."""
-    path = cache_dir / "scryfall" / "alternate-names-v1.json"
+    path = cache_folder(cache_dir, "scryfall") / "alternate-names-v1.json"
     with _metadata_lock(path):
         cards = _read_scryfall_listing(path)
         if cards is None:
@@ -1680,7 +1693,7 @@ def _verify_remote_card_image(path: Path) -> None:
 
 
 def _reuse_preview(uri: str, dest: Path, cache_dir: Path, logger: ApiLogger | None) -> bool:
-    preview = preview_image_path(cache_dir / "previews", uri)
+    preview = preview_image_path(cache_folder(cache_dir, "previews"), uri)
     if not preview.is_file():
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2145,6 +2158,8 @@ def main():
     parser.add_argument("source", nargs="?", default="deck.txt", help="fichier de deck ou URL publique Moxfield, Archidekt ou EDHREC")
     parser.add_argument("--out", default="output")
     parser.add_argument("--cache-dir")
+    for key in ("images", "previews", "scryfall", "gatherer"):
+        parser.add_argument(f"--{key}-dir", type=Path)
     parser.add_argument("--pdf-path", type=Path, help="Destination du PDF indépendamment des fichiers de travail.")
     parser.add_argument("--prepared-deck")
     parser.add_argument("--no-pdf", action="store_true")
@@ -2159,7 +2174,10 @@ def main():
     allowed_languages &= {"fr", "en"}
     if not allowed_languages:
         parser.error("Sélectionne au moins une langue : fr et/ou en.")
-    out = Path(args.out); cache = Path(args.cache_dir) if args.cache_dir else out / "cache"; images = out / "images"
+    out = Path(args.out); cache = Path(args.cache_dir) if args.cache_dir else out / "cache"
+    images = args.images_dir or out / "images"
+    configure_cache(cache, {name: path for name in ("previews", "gatherer", "scryfall")
+                            if (path := getattr(args, name + "_dir"))})
     out.mkdir(parents=True, exist_ok=True); cache.mkdir(parents=True, exist_ok=True)
     session = requests.Session(); session.headers.update(HEADERS)
     logger = ApiLogger(cache / "api.log")

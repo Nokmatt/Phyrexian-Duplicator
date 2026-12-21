@@ -92,6 +92,12 @@ La préparation d’un nouveau deck nécessite un accès à la source du deck, �
 
 ## Dossiers et fichiers sur Windows
 
+Sur chaque onglet, ouvre **⚙** en haut à droite pour choisir tes dossiers. Chaque sélection est enregistrée immédiatement dans `%LOCALAPPDATA%\Phyrexian Duplicator\folders.json` (sous `PHYREXIAN_DATA_DIR` si défini). **Redémarre l’application** pour utiliser les nouveaux chemins. **Par défaut** annule la personnalisation de la ligne. Les dossiers non personnalisés suivent leur parent, par exemple les aperçus suivent le cache.
+
+Tu peux régler séparément la reprise automatique, les decks, le PDF, le travail et ses rapports, les visuels personnalisés, le cache commun, les aperçus, les images d’impression et les deux caches de métadonnées Gatherer et Scryfall. Choisis des dossiers dédiés, distincts de tes documents. Les fichiers existants restent en place. Pour retrouver tes anciens decks après un changement, copie les JSON et leurs dossiers `_assets` ensemble, application fermée.
+
+Les dossiers techniques de Python et de décompression Windows restent gérés par le système. Les chemins ci-dessous sont les valeurs par défaut.
+
 | Dossier de référence | Application `.exe` | Lancement depuis les sources |
 | --- | --- | --- |
 | **Données** | `%LOCALAPPDATA%\Phyrexian Duplicator` | `%LOCALAPPDATA%\Phyrexian Duplicator` |
