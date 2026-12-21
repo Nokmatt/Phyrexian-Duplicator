@@ -21,65 +21,94 @@ HOVER_PREVIEW_BOUNDS = (250, 350)
 HOVER_PREVIEW_GAP = 8
 
 
+def _normalized(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value).casefold()
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
 def extension_match(values: tuple[str, ...], query: str) -> int | None:
     """Find an extension by name or code, ignoring accents and case."""
-    def normalized(value: str) -> str:
-        decomposed = unicodedata.normalize("NFKD", value).casefold()
-        return "".join(char for char in decomposed if not unicodedata.combining(char))
-
-    needle = normalized(query)
+    needle = _normalized(query)
     if not needle:
         return None
-    labels = [normalized(value) for value in values]
+    labels = [_normalized(value) for value in values]
     return next((i for i, label in enumerate(labels) if label.startswith(needle)),
                 next((i for i, label in enumerate(labels) if needle in label), None))
 
 
+def extension_search(values: tuple[str, ...], query: str) -> list[str]:
+    """Extensions whose name or code contains ``query``, ignoring accents and case."""
+    needle = _normalized(query)
+    return [value for value in values if needle in _normalized(value)]
+
+
 def attach_extension_typeahead(picker: ttk.Combobox) -> None:
-    """Move the open native dropdown to the edition typed by the user."""
+    """Typing filters the extension list to the matching names and codes.
+
+    The field shows what is typed and the open list keeps only its results;
+    Enter or a click chooses one. Closing the list without choosing restores
+    the previous extension and the full list.
+    """
     popdown = str(picker.tk.call("ttk::combobox::PopdownWindow", str(picker)))
     listbox = f"{popdown}.f.l"
     query = ""
-    last_key = 0.0
+    saved = ""
+    full: tuple[str, ...] | None = None
 
-    def reset(_event: tk.Event | None = None) -> None:
-        nonlocal query, last_key
-        query = ""
-        last_key = 0.0
+    def is_open() -> bool:
+        return bool(int(picker.tk.call("winfo", "ismapped", popdown)))
+
+    def show(matches: list[str]) -> None:
+        picker.configure(values=matches)
+        picker.tk.call("ttk::combobox::ConfigureListbox", str(picker))
+        picker.tk.call("ttk::combobox::PlacePopdown", str(picker), popdown)
+        picker.tk.call(listbox, "selection", "clear", 0, "end")
+        picker.tk.call(listbox, "selection", "set", 0)
+        picker.tk.call(listbox, "activate", 0)
+        picker.tk.call(listbox, "see", 0)
 
     def typed(keysym: str, char: str) -> str:
-        nonlocal query, last_key
-        if not bool(int(picker.tk.call("winfo", "ismapped", popdown))):
-            return ""
-        now = time.monotonic()
-        if now - last_key > 1.0:
-            query = ""
-        last_key = now
+        nonlocal query, saved, full
         if keysym == "BackSpace":
-            query = query[:-1]
-        elif char and char.isprintable():
-            query += char
+            if not query:
+                return "break"
+            candidate = query[:-1]
+        elif char and char.isprintable() and not char.isspace() or char == " " and query:
+            candidate = query + char
         else:
             return ""
-        values = tuple(str(value) for value in picker.cget("values"))
-        match = extension_match(values, query)
-        if match is None and len(query) > 1:
-            query = char
-            match = extension_match(values, query)
-        if match is not None:
-            picker.tk.call(listbox, "selection", "clear", 0, "end")
-            picker.tk.call(listbox, "selection", "set", match)
-            picker.tk.call(listbox, "activate", match)
-            picker.tk.call(listbox, "see", match)
+        if not is_open():
+            picker.tk.call("ttk::combobox::Post", str(picker))
+        if full is None:
+            full = tuple(str(value) for value in picker.cget("values"))
+            saved = picker.get()
+        matches = extension_search(full, candidate) if candidate else list(full)
+        if not matches:
+            picker.bell()
+            return "break"
+        query = candidate
+        show(matches)
+        picker.set(query or saved)
         return "break"
+
+    def closed(window: str) -> None:
+        nonlocal query, saved, full
+        if window != popdown or full is None:
+            return
+        chosen = picker.get()
+        picker.configure(values=full)
+        if chosen not in full:
+            picker.set(saved)
+        query, saved, full = "", "", None
 
     command = picker.register(typed)
     picker.tk.call(
         "bind", listbox, "<KeyPress>",
         f'if {{[{command} %K %A] eq "break"}} break',
     )
-    for sequence in ("<ButtonPress-1>", "<F4>", "<Down>", "<Up>", "<space>"):
-        picker.bind(sequence, reset, add="+")
+    # Typing on the closed field opens the list with the first letter.
+    picker.bind("<KeyPress>", lambda event: typed(event.keysym, event.char) or None)
+    picker.tk.call("bind", popdown, "<Unmap>", f"+{picker.register(closed)} %W")
 
 
 class EditionRow(NamedTuple):
