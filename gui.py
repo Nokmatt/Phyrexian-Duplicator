@@ -189,10 +189,16 @@ def printing_is_scryfall(card: dict) -> bool:
                 or any("scryfall.io" in str(uri) for uri in image_urls.values()))
 
 
+def printing_provider(card: dict) -> str:
+    if card.get("source") in {"Wizards", "Personnalisée"}:
+        return card["source"]
+    return "Scryfall" if printing_is_scryfall(card) else "Gatherer"
+
+
 def candidate_label(card: dict) -> str:
     lang = {"fr": "FR", "en": "EN"}.get(card.get("lang"), card.get("lang", "").upper())
     quality = ("image personnalisée" if card.get("source") == "Personnalisée"
-               else "image Scryfall" if printing_is_scryfall(card) else "image Gatherer")
+               else f"image {printing_provider(card)}")
     fallback = {
         "large": " · JPEG large de secours", "normal": " · JPEG normal de secours",
         "mixed": " · JPEG large et normal de secours",
@@ -3494,17 +3500,17 @@ class DeckPrintApp:
             parent=parent,
             title=(f"{face_label} · " if face_label else "")
                   + "Image conseillée : 750 × 1050 px minimum (300 DPI), format 63,5 × 88,9 mm",
-            filetypes=[("Images PNG et JPEG", "*.png *.jpg *.jpeg")],
+            filetypes=[("Images PNG, JPEG ou WebP", "*.png *.jpg *.jpeg *.webp")],
         )
         if not path:
             return None
         try:
             source = Path(path)
-            if source.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
-                raise ValueError("Choisis une image PNG ou JPEG.")
+            if source.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+                raise ValueError("Choisis une image PNG, JPEG ou WebP.")
             with Image.open(source) as image:
-                if image.format not in {"PNG", "JPEG"}:
-                    raise ValueError("Choisis une image PNG ou JPEG.")
+                if image.format not in {"PNG", "JPEG", "WEBP"} or getattr(image, "is_animated", False):
+                    raise ValueError("Choisis une image fixe PNG, JPEG ou WebP.")
                 image.load()
                 dpi = min(image.width / 2.5, image.height / 3.5)
             data = source.read_bytes()
@@ -3663,7 +3669,27 @@ class DeckPrintApp:
         dialog.grab_set()
         name_entry.focus_set()
 
-    def _add_custom_edition(self):
+    def _token_sources(self, parent):
+        """Keep third-party creators optional. Do not send deck data to them."""
+        button = ttk.Menubutton(parent, text="Sources de jetons")
+        menu = tk.Menu(button, tearoff=False)
+        for language in ("fr", "en"):
+            menu.add_command(
+                label=f"Importer un visuel {language.upper()}…",
+                command=lambda lang=language: self._add_custom_edition(language=lang),
+            )
+        menu.add_separator()
+        for title, url in (
+            ("Créer en français · MTG Token Maker", "https://mtgcardmaker.org/fr/mtg-token-maker"),
+            ("Créer un jeton · Cardsmith", "https://mtgcardsmith.com/mtg-token-maker/standard-token"),
+            ("Identifier les jetons · MTG.onl", "https://www.mtg.onl/token-finder/"),
+            ("Consulter les données · MTGJSON", "https://mtgjson.com/data-models/card/card-token/"),
+        ):
+            menu.add_command(label=title + " ↗", command=lambda link=url: webbrowser.open(link, new=2))
+        button.configure(menu=menu)
+        button.pack(side="left", padx=(6, 0))
+
+    def _add_custom_edition(self, *, language=None):
         state = self.copy_popup_state
         if state is None:
             return
@@ -3686,8 +3712,11 @@ class DeckPrintApp:
             image = self._choose_custom_image(state["window"])
         if image is None:
             return
-        language = item["candidates"][current].get("lang", "fr") if current >= 0 else "fr"
+        if not language:
+            language = item["candidates"][current].get("lang", "fr") if current >= 0 else "fr"
         card, dpi = self._custom_printing(item["name"], image, language, back_image)
+        if item.get("kind") == "token":
+            card["id"] += "-" + language
         index = next((i for i, existing in enumerate(item["candidates"])
                       if existing.get("id") == card["id"]), -1)
         added = index < 0
@@ -4640,6 +4669,14 @@ class DeckPrintApp:
                 item = self._prepare_card(catalog, row, index, printings, gatherer_error,
                                           allowed_languages)
                 is_token = classify_resolved_token(item)
+                if is_token:
+                    # A token entered as an ordinary deck line bypasses _prepare_token.
+                    editions = generator.wizards_printings(item, item["candidates"], self.api_logger)
+                    if editions:
+                        choices = gui_candidates(item["candidates"] + editions, allowed_languages)
+                        if choices:
+                            selected, warning = generator.choose_token_printing(choices)
+                            item.update(candidates=choices, selected=selected, warning=warning)
                 if not append and not is_token:
                     emit(("prepared_item", dict(item)))
                 refs = generator.related_token_refs(
@@ -4718,7 +4755,7 @@ class DeckPrintApp:
                     token_total = len(token_refs)
                     if token_total:
                         emit(("prepare_progress", (
-                            81, f"Préparation des tokens 0/{token_total} · Gatherer et Scryfall"
+                            81, f"Préparation des tokens 0/{token_total} · Gatherer, Scryfall et Wizards"
                         )))
                     tokens_done = 0
 
@@ -4856,7 +4893,7 @@ class DeckPrintApp:
 
     def _prepare_token(self, catalog, ref: dict, allowed_languages: set[str]) -> dict:
         candidates = self._token_printings(catalog, ref, allowed_languages)
-        selected, warning = generator.choose_from_printings(candidates)
+        selected, warning = generator.choose_token_printing(candidates)
         # Preserve the explicit Moxfield printing when its language already won.
         exact = ref.get("printing")
         if (selected and ref.get("source") in {"Moxfield", "Archidekt"} and exact
@@ -4894,9 +4931,15 @@ class DeckPrintApp:
                     )
                 else:
                     options.extend(card for card in gathered if generator.gatherer_token_matches(card, ref))
-                results = generator.scryfall_printings_for_name(
-                    name, language, CACHE_DIR, session, self.api_logger,
-                    oracle_id=oracle, tokens_only=True)
+                try:
+                    results = generator.scryfall_printings_for_name(
+                        name, language, CACHE_DIR, session, self.api_logger,
+                        oracle_id=oracle, tokens_only=True)
+                except (requests.RequestException, ValueError) as exc:
+                    self.api_logger.write(
+                        f"[AVERTISSEMENT TOKEN] Scryfall {language.upper()} indisponible pour {name} : {exc}"
+                    )
+                    continue
                 options.extend(card for card in results
                                if generator.is_scryfall_token_printing(card, oracle))
 
@@ -4910,10 +4953,13 @@ class DeckPrintApp:
             linked = generator.print_by_id(catalog, ref["id"])
             if isinstance(linked, dict) and generator.gatherer_token_matches(linked, ref):
                 options.append(linked)
+        options.extend(generator.wizards_printings(ref, options, self.api_logger))
         selected_languages = available(languages)
         if not selected_languages:
             load_editions({"en", "fr"} - languages)
-            selected_languages = available({"en", "fr"})
+            # An English fallback may supply the first reliable Oracle ID.
+            options.extend(generator.wizards_printings(ref, options, self.api_logger))
+            selected_languages = available(languages) or available({"en", "fr"})
         return selected_languages
 
     def _install_preparation(self, result: dict, *, restored: bool = False):
@@ -4949,6 +4995,19 @@ class DeckPrintApp:
                     rows.append(row)
                     cards.append(item)
             self.card_items = cards
+            # Older sessions lack the gallery. Append only missing variants,
+            # without changing saved per-copy IDs, languages or custom artwork.
+            for item in self.token_items:
+                candidates = item["candidates"]
+                known = {card["id"] for card in candidates}
+                added = [
+                    card for card in generator.wizards_printings(item, candidates, self.api_logger)
+                    if card["lang"] in result["languages"] and card["id"] not in known
+                ]
+                if added:
+                    item["candidates"] = gui_candidates(candidates + added)
+                    if not item.get("selected"):
+                        item["selected"], item["warning"] = generator.choose_token_printing(added)
             result = {**result, "rows": rows}
         self.prepared_catalog = result.get("catalog")
         self.rows = result["rows"]
@@ -6333,8 +6392,7 @@ class DeckPrintApp:
                 index,
                 f"{name} ({code})" if code else name,
                 f"#{card.get('collector_number', '?')} · {language}",
-                ("Personnalisée" if card.get("source") == "Personnalisée"
-                 else "Scryfall" if scryfall else "Gatherer") + fallback,
+                printing_provider(card) + fallback,
                 scryfall,
                 candidate_capsule_style(index, dpis, errors, generator.LOW_RESOLUTION_DPI),
             ))
@@ -6670,6 +6728,8 @@ class DeckPrintApp:
         languages = ttk.Frame(filters)
         languages.pack(anchor="w", pady=(2, 0))
         self._add_edition_filters(flags, languages)
+        if item.get("kind") == "token":
+            self._token_sources(languages)
         extension_bar = ttk.Frame(filters)
         extension_bar.pack(anchor="w", fill="x", pady=(4, 0))
         extension = self._extension_picker(
@@ -7323,6 +7383,10 @@ class DeckPrintApp:
         for index, card in enumerate(item.get("candidates", [])):
             if index in item["candidate_dpis"]:
                 continue
+            if card.get("source") == "Wizards" and card.get("native_dpi"):
+                # The bundled dimensions avoid downloading every original to filter by DPI.
+                item["candidate_dpis"][index] = card["native_dpi"]
+                continue
             faces = list(generator.image_candidates(card))
             item["candidate_face_counts"][index] = len(faces)
             parts = item["candidate_dpi_parts"].setdefault(index, {})
@@ -7879,7 +7943,7 @@ class DeckPrintApp:
             face_dpis = item.get("preview_face_dpi", {}).values()
             dpi = min(face_dpis) if face_dpis else None
             if dpi is not None and dpi < generator.LOW_RESOLUTION_DPI:
-                provider = "Scryfall" if current.get("scryfall_uri") else "Gatherer"
+                provider = printing_provider(current)
                 item["resolution_message"] = (
                     f"Résolution {provider} : {dpi:.0f} dpi · recherche de toutes les impressions FR/EN"
                 )
@@ -8671,6 +8735,8 @@ class DeckPrintApp:
 def main():
     if sys.platform == "win32":
         windows_shell.set_process_identity()
+    # Prime the small, read-only catalog before Tk starts servicing events.
+    generator.token_artwork_index()
     root = tk.Tk()
     data_dir = DATA_DIR_OVERRIDE or user_data_path(APP_NAME, appauthor=False)
     DeckPrintApp(root, session_path=data_dir / "last-deck.json")

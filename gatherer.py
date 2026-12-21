@@ -45,6 +45,8 @@ from reportlab.pdfbase import pdfdoc
 from reportlab.pdfgen import canvas
 
 from src.app.core.print_surfaces import shares_printed_side
+from src.app.core.token_art import matching_artwork
+from src.app.infra.wizards_tokens import artwork_index
 
 BASE = "https://gatherer.wizards.com"
 STATIC = "https://gatherer-static.wizards.com"
@@ -1220,10 +1222,42 @@ def is_scryfall_token_printing(card: dict, oracle_id: str | None = None) -> bool
     """Return whether a Scryfall result is a printing of the requested token."""
     layout = str(card.get("layout", "")).lower()
     # Some printable game aids have a normal layout even in a token set.
-    in_token_set = layout == "normal" and card.get("set_type") == "token"
+    in_token_set = layout in {"normal", "flip"} and card.get("set_type") == "token"
     if layout not in TOKEN_LAYOUTS and not in_token_set:
         return False
     return not oracle_id or str(card.get("oracle_id", "")).lower() == oracle_id.lower()
+
+
+def token_artwork_index(logger: ApiLogger | None = None):
+    try:
+        return artwork_index()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if logger:
+            logger.write(f"[AVERTISSEMENT TOKEN] Catalogue Wizards indisponible : {exc}")
+        return {}
+
+
+def wizards_printings(ref: dict, candidates: list[dict], logger: ApiLogger | None) -> list[dict]:
+    """Resolve both languages locally, without probing a single image URL."""
+    exact = ref.get("printing") or {}
+    identity = exact if exact.get("oracle_id") else ref
+    art = matching_artwork(token_artwork_index(logger), identity, candidates)
+    return [entry.printing(lang) for entry in art for lang in ("fr", "en")]
+
+
+def choose_token_printing(cards):
+    # A gallery thumbnail below print quality remains selectable. Never let
+    # it displace a print-ready alternative in the requested languages.
+    usable = [card for card in cards if has_printable_image(card)]
+    sharp = [card for card in usable if card.get("native_dpi", LOW_RESOLUTION_DPI) >= LOW_RESOLUTION_DPI]
+    pool = sharp or usable
+    # Keep existing provider choices when they already cover the same language.
+    existing = {card["lang"] for card in pool if card.get("source") != "Wizards"}
+    choices = [card for card in pool if card.get("source") != "Wizards" or card["lang"] not in existing]
+    chosen, warning = choose_from_printings(choices)
+    if chosen and any(card.get("lang") == "fr" for card in usable) and chosen.get("lang") != "fr":
+        warning = "Visuel français sous 200 DPI disponible. Visuel anglais plus net proposé."
+    return chosen, warning
 
 
 def gatherer_token_matches(card: dict, ref: dict) -> bool:
@@ -1576,6 +1610,10 @@ def related_token_refs(catalog, card, candidates=()):
 
 def image_provider(uri: str) -> str:
     host = urlparse(uri).hostname or ""
+    if host == "media.wizards.com":
+        return "Wizards"
+    if uri.startswith("file:"):
+        return "Personnalisée"
     return "Scryfall" if host == "scryfall.io" or host.endswith(".scryfall.io") else "Gatherer"
 
 
@@ -2359,9 +2397,13 @@ def main():
                 }):
                     candidates.extend(scryfall_printings_for_name(
                         name, language, cache, session, logger, oracle_id=token_oracle, tokens_only=True))
-                token, _ = choose_from_printings([
-                    card for card in candidates if card.get("lang") in languages])
+                # Check the usual providers first, even when Wizards only has
+                # a small thumbnail in an otherwise available language.
+                local = wizards_printings(ref, candidates, logger)
+                token, _ = choose_token_printing([
+                    card for card in candidates + local if card.get("lang") in languages])
                 if token:
+                    candidates.extend(local)
                     break
         token_face_selection = by_token_face.get(oracle_id, "both")
         if token_copy_ids is None:
@@ -2400,7 +2442,7 @@ def main():
                      "set":token.get("set","") if token else "",
                      "collector_number":token.get("collector_number","") if token else "",
                      "image_files":files,"copy_image_files":token_copy_files,"image_dimensions":"","effective_dpi":"",
-                     "image_source":"Scryfall" if token and (token.get("scryfall_uri") or token.get("_image_fallback")) else "Gatherer",
+                     "image_source":image_provider(printing_image_uri(token, 0) or "") if token else "",
                      "scryfall_uri":(token.get("scryfall_uri") or (token.get("_image_fallback") or {}).get("scryfall_uri", "")) if token else "",
                      "warning":error or "Token lié ajouté."})
     missing = sum(
@@ -2441,7 +2483,7 @@ def main():
                    and all(row.get("copy_image_files", []))
                ),
                "lines_without_image": missing, "gatherer_cache": str(catalog.cache),
-               "note": "Les cartes viennent de Gatherer; une image Scryfall plus détaillée est proposée comme variante et n'est utilisée que si elle est sélectionnée."}
+               "note": "Les visuels proviennent de Gatherer, Scryfall, Wizards ou des images personnalisées sélectionnées."}
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     post_done += 1
     print(f"[POST {post_done}/{post_total}] summary.json enregistré.", flush=True)

@@ -159,9 +159,12 @@ def test_token_selector_loads_both_sources_and_languages() -> None:
         side_effect=scryfall_prints,
     ):
         result = requested(catalog, {"name": "Treasure"}, {"fr", "en"})
-    assert [card["id"] for card in result] == [
+    assert [card["id"] for card in result if card.get("source") != "Wizards"] == [
         "gatherer-fr", "scryfall-fr", "gatherer-en", "scryfall-en",
     ]
+    extra = [c for c in result if c.get("source") == "Wizards"]
+    assert {c["lang"] for c in extra} == {"fr", "en"}
+    assert all(c["name"] == "Treasure" for c in extra)
 
 
 
