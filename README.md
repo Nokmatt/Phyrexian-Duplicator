@@ -55,6 +55,21 @@ les choix avant de revenir à la carte précédente. La poubelle retire des
 exemplaires de l'impression. Sur la dernière carte éditable affichée,
 **Passer à l'impression** applique les choix et ouvre l'onglet PDF.
 
+## Analyser un deck Commander
+
+L'onglet **3. Analyser** examine le deck préparé (commandant et 99 cartes) dès qu'on l'ouvre. Il interroge Scryfall pour les données Oracle, EDHREC pour les statistiques du commandant et Commander Spellbook pour les combos. Les réponses restent en cache dans le dossier de travail : une semaine pour Scryfall et EDHREC, un jour pour Commander Spellbook. Si une source ne répond pas, l'analyse continue sans elle et le signale.
+
+- **Bandeau** : légalité, bracket estimé et bracket visé, puissance sur 10, MV moyenne, nombre de terrains (avec la recommandation de la formule de Frank Karsten), combos et prix estimé.
+- **Légalité** : règles 903 et 702.124 des Comprehensive Rules du 7 août 2026. Sont vérifiés : 100 cartes, singleton (sauf terrains de base et cartes « any number »), identité couleur, types de terrain de base, commandant valide, paires Partner, Friends forever, Background et Doctor's companion, liste de bannissement.
+- **Graphiques** : courbe de mana par type, avec la courbe moyenne EDHREC ; symboles demandés et sources de chaque couleur ; rôles et cibles (terrains, rampe, pioche, interaction ciblée et de masse, contresorts, tuteurs, protection, récursion, conditions de victoire) ; contributions au score de puissance ; probabilités de tirage ; terrains en main de départ. Survoler un graphique affiche ses valeurs, et cliquer une colonne ou un rôle filtre la liste des cartes.
+- **Bracket** : il suit la mise à jour officielle du 14 décembre 2026, qui compte les Game Changers et leur catégorie, les combos à deux cartes, les tours supplémentaires et la destruction massive de terrains. Le bracket visé se choisit en haut de l'onglet.
+- **Améliorations** : un tableau d'échanges (retrait et ajout du même rôle), les cartes à retirer et les cartes à ajouter, avec leurs motifs (inclusion et synergie EDHREC, rôle comblé, MV). Les cartes illégales ou hors du bracket visé sont proposées au retrait en premier. Cocher un échange (colonne « Simuler » ou Espace) simule son effet sur toutes les mesures ; **Simuler la sélection** ne simule que les lignes sélectionnées (Ctrl ou Maj). **Copier les échanges** copie la liste, **Appliquer au deck préparé** l'applique. Un prix maximal par carte écarte les suggestions trop chères.
+- **Combos** : la colonne Bracket indique si un combo limite le bracket. Seuls les combos à deux cartes sans prérequis sont interdits en brackets 1 à 3 ; les combos plus longs sont autorisés partout.
+- **Liste des cartes finale après modifications** : le deck avec les échanges simulés, filtrable et triable. **Copier la liste finale** la copie au format `// Commander` / `// Deck`, prête à être collée dans l'onglet de préparation.
+- **Aperçu** : survoler une carte d'un tableau affiche son image ; survoler un combo affiche toutes ses cartes côte à côte, réduites si elles ne tiennent pas à l'écran. La première impression trouvée en haute résolution (environ 270 DPI) est choisie, en français si possible ; les images restent en cache.
+
+Les cibles par rôle (10 rampes, 10 à 14 pioches, etc.) sont des repères issus des gabarits courants, pas des règles.
+
 ## Export PDF
 
 L’export place neuf cartes sur chaque page A4. Les cartes mesurent 63,5 × 88,9 mm, avec 0,508 mm entre les cartes et des repères de découpe. Imprime à **100 %** ou en **taille réelle**. L’aperçu signale les cartes introuvables avec une image 404. Pour exporter, chaque carte sélectionnée doit disposer d’un visuel exploitable.

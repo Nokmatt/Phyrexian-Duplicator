@@ -7,9 +7,14 @@ ROOT = Path(SPECPATH).parent  # noqa: F821 - provided by PyInstaller
 analysis = Analysis(  # noqa: F821
     [str(ROOT / "packaging" / "phyrexian_duplicator.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "assets"), "assets")],
-    # The legacy Tk application does not use the future Qt/Pydantic stack.
-    excludes=["PySide6", "shiboken6", "pydantic", "pytest", "pytestqt"],
+    datas=[
+        (str(ROOT / "assets"), "assets"),
+        # Game Changers and role overrides read by the deck analysis.
+        (str(ROOT / "src" / "app" / "core" / "data"), "src/app/core/data"),
+    ],
+    # The Tk application does not use the future Qt stack; the deck analysis
+    # models need Pydantic.
+    excludes=["PySide6", "shiboken6", "pytest", "pytestqt"],
     noarchive=False,
 )
 pyz = PYZ(analysis.pure)  # noqa: F821
