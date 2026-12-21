@@ -17,7 +17,7 @@ from PIL import Image
 import gatherer
 import gui
 from tests.support import click_card_image, dynamic_attribute
-from tests.test_edition_previews import finish_dialog, popup_rows
+from tests.test_edition_previews import close_dialog, popup_rows
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -153,7 +153,7 @@ def test_removals_flow_from_tk_controls_to_pdf(
                 dynamic_attribute(app, "_queue_copy_popup_preview"),
             )
             refresh(0)
-            finish_dialog(state, "Appliquer")
+            close_dialog(state)
         assert kept_token["selected"] is token_variant
         cast(ttk.Button, kept["quantity_plus"]).invoke()
         if token_quantity == 2:

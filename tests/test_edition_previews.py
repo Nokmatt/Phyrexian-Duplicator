@@ -129,6 +129,12 @@ def finish_dialog(state: dict[str, object], label: str) -> None:
     raise AssertionError(f"Bouton absent : {label}")
 
 
+def close_dialog(state: dict[str, object]) -> None:
+    """Fermer la fenêtre des éditions : ses choix sont déjà appliqués."""
+    window = cast(tk.Toplevel, state["window"])
+    window.tk.call(window.protocol("WM_DELETE_WINDOW"))
+
+
 def choose_edition(app: gui.DeckPrintApp, copy_index: int, index: int) -> None:
     """Choisir l’impression ``index`` d’un exemplaire, comme un clic dans la liste."""
     select = cast(
@@ -214,9 +220,10 @@ def test_single_copy_footer_survives_minimum_size(tmp_path: Path) -> None:
             if isinstance(widget, ttk.Button):
                 buttons.append(widget)
             pending.extend(widget.winfo_children())
+        # Each choice applies at once: no « Appliquer » or « Annuler ».
         assert {button.cget("text") for button in buttons} == {
-            "Annuler", "Appliquer", "Appliquer et passer à la carte suivante",
-            "Carte précédente", "Passer à l’impression", "Retirer de l’impression…",
+            "Carte suivante", "Carte précédente", "Passer à l’impression",
+            "Retirer de l’impression…",
         }
         for button in buttons:
             assert button.winfo_viewable()
@@ -276,8 +283,9 @@ def test_popup_measures_both_faces_before_opening_grid_and_resizes(
         wait_for(app.root, lambda: row["selected_id"] == "two")
         grab = cast(Callable[[], tk.Misc], dynamic_attribute(window, "grab_current"))
         assert grab() is window
-        finish_dialog(state, "Annuler")
-        assert deck.item["selected"] is deck.cards[0]
+        close_dialog(state)
+        # The key press chose « two »: it is kept.
+        assert cast(dict[str, object], deck.item["selected"])["id"] == "two"
         with patch.object(dynamic_attribute(app, "preview_jobs"), "put") as worker:
             state = deck.open_dialog(app)
             app.root.update()
@@ -288,7 +296,7 @@ def test_popup_measures_both_faces_before_opening_grid_and_resizes(
                 call for call in worker.call_args_list
                 if call.args[0][0] == "candidate_dpi"
             ]
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 @pytest.mark.parametrize("token", [False, True], ids=["carte", "jeton"])
@@ -334,55 +342,47 @@ def test_hover_previews_in_the_card_pane_and_choice_goes_to_the_copy(
         assert [a["selected_id"], b["selected_id"]] == ["front", "two"]
         wait_for(app.root, lambda: b.get("photo") is not None)
         assert shown(image) == str(b["photo"])
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert deck.item["copy_printing_ids"] == ["front", "two"]
         second = deck.open_dialog(app)
         assert popup_rows(second)[1]["selected_id"] == "two"
-        finish_dialog(second, "Annuler")
+        close_dialog(second)
 
 
 @pytest.mark.parametrize("quantity", [1, 2])
-def test_arrows_browse_only_the_current_copy_and_follow_the_picker(
+def test_large_card_shows_its_edition_resolution_and_image_size(
     tmp_path: Path,
     quantity: int,
 ) -> None:
+    """Sous la grande carte : extension, DPI et taille de l’image, sans flèches."""
     deck = LocalDeck(tmp_path, quantity)
     deck.cards.pop()  # Deux éditions munies d’un aperçu local.
+    deck.cards[0].update(set="dom", set_name="Dominaria")
+    deck.cards[1].update(set="m19", set_name="Core Set 2019")
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
+        assert "previous_edition" not in state and "next_edition" not in state
         rows = popup_rows(state)
         last = len(rows) - 1
         activate = cast(Callable[[int], None], dynamic_attribute(app, "_activate_copy"))
         activate(last)
         row = rows[last]
-        previous = cast(ttk.Button, state["previous_edition"])
-        following = cast(ttk.Button, state["next_edition"])
-        choice = cast(gui.CopyChoice, row["choice"])
+        info = cast(ttk.Label, state["edition_info"])
         wait_for(app.root, lambda: row.get("photo") is not None)
-        assert previous.winfo_viewable() and following.winfo_viewable()
-        assert previous.instate(["disabled"])
-        assert following.instate(["!disabled"])
+        wait_for(app.root, lambda: "px" in str(info.cget("text")))
+        assert info.cget("text") == "Dominaria (DOM) · 300 DPI · 750 × 1050 px"
+        assert info.winfo_viewable()
+        image = cast(ttk.Label, state["image"])
+        assert info.winfo_rooty() >= image.winfo_rooty() + image.winfo_height()
 
-        following.invoke()
-        assert choice.current() == 1
-        assert row["selected_id"] == "two"
-        assert cast(EditionGallery, state["gallery"]).selected == 1
-        assert following.instate(["disabled"])
-        assert previous.instate(["!disabled"])
-        wait_for(app.root, lambda: row.get("photo") is not None)
-        assert deck.item["selected"] is deck.cards[0]
+        choose_edition(app, last, 1)
+        wait_for(app.root, lambda: "1000 × 1400 px" in str(info.cget("text")))
+        assert str(info.cget("text")).startswith("Core Set 2019 (M19) · ")
+        assert str(info.cget("text")).endswith("1000 × 1400 px + 500 × 700 px")
         if quantity == 2:
             assert rows[0]["selected_id"] == "front"
 
-        choose_edition(app, last, 0)
-        assert previous.instate(["disabled"])
-        assert following.instate(["!disabled"])
-        following.invoke()
-        previous.invoke()
-        assert row["selected_id"] == "front"
-        following.invoke()
-
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert deck.item["copy_printing_ids"] == ["front"] * (quantity - 1) + ["two"]
 
 
@@ -425,7 +425,7 @@ def test_scrolled_edition_list_keeps_position_as_measurements_arrive(tmp_path: P
         wait_for(app.root, lambda: gallery.entries[-1].capsule.text == "300 DPI")
         assert scroll_position()[0] == scrolled
         assert cast(gui.CopyChoice, popup_rows(state)[1]["choice"]).current() == 0
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_popup_geometry_uses_the_fields_monitor_and_available_height() -> None:
@@ -512,11 +512,11 @@ def open_picker(app: gui.DeckPrintApp, deck: LocalDeck) -> EditionPicker:
     return picker
 
 
-def close_dialog(app: gui.DeckPrintApp) -> None:
+def close_open_dialog(app: gui.DeckPrintApp) -> None:
     """Refermer la fenêtre par exemplaire éventuellement ouverte par le test."""
     state = dynamic_attribute(app, "copy_popup_state")
     if state is not None:
-        finish_dialog(cast(dict[str, object], state), "Annuler")
+        close_dialog(cast(dict[str, object], state))
 
 
 def test_hover_preview_sits_beside_the_list_inside_the_screen() -> None:
@@ -551,7 +551,7 @@ def test_open_edition_list_lets_the_cards_show_through(tmp_path: Path) -> None:
         assert attribute("-alpha") == pytest.approx(MENU_OPACITY)
         picker.canvas.event_generate("<Escape>")
         assert picker.menu is None
-        close_dialog(app)
+        close_open_dialog(app)
 
 
 def test_hovering_an_edition_previews_that_printing(tmp_path: Path) -> None:
@@ -610,7 +610,7 @@ def test_hovering_an_edition_previews_that_printing(tmp_path: Path) -> None:
         canvas.event_generate("<Escape>")
         assert picker.menu is None and picker.preview is None
         assert not preview.winfo_exists() and app.edition_hover_request is None
-        close_dialog(app)
+        close_open_dialog(app)
 
 
 def test_scrolling_under_a_still_pointer_previews_the_new_row(tmp_path: Path) -> None:
@@ -758,7 +758,7 @@ def test_large_image_follows_resize_and_the_copy_being_edited(tmp_path: Path) ->
 
         activate = cast(Callable[[int], None], dynamic_attribute(app, "_activate_copy"))
         activate(1)
-        cast(ttk.Button, state["next_edition"]).invoke()
+        choose_edition(app, 1, 1)
         assert [first["selected_id"], second["selected_id"]] == ["front", "two"]
         wait_for(app.root, lambda: second.get("photo") is not None)
         assert shown(image) == str(second["photo"])
@@ -777,7 +777,7 @@ def test_large_image_follows_resize_and_the_copy_being_edited(tmp_path: Path) ->
                 and shown(image) == str(second["photo"])
             ),
         )
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 @pytest.mark.parametrize("quantity", [1, 2])
@@ -811,13 +811,13 @@ def test_extension_and_random_selection_survive_dialog_resize(
         assert popup_rows(state)[0]["selected_id"] == "two"
         popup.geometry("790x540")
         popup.update()
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
         reopened = deck.open_dialog(app)
         popup = cast(tk.Toplevel, reopened["window"])
         popup.update()
         assert (popup.winfo_width(), popup.winfo_height()) == (790, 540)
-        finish_dialog(reopened, "Annuler")
+        close_dialog(reopened)
 
 
 def test_deck_extension_preserves_matching_copy_choices(tmp_path: Path) -> None:
@@ -876,7 +876,7 @@ def test_choose_edition_window_shows_both_faces(tmp_path: Path) -> None:
         )
         width, height = photo_size(row["photo"])
         assert abs(width / height - 2 * 5 / 7 - gui.FACE_GAP_RATIO) < 0.02
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_hovering_a_double_faced_edition_previews_both_faces(tmp_path: Path) -> None:

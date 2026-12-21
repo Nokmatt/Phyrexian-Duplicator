@@ -14,7 +14,7 @@ import gatherer
 import gui
 from src.app import deck_session
 from tests.support import dynamic_attribute
-from tests.test_edition_previews import LocalDeck, finish_dialog
+from tests.test_edition_previews import LocalDeck, close_dialog, finish_dialog
 
 Printing = dict[str, object]
 mix = cast(
@@ -118,7 +118,7 @@ def test_mixed_faces_are_saved_per_copy(tmp_path: Path) -> None:
             Callable[[], None], dynamic_attribute(app, "_back_edition_changed")
         )
         change_back()
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         selected_ids = cast(list[str], deck.item["copy_printing_ids"])
         assert selected_ids[0] == "two"
         assert selected_ids[1].startswith("mixed-")
@@ -147,7 +147,7 @@ def test_apply_to_all_copies_includes_the_back_face(tmp_path: Path) -> None:
         )
         change_back()
         finish_dialog(state, "Appliquer à tous")
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         selected_ids = cast(list[str], deck.item["copy_printing_ids"])
         assert len(selected_ids) == 2
         assert selected_ids[0] == selected_ids[1]

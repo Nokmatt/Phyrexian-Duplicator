@@ -2,7 +2,7 @@
 
 Seuls les adaptateurs ci-dessous connaissent la structure de la fenêtre : les
 tests décrivent ce que l’utilisateur obtient (édition retenue par exemplaire,
-filtres, faces, annulation), pas les widgets qui le permettent.
+filtres, faces, application immédiate), pas les widgets qui le permettent.
 """
 
 from __future__ import annotations
@@ -54,6 +54,24 @@ def set_faces(app: gui.DeckPrintApp, mode: str) -> None:
     choice.current(("both", "face1", "face2").index(mode))
 
 
+def close(app: gui.DeckPrintApp) -> None:
+    """Fermer la fenêtre comme avec sa croix : les choix restent appliqués."""
+    window = cast(tk.Toplevel, dialog(app)["window"])
+    window.tk.call(window.protocol("WM_DELETE_WINDOW"))
+    assert dynamic_attribute(app, "copy_popup_state") is None
+
+
+def labels(app: gui.DeckPrintApp) -> set[str]:
+    pending = [cast(tk.Misc, dialog(app)["window"])]
+    found: set[str] = set()
+    while pending:
+        widget = pending.pop()
+        if isinstance(widget, ttk.Button):
+            found.add(str(widget.cget("text")))
+        pending.extend(widget.winfo_children())
+    return found
+
+
 def press(app: gui.DeckPrintApp, label: str) -> None:
     """Cliquer le bouton de la fenêtre qui porte ce libellé, où qu’il soit."""
     pending = [cast(tk.Misc, dialog(app)["window"])]
@@ -75,29 +93,33 @@ def _printing(card_id: str, **fields: object) -> Printing:
     }
 
 
-def test_apply_keeps_the_chosen_edition_for_the_tile(tmp_path: Path) -> None:
+def test_a_chosen_visual_applies_at_once_and_keeps_the_window_open(
+    tmp_path: Path,
+) -> None:
     deck = LocalDeck(tmp_path, 1)
     with deck.visible(tmp_path) as app:
         deck.open_dialog(app)
+        assert not {"Appliquer", "Annuler"} & labels(app)
         choose(app, 0, 1)
         assert selected_ids(app) == ["two"]
-        press(app, "Appliquer")
-        assert dynamic_attribute(app, "copy_popup_state") is None
+        app.root.update()
+        assert dynamic_attribute(app, "copy_popup_state") is not None
         assert deck.item["copy_printing_ids"] == ["two"]
         assert cast(Printing, deck.item["selected"])["id"] == "two"
+        close(app)
+        assert deck.item["copy_printing_ids"] == ["two"]
 
 
-def test_cancel_leaves_the_card_untouched(tmp_path: Path) -> None:
+def test_closing_the_window_keeps_every_choice(tmp_path: Path) -> None:
     deck = LocalDeck(tmp_path, 2)
     with deck.visible(tmp_path) as app:
-        before = deck.item.get("copy_printing_ids")
         deck.open_dialog(app)
         choose(app, 1, 1)
         set_faces(app, "face2")
-        press(app, "Annuler")
-        assert deck.item.get("copy_printing_ids") == before
-        assert cast(Printing, deck.item["selected"])["id"] == "front"
-        assert deck.item.get("face_mode", "both") == "both"
+        close(app)
+        assert dynamic_attribute(app, "copy_popup_state") is None
+        assert deck.item["copy_printing_ids"] == ["front", "two"]
+        assert deck.item["face_mode"] == "face2"
 
 
 def test_each_copy_keeps_its_own_edition(tmp_path: Path) -> None:
@@ -106,7 +128,7 @@ def test_each_copy_keeps_its_own_edition(tmp_path: Path) -> None:
         deck.open_dialog(app)
         choose(app, 1, 1)
         assert selected_ids(app) == ["front", "two", "front"]
-        press(app, "Appliquer")
+        close(app)
         assert deck.item["copy_printing_ids"] == ["front", "two", "front"]
 
 
@@ -116,12 +138,12 @@ def test_face_choice_of_a_double_faced_card_is_applied(tmp_path: Path) -> None:
     with deck.visible(tmp_path) as app:
         deck.open_dialog(app)
         set_faces(app, "face2")
-        press(app, "Appliquer")
+        close(app)
         assert deck.item["face_mode"] == "face2"
         deck.open_dialog(app)
         face_choice = cast(ttk.Combobox, dialog(app)["face_choice"])
         assert face_choice.current() == 2
-        press(app, "Annuler")
+        close(app)
 
 
 def test_filters_narrow_the_offered_editions(tmp_path: Path) -> None:
@@ -152,7 +174,7 @@ def test_filters_narrow_the_offered_editions(tmp_path: Path) -> None:
         extension.event_generate("<<ComboboxSelected>>")
         assert offered(app) == [1, 2]
         assert selected_ids(app)[0] in {"foil", "full"}
-        press(app, "Annuler")
+        close(app)
 
 
 def test_high_resolution_filter_keeps_editions_of_200_dpi_or_more(
@@ -165,7 +187,7 @@ def test_high_resolution_filter_keeps_editions_of_200_dpi_or_more(
         app.edition_filters[2].set(True)
         assert offered(app) == [0, 2]
         app.edition_filters[2].set(False)
-        press(app, "Annuler")
+        close(app)
 
 
 def _last(options: list[int]) -> int:
@@ -179,7 +201,7 @@ def test_random_visual_picks_another_offered_edition(tmp_path: Path) -> None:
         with patch.object(gui.random, "choice", side_effect=_last):
             press(app, "Aléatoire pour tous")
         assert selected_ids(app) == ["broken", "broken"]
-        press(app, "Annuler")
+        close(app)
 
 
 
@@ -200,7 +222,7 @@ def test_extension_changes_only_active_copy_and_applies_choices(tmp_path: Path) 
         extension.set("Three (THREE) · FR")
         extension.event_generate("<<ComboboxSelected>>")
         assert selected_ids(app) == ["front", "two", "broken"]
-        press(app, "Appliquer")
+        close(app)
         assert deck.item["copy_printing_ids"] == ["front", "two", "broken"]
 
 
@@ -215,4 +237,4 @@ def test_random_actions_change_active_copy_or_all_copies(tmp_path: Path) -> None
             assert selected_ids(app) == ["front", "broken", "front"]
             press(app, "Aléatoire pour tous")
         assert selected_ids(app) == ["broken", "broken", "broken"]
-        press(app, "Annuler")
+        close(app)

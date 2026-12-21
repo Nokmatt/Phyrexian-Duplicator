@@ -26,7 +26,7 @@ import gui
 from tests.quality_guards import check_fingerprint, pdf_fingerprint, placed_images
 from tests.support import dynamic_attribute
 from tests.synthetic_cards import FULL_SIZE, SourceKind, card_image, resized
-from tests.test_edition_previews import choose_edition, finish_dialog, wait_for
+from tests.test_edition_previews import choose_edition, close_dialog, wait_for
 from tests.test_gui_behaviors import _hidden_app  # pyright: ignore[reportPrivateUsage]
 
 Card = dict[str, object]
@@ -190,7 +190,7 @@ def test_decklist_to_pdf_offline(
         candidates = cast(list[Card], alpha["candidates"])
         other = next(i for i, card in enumerate(candidates) if card["id"] == "alpha-2")
         choose_edition(app, 0, other)
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert alpha["copy_printing_ids"] == ["alpha-2", "alpha-1"]
 
         # 4. Export: the GUI hands its selections to the real generator.

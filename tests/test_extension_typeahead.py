@@ -8,7 +8,7 @@ from tkinter import ttk
 from typing import cast
 
 from edition_picker import attach_extension_typeahead, extension_match, extension_search
-from tests.test_edition_previews import LocalDeck, finish_dialog
+from tests.test_edition_previews import LocalDeck, close_dialog
 
 
 def test_extension_search_matches_names_codes_and_accents() -> None:
@@ -129,4 +129,4 @@ def test_apply_all_is_right_aligned_under_the_gallery(tmp_path: Path) -> None:
         assert button.winfo_rootx() >= gallery.winfo_rootx()
         assert button.winfo_rooty() >= gallery.winfo_rooty() + gallery.winfo_height()
         assert button.winfo_rooty() < footer.winfo_rooty()
-        finish_dialog(state, "Annuler")
+        close_dialog(state)

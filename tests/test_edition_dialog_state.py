@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import gui
 from tests.support import dynamic_attribute
-from tests.test_edition_previews import LocalDeck, finish_dialog, popup_rows
+from tests.test_edition_previews import LocalDeck, close_dialog, popup_rows
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -41,7 +41,7 @@ def test_cancelling_the_removal_count_keeps_the_dialog_modal(tmp_path: Path) -> 
         with patch.object(gui.simpledialog, "askinteger", side_effect=cancelled):
             remove()
         assert str(window.tk.call("grab", "status", window)) == "local"
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_a_second_edition_window_is_never_stacked(tmp_path: Path) -> None:
@@ -53,7 +53,7 @@ def test_a_second_edition_window_is_never_stacked(tmp_path: Path) -> None:
         )
         open_popup("card", int(cast(int, deck.item["grid_index"])))
         assert dynamic_attribute(app, "copy_popup_state") is state
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_applying_the_same_edition_keeps_the_card_notes(tmp_path: Path) -> None:
@@ -61,7 +61,7 @@ def test_applying_the_same_edition_keeps_the_card_notes(tmp_path: Path) -> None:
     deck.item["warning"] = "Aucune image dans les langues demandées."
     with deck.visible(tmp_path) as app:
         state = deck.open_dialog(app)
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert deck.item["warning"] == "Aucune image dans les langues demandées."
 
 
@@ -94,7 +94,7 @@ def test_choosing_an_extension_respects_the_edition_filters(tmp_path: Path) -> N
         choice = cast(ttk.Combobox, popup_rows(state)[0]["choice"])
         assert choice.current() == 4
         app.edition_filters[1].set(False)
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
 
 def test_a_printing_without_visuals_says_so_on_its_tile() -> None:

@@ -19,7 +19,12 @@ import gui
 from edition_gallery import EditionGallery
 from edition_picker import EditionPicker, hover_preview_position
 from tests.support import click_card_image, dynamic_attribute
-from tests.test_edition_previews import choose_edition, finish_dialog, wait_for
+from tests.test_edition_previews import (
+    choose_edition,
+    close_dialog,
+    finish_dialog,
+    wait_for,
+)
 from tests.test_gui_behaviors import (
     _hidden_app,  # pyright: ignore[reportPrivateUsage]
     _install_virtual_items,  # pyright: ignore[reportPrivateUsage]
@@ -214,12 +219,13 @@ def test_list_keeps_the_row_compact_and_moves_details_into_the_dialog() -> None:
         face_mode = cast(ttk.Combobox, state["face_choice"])
         assert face_mode.winfo_manager() == "pack"
         face_mode.current(2)
-        finish_dialog(state, "Annuler")
-        assert item["face_mode"] == "both"
+        close_dialog(state)
+        # Closing keeps the choice: there is no « Annuler » any more.
+        assert item["face_mode"] == "face2"
         open_editions(item)
         state = copy_dialog(app)
         cast(ttk.Combobox, state["face_choice"]).current(2)
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         assert not faces[0].winfo_manager() and faces[1].winfo_manager()
         grid.invoke()
         _sync_virtual_tiles_now(app)
@@ -283,7 +289,7 @@ def test_compact_grid_shares_the_printing_summary_and_keeps_quick_actions() -> N
         assert cast(tk.Widget, state["gallery"]).winfo_manager()
         notes = cast(ttk.Label, state["details_label"])
         assert "Image à vérifier" in str(notes.cget("text"))
-        finish_dialog(state, "Annuler")
+        close_dialog(state)
 
         next_button = next(
             widget
@@ -617,7 +623,7 @@ def test_click_opens_editions_for_each_face_after_rebuild_and_recycle(
                 state = copy_dialog(app)
                 assert state["item"] is item
                 assert app.list_hover_job is None and app.list_hover_window is None
-                finish_dialog(state, "Annuler")
+                close_dialog(state)
 
         click_faces()
         tile = cast(ttk.Frame, item["tile"])
@@ -729,8 +735,8 @@ def test_apply_next_shortcut_with_focus_inside_edition_list(keyboard: bool) -> N
 
 
 def test_apply_next_scrolls_horizontally_to_the_next_grid_card() -> None:
-    cards = _virtual_items(4)
-    third, fourth = cards[2:]
+    cards = _virtual_items(5)
+    third, fourth = cards[3:]
     with preview(cards, geometry="800x620") as app:
         canvas = app.preview_canvas
         assert rect(fourth)[0] >= canvas.canvasx(canvas.winfo_width())

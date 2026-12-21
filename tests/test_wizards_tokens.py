@@ -19,7 +19,7 @@ import gui
 from src.app.core.token_art import matching_artwork
 from src.app.infra.wizards_tokens import artwork_index
 from tests.support import dynamic_attribute
-from tests.test_edition_previews import LocalDeck, finish_dialog, popup_rows
+from tests.test_edition_previews import LocalDeck, close_dialog, popup_rows
 
 Card = dict[str, object]
 GOBLIN = "4465eff4-5851-4721-a248-866c686c2ab8"
@@ -141,6 +141,6 @@ def test_token_menu_imports_webp_in_both_languages(tmp_path: Path) -> None:
             assert popup_rows(state)[0]["selected_id"] == deck.cards[-1]["id"]
             assert popup_rows(state)[1]["selected_id"] == "front"
         assert deck.cards[-1]["id"] != deck.cards[-2]["id"]
-        finish_dialog(state, "Appliquer")
+        close_dialog(state)
         original = next((tmp_path / "custom-assets").glob("*.webp"))
         assert original.read_bytes() == image.read_bytes()
