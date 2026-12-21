@@ -41,6 +41,7 @@ from PIL import Image, ImageDraw, ImageTk
 from platformdirs import user_data_path, user_downloads_path
 
 import generator
+from deck_analysis_tab import DeckAnalysisTab
 from edition_gallery import (
     COPY_THUMB_BOUNDS,
     CopyList,
@@ -65,6 +66,12 @@ from src.app.core.edition_gallery import (
 )
 from src.app.core.mana_cost import mana_symbols
 from src.app.infra import cache_cleanup, perf_trace, saved_decks
+from src.app.infra.commander_spellbook import CommanderSpellbook
+from src.app.infra.card_images import ScryfallCardImages
+from src.app.infra.edhrec_stats import EdhrecStats
+from src.app.infra.json_http import CachedJsonClient
+from src.app.infra.scryfall_oracle import ScryfallOracle
+from src.app.viewmodels.deck_analysis_vm import DeckAnalysisViewModel, Services, deck_lines
 
 BASE_DIR = Path(__file__).resolve().parent
 APP_NAME = "Phyrexian Duplicator"
@@ -1950,6 +1957,7 @@ class DeckPrintApp:
         self.theme_button.configure(text=self._theme_button_text())
         self._set_action_icon(self.theme_button, self._theme_button_icon())
         self.palette_button.configure(text=self._palette_button_text())
+        self.analysis_tab.apply_theme()
         for item in self.preview_active_tiles.values():
             self._refresh_dpi_capsule(item)
 
@@ -2167,6 +2175,12 @@ class DeckPrintApp:
         self.log_tab = ttk.Frame(self.notebook, padding=(8, 8, 8, 6), style="App.TFrame")
         self.notebook.add(self.prep_tab, text="1. Préparation")
         self.notebook.add(self.pdf_tab, text="2. Génération du PDF")
+        self.analysis_tab = DeckAnalysisTab(
+            self.notebook, self.ui_colors, model=self._analysis_model(),
+            deck_lines=lambda: deck_lines(self.card_items) if self.prepared else [],
+            is_dark=lambda: self.dark_mode, on_apply=self._apply_analysis_changes,
+        )
+        self.notebook.add(self.analysis_tab, text="3. Analyser", padding=(8, 8, 8, 6))
         self.notebook.add(self.decks_tab, text="Gestion des decks")
         self.notebook.add(self.log_tab, text="Journal")
         self._build_preparation_tab()
@@ -2174,6 +2188,7 @@ class DeckPrintApp:
         self._build_saved_decks_tab()
         self._build_log_tab()
         self.notebook.bind("<<NotebookTabChanged>>", self._saved_decks_tab_changed, add="+")
+        self.notebook.bind("<<NotebookTabChanged>>", self._analysis_tab_changed, add="+")
         self._refresh_cache_size()
 
         status = ttk.Frame(outer, style="Status.TFrame", padding=(2, 4, 2, 0))
@@ -4137,6 +4152,45 @@ class DeckPrintApp:
             self._render_saved_decks()
         elif self.saved_decks_view.get() == "list":
             self._fit_saved_deck_titles(event.width)
+
+    def _analysis_model(self) -> DeckAnalysisViewModel:
+        """Analysis sources, each with its own cache folder and pace."""
+        session = requests.Session()
+        folder = CACHE_DIR / "analysis"
+        day = 86400.0
+        return DeckAnalysisViewModel(Services(
+            oracle=ScryfallOracle(CachedJsonClient(
+                session, folder / "scryfall", label="Scryfall", interval=0.1,
+                ttl_seconds=7 * day)),
+            stats=EdhrecStats(CachedJsonClient(
+                session, folder / "edhrec", label="EDHREC", interval=0.5,
+                ttl_seconds=7 * day)),
+            combos=CommanderSpellbook(CachedJsonClient(
+                session, folder / "spellbook", label="Commander Spellbook", interval=1.0,
+                ttl_seconds=day)),
+            images=ScryfallCardImages(CachedJsonClient(
+                session, folder / "prints", label="Scryfall", interval=0.1,
+                ttl_seconds=30 * day), session, folder / "images"),
+        ))
+
+    def _analysis_tab_changed(self, _event=None) -> None:
+        if self.notebook.select() == str(self.analysis_tab):
+            self.analysis_tab.activate()
+
+    def _apply_analysis_changes(self, removed: list[str], added: list[str]) -> None:
+        """Apply the simulated swaps: one copy less of each cut, then add the new cards."""
+        if not self._can_add_cards():
+            self.status.set("Attends la fin du traitement en cours avant d'appliquer les échanges.")
+            return
+        for name in removed:
+            item = next((item for item in self.card_items
+                         if item.get("name") == name and item.get("quantity", 0) > 0), None)
+            if item is not None:
+                self._set_preview_quantity(item, item["quantity"] - 1, keep_visible=True)
+        if added:
+            self._start_add_cards("\n".join(f"1 {name}" for name in added))
+        self.status.set(f"Échanges appliqués : {len(removed)} retrait(s), {len(added)} ajout(s).")
+        self.notebook.select(self.prep_tab)
 
     def _saved_decks_tab_changed(self, _event=None) -> None:
         if self.notebook.select() == str(self.decks_tab) and not self.saved_decks_loading:

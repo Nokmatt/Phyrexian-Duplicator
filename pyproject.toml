@@ -34,7 +34,10 @@ packages = ["src/app"]
 
 [tool.ruff]
 target-version = "py313"
-include = ["src/**/*.py", "tests/**/*.py", "benchmarks/**/*.py", "edition_gallery.py"]
+include = [
+    "src/**/*.py", "tests/**/*.py", "benchmarks/**/*.py", "edition_gallery.py",
+    "deck_analysis_tab.py", "analysis_charts.py",
+]
 exclude = ["output", ".venv", "__pycache__", "benchmarks/results"]
 
 [tool.ruff.lint]
@@ -45,7 +48,10 @@ max-complexity = 10
 
 [tool.pyright]
 typeCheckingMode = "strict"
-include = ["src/app", "tests", "benchmarks", "edition_gallery.py"]
+include = [
+    "src/app", "tests", "benchmarks", "edition_gallery.py", "deck_analysis_tab.py",
+    "analysis_charts.py",
+]
 exclude = ["benchmarks/results"]
 extraPaths = ["src"]
 
