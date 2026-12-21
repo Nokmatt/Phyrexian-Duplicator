@@ -1582,6 +1582,7 @@ class DeckPrintApp:
             foreground=[("disabled", colors["disabled_text"]), ("!disabled", colors["on_accent"])],
         )
         style.configure("Compact.Accent.TButton", font=("Segoe UI", 8, "bold"))
+        style.configure("Settings.Quiet.TButton", padding=(7, 2))
         style.configure(
             "Quiet.TButton", background=colors["surface"], foreground=colors["accent"],
             bordercolor=colors["border"], borderwidth=1, relief="solid",
@@ -1883,6 +1884,22 @@ class DeckPrintApp:
     def _draw_action_icon(
         self, icon: str, color: str, size: int = ACTION_ICON_SIZE, *, disabled: bool = False,
     ) -> ImageTk.PhotoImage:
+        if icon == "settings":
+            # Eight broad teeth and an open hub, rendered at the display scale.
+            image = Image.new("RGBA", (size * 4, size * 4))
+            draw = ImageDraw.Draw(image)
+            center = size * 2
+            outline = []
+            for tooth in range(8):
+                for offset, radius in ((-15, .73), (-10, .96), (10, .96), (15, .73)):
+                    angle = math.radians(tooth * 45 + offset)
+                    outline.append((center * (1 + radius * math.cos(angle)),
+                                    center * (1 + radius * math.sin(angle))))
+            draw.polygon(outline, fill=color)
+            draw.circle((center, center), center * .33, fill=(0, 0, 0, 0))
+            return ImageTk.PhotoImage(
+                image.resize((size, size), Image.Resampling.LANCZOS), master=self.root
+            )
         if icon == "remove-card":
             # The cross takes the theme's error colour; greyed with the outline.
             cross = color if disabled else self.ui_colors["error"]
@@ -2183,8 +2200,11 @@ class DeckPrintApp:
         self.notebook.add(self.pdf_tab, text="2. Génération du PDF")
         self.notebook.add(self.decks_tab, text="Gestion des decks")
         self.notebook.add(self.log_tab, text="Journal")
-        self.folders_button = ttk.Button(outer, text="⚙", width=3, style="Quiet.TButton",
-                                         command=self._open_storage_settings)
+        self.folders_button = self._icon_button(
+            outer, "settings", text="Dossiers de l’application",
+            command=self._open_storage_settings, style="Settings.Quiet.TButton",
+            icon_size=max(24, round(self.root.winfo_fpixels("18p"))),
+        )
         self.folders_button.place(relx=1, x=-2, y=1, anchor="ne")
         self._build_preparation_tab()
         self._build_pdf_tab()
