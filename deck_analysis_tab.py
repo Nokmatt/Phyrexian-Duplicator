@@ -124,6 +124,7 @@ class DeckAnalysisTab(ttk.Frame):
         self.progress_caption = tk.StringVar(value="")
         self.card_filter: Callable[[CardLine], bool] | None = None
         self.filter_text = tk.StringVar(value="")
+        self.filter_label = ""
         self.role_choice = tk.StringVar(value=ALL_ROLES)
         self.search = tk.StringVar(value="")
         self.status = tk.StringVar(value="Préparez un deck, puis ouvrez cet onglet.")
@@ -424,9 +425,10 @@ class DeckAnalysisTab(ttk.Frame):
         entry = ttk.Entry(bar, textvariable=self.search, width=28)
         entry.pack(side="left", padx=(8, 0))
         self.search.trace_add("write", self._search_changed)
-        ttk.Label(bar, textvariable=self.filter_text, style="SurfaceMuted.TLabel").pack(
-            side="left", padx=(8, 0)
+        self.filter_status = ttk.Label(
+            bar, textvariable=self.filter_text, style="SurfaceMuted.TLabel"
         )
+        self.filter_status.pack(side="left", padx=(8, 0))
         ttk.Button(
             bar,
             text="Effacer le filtre",
@@ -740,7 +742,7 @@ class DeckAnalysisTab(ttk.Frame):
         self, predicate: Callable[[CardLine], bool] | None, label: str
     ) -> None:
         self.card_filter = predicate
-        self.filter_text.set(label)
+        self.filter_label = label
         self._fill_cards()
 
     def _clear_filters(self) -> None:
@@ -802,6 +804,11 @@ class DeckAnalysisTab(ttk.Frame):
             background=colors["surface"],
             foreground=colors["error"],
             font=("Segoe UI Semibold", 16),
+        )
+        style.configure(
+            "FilterActive.TLabel",
+            background=colors["surface"],
+            foreground=colors["warning"],
         )
         style.configure(
             "Notice.TLabel",
@@ -977,7 +984,7 @@ class DeckAnalysisTab(ttk.Frame):
                     not line.card.is_land
                     and min(CURVE_MAX, int(line.card.cmc)) == index
                 ),
-                f"Filtre : MV {label}",
+                f"MV {label}",
             )
 
         self.curve_chart.show(
@@ -1192,7 +1199,7 @@ class DeckAnalysisTab(ttk.Frame):
                 issue.message,
                 (
                     lambda name=card: self._set_filter(
-                        lambda line: line.card.name == name, f"Filtre : {name}"
+                        lambda line: line.card.name == name, name
                     )
                 )
                 if card and "+" not in card
@@ -1317,6 +1324,17 @@ class DeckAnalysisTab(ttk.Frame):
         role_label = self.role_choice.get()
         role = next((r for r in Role if ROLE_LABELS[r] == role_label), None)
         needle = self.search.get().strip().casefold()
+        active = [
+            text
+            for text in (
+                self.filter_label,
+                role_label if role is not None else "",
+                f"« {self.search.get().strip()} »" if needle else "",
+            )
+            if text
+        ]
+        total = sum(line.quantity for line in report.lines)
+        shown = 0
         for index, line in enumerate(self._sorted_lines(report.lines)):
             if role is not None and role not in line.roles:
                 continue
@@ -1325,6 +1343,7 @@ class DeckAnalysisTab(ttk.Frame):
             if self.card_filter is not None and not self.card_filter(line):
                 continue
             card = line.card
+            shown += line.quantity
             names[(str(index), "")] = (card.name,)
             category = game_changer_category(card)
             name = (
@@ -1348,6 +1367,14 @@ class DeckAnalysisTab(ttk.Frame):
                     "—" if card.price is None else f"{card.price:.2f} €",
                 ),
             )
+        if active:
+            self.filter_text.set(
+                f"Filtre actif : {' · '.join(active)} — {shown} cartes sur {total}"
+            )
+            self.filter_status.configure(style="FilterActive.TLabel")
+        else:
+            self.filter_text.set(f"{total} cartes")
+            self.filter_status.configure(style="SurfaceMuted.TLabel")
 
     @staticmethod
     def _sorted_lines(lines_: Sequence[CardLine]) -> list[CardLine]:

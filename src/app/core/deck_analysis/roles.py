@@ -142,6 +142,8 @@ _RECURSION = (
         r"put [^.]*cards? from (?:your|a) graveyard onto the battlefield "
         r"under your control"
     ),
+    # Animate Dead, Dance of the Dead: the aura brings its creature back.
+    re.compile(r"return enchanted creature card to the battlefield"),
 )
 _WINCON = (
     re.compile(r"you win the game"),

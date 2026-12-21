@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from math import comb
@@ -216,6 +217,26 @@ def mana_profile(deck: Deck) -> ManaProfile:
     )
 
 
+def required_sources(card: OracleCard, sources: Mapping[str, int]) -> dict[str, int]:
+    """Colored sources needed to cast the card's first castable face.
+
+    Life pays a Phyrexian symbol and generic mana a {2/W} symbol: neither needs
+    a source. A hybrid symbol needs one source of its best-supplied color.
+    """
+    needed: dict[str, int] = {}
+    payload: dict[str, object] = {
+        "mana_cost": card.mana_costs[0] if card.mana_costs else ""
+    }
+    for symbol in mana_symbols(payload) or ():
+        parts = symbol.split("/")
+        colors = [c for c in COLORS if c in parts]
+        if not colors or "P" in parts or any(part.isdigit() for part in parts):
+            continue
+        color = max(colors, key=lambda c: sources.get(c, 0))
+        needed[color] = needed.get(color, 0) + 1
+    return needed
+
+
 def playability(card: OracleCard, profile: ManaProfile) -> float:
     """Estimated chance to cast the card on the turn equal to its mana value.
 
@@ -224,15 +245,16 @@ def playability(card: OracleCard, profile: ManaProfile) -> float:
     """
     if card.is_land:
         return 1.0
-    turn = max(1, int(card.cmc))
+    mana = int(card.cmc)
+    turn = max(1, mana)
     land_like = profile.lands + profile.mdfc_lands
-    odds = at_least(profile.library_size, land_like, cards_seen(turn), turn)
-    for color, count in colored_pips(card).items():
-        needed = max(1, round(count))
+    # A free spell needs no land: only its colored symbols, if any, count.
+    odds = at_least(profile.library_size, land_like, cards_seen(turn), mana)
+    for color, count in required_sources(card, profile.sources).items():
         odds *= at_least(
             profile.library_size,
             profile.sources.get(color, 0),
             cards_seen(turn),
-            needed,
+            count,
         )
     return odds

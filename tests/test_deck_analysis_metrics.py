@@ -11,7 +11,9 @@ from app.core.deck_analysis.mana import (
     colored_pips,
     karsten_lands,
     mana_profile,
+    playability,
     produced_colors,
+    required_sources,
 )
 from app.core.deck_analysis.models import CardFace
 from app.core.deck_analysis.ports import Combo, ComboReport
@@ -249,3 +251,37 @@ def test_weaknesses_flag_missing_roles_and_lands() -> None:
         not w.title.startswith("Terrains")
         for w in find_weaknesses(good, mana_profile(good), has_combos=True)
     )
+
+
+def test_free_spells_are_always_castable_on_time() -> None:
+    mox = card(
+        "Mox Opal",
+        "Legendary Artifact",
+        cmc=0,
+        text="Metalcraft — {T}: Add one mana of any color.",
+    )
+    petal = card("Gitaxian Probe", "Sorcery", cost="{U/P}", cmc=1)
+    elf = card("Elvish Mystic", cost="{G}", cmc=1, identity="G")
+    profile = mana_profile(deck(mox, elf, lands=36))
+    assert playability(mox, profile) == 1.0
+    assert playability(elf, profile) < 1.0
+    assert 0 < playability(petal, profile) <= 1.0
+    assert required_sources(petal, profile.sources) == {}
+    hybrid = card("Kitchen Finks", cost="{1}{G/W}{G/W}", cmc=3)
+    assert required_sources(hybrid, {"G": 20, "W": 3}) == {"G": 2}
+    assert (
+        required_sources(card("Spectral Procession", cost="{2/W}{2/W}{2/W}"), {}) == {}
+    )
+
+
+def test_animate_dead_is_recursion() -> None:
+    aura = card(
+        "Animate Dead",
+        "Enchantment — Aura",
+        text="Enchant creature card in a graveyard\nWhen Animate Dead enters, if "
+        "it's on the battlefield, it loses \"enchant creature card in a "
+        'graveyard" and gains "enchant creature put onto the battlefield with '
+        'Animate Dead." Return enchanted creature card to the battlefield under '
+        "your control and attach Animate Dead to it.",
+    )
+    assert Role.RECURSION in classify(aura)

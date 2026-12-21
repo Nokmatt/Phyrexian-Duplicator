@@ -137,7 +137,29 @@ class ScryfallOracle:
         for query in missing:
             if query.name.casefold() not in found and "//" in query.name:
                 self._named(query, found)
+        self._add_prices(queries, found)
         return found
+
+    def _add_prices(
+        self, queries: Sequence[CardQuery], found: dict[str, OracleCard]
+    ) -> None:
+        """Price printings without one (French ones never have any) by name."""
+        priceless = [
+            (key, card)
+            for query in dict.fromkeys(queries)
+            if query.scryfall_id
+            and (card := found.get(key := query.name.casefold())) is not None
+            and card.price is None
+        ]
+        if not priceless:
+            return
+        priced = self.resolve([CardQuery(card.name) for _, card in priceless])
+        for key, card in priceless:
+            other = priced.get(card.name.casefold())
+            if other is not None and other.price is not None:
+                found[key] = card.model_copy(
+                    update={"price_eur": other.price_eur, "price_usd": other.price_usd}
+                )
 
     def _named(self, query: CardQuery, found: dict[str, OracleCard]) -> None:
         """Find a multi-face card by full name: another card may own its first face."""
