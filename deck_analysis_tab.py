@@ -33,7 +33,7 @@ from src.app.core.deck_analysis.legality import Severity
 from src.app.core.deck_analysis.mana import CURVE_MAX, TURNS, TYPE_LABELS, TYPE_ORDER
 from src.app.core.deck_analysis.models import COLOR_NAMES, COLORS
 from src.app.core.deck_analysis.ports import Combo
-from src.app.core.deck_analysis.power import BRACKET_NAMES
+from src.app.core.deck_analysis.power import BRACKET_NAMES, bracket_explanation
 from src.app.core.deck_analysis.recommendations import Suggestion
 from src.app.core.deck_analysis.roles import (
     GAME_CHANGER_LABELS,
@@ -141,6 +141,7 @@ class DeckAnalysisTab(ttk.Frame):
         self._hover_point = (0, 0)
         self._hover_job: str | None = None
         self._preview: tk.Toplevel | None = None
+        self._tooltip: tk.Toplevel | None = None
         self._preview_images: list[tk.PhotoImage] = []
         self.columnconfigure(0, weight=1)
         self.rowconfigure(2, weight=1)
@@ -186,22 +187,26 @@ class DeckAnalysisTab(ttk.Frame):
         )
         self.analyze_button.pack(side="left")
         self.loading_frame = ttk.Frame(header, style="App.TFrame")
-        self.loading_frame.grid(
-            row=1, column=0, columnspan=3, sticky="ew", pady=(8, 2)
-        )
+        self.loading_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(8, 2))
         self.loading_frame.columnconfigure(0, weight=1)
         self.analysis_progress = ttk.Progressbar(
-            self.loading_frame, maximum=ANALYSIS_STEPS, mode="determinate",
+            self.loading_frame,
+            maximum=ANALYSIS_STEPS,
+            mode="determinate",
             style="Accent.Horizontal.TProgressbar",
         )
         self.analysis_progress.grid(row=0, column=0, sticky="ew")
         ttk.Label(
-            self.loading_frame, textvariable=self.progress_caption,
+            self.loading_frame,
+            textvariable=self.progress_caption,
             style="Muted.TLabel",
         ).grid(row=0, column=1, sticky="e", padx=(12, 0))
         self.progress_label = ttk.Label(
-            self.loading_frame, textvariable=self.progress_detail,
-            style="Muted.TLabel", justify="left", wraplength=900,
+            self.loading_frame,
+            textvariable=self.progress_detail,
+            style="Muted.TLabel",
+            justify="left",
+            wraplength=900,
         )
         self.progress_label.grid(
             row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0)
@@ -883,6 +888,7 @@ class DeckAnalysisTab(ttk.Frame):
         value: str,
         detail: str,
         style: str = "KpiValue.TLabel",
+        tooltip: str | None = None,
     ) -> None:
         tile = ttk.Frame(self.kpis, padding=(12, 8), style="Section.TFrame")
         tile.grid(
@@ -898,10 +904,63 @@ class DeckAnalysisTab(ttk.Frame):
             wraplength=170,
             justify="left",
         ).pack(anchor="w")
+        if tooltip:
+            ttk.Label(
+                tile, text="ⓘ Survolez pour le détail", style="SurfaceMuted.TLabel"
+            ).pack(anchor="w")
+            self._attach_tooltip(tile, tooltip)
+
+    def _attach_tooltip(self, tile: tk.Misc, text: str) -> None:
+        """Show ``text`` in a popup while the pointer is over ``tile``."""
+
+        def inside() -> bool:
+            widget = tile.winfo_containing(*tile.winfo_pointerxy())
+            while widget is not None:
+                if widget == tile:
+                    return True
+                widget = widget.master
+            return False
+
+        def show(_event: object = None) -> None:
+            if self._tooltip is not None:
+                return
+            popup = tk.Toplevel(self)
+            popup.overrideredirect(True)
+            popup.tk.call("wm", "attributes", str(popup), "-topmost", 1)
+            popup.configure(background=self.palette["border"])
+            tk.Label(
+                popup,
+                text=text,
+                justify="left",
+                anchor="w",
+                background=self.palette["surface"],
+                foreground=self.palette["text"],
+                padx=12,
+                pady=10,
+            ).pack(padx=1, pady=1)
+            popup.update_idletasks()
+            x, y = tile.winfo_pointerxy()
+            size = (popup.winfo_reqwidth(), popup.winfo_reqheight())
+            work = monitor_work_area(self, (x, y))
+            left, top = hover_preview_position((x, y, 16, 16), size, work)
+            popup.geometry(f"+{left}+{top}")
+            self._tooltip = popup
+
+        def hide(_event: object = None) -> None:
+            if self._tooltip is not None and not inside():
+                self._tooltip.destroy()
+                self._tooltip = None
+
+        for widget in (tile, *tile.winfo_children()):
+            widget.bind("<Enter>", show, add="+")
+            widget.bind("<Leave>", hide, add="+")
 
     def _render_kpis(self, report: AnalysisReport) -> None:
         for child in self.kpis.winfo_children():
             child.destroy()
+        if self._tooltip is not None:
+            self._tooltip.destroy()
+            self._tooltip = None
         errors = sum(1 for issue in report.legality if issue.severity == Severity.ERROR)
         self._kpi(
             0,
@@ -912,13 +971,26 @@ class DeckAnalysisTab(ttk.Frame):
         )
         bracket = report.bracket
         fits = not report.target_violations
+        pace = bracket.pace
+        pace_text = (
+            f" · allure {pace.points}/{pace.maximum}"
+            + (
+                f", joue comme un {pace.bracket}"
+                if pace.bracket > bracket.bracket
+                else ""
+            )
+            if pace
+            else ""
+        )
         self._kpi(
             1,
             "Bracket estimé",
-            f"{bracket.bracket} – {bracket.name}",
+            f"{bracket.suggested} – {bracket.suggested_name}",
+            f"Règles : {bracket.bracket} minimum{pace_text}\n"
             f"Visé : {report.target_bracket} "
             + ("(respecté)" if fits else "(dépassé)"),
             "KpiValue.TLabel" if fits else "KpiBad.TLabel",
+            tooltip=bracket_explanation(bracket),
         )
         tile = ttk.Frame(self.kpis, padding=(6, 4), style="Section.TFrame")
         tile.grid(row=0, column=2, sticky="nsew", padx=(6, 0))
@@ -1122,8 +1194,26 @@ class DeckAnalysisTab(ttk.Frame):
         )
         bracket = report.bracket
         factors = bracket.factors
-        lines_text = [f"Bracket estimé : {bracket.bracket} – {bracket.name}"]
+        lines_text = [
+            f"Bracket estimé : {bracket.suggested} – {bracket.suggested_name}",
+            f"Règles officielles : bracket {bracket.bracket} au minimum.",
+        ]
         lines_text += [f"• {reason}" for reason in bracket.reasons]
+        pace = bracket.pace
+        if pace is not None:
+            verdict = (
+                f"le deck joue comme un bracket {pace.bracket}"
+                if pace.bracket > bracket.bracket
+                else "rien à ajouter aux règles"
+            )
+            lines_text.append(
+                f"Allure : {pace.points}/{pace.maximum} points ({verdict} ; "
+                "indication mesurée sur 450 decks Moxfield, fiable ~6 fois sur 10) :"
+            )
+            lines_text += [
+                f"  {'✔' if item.points else '✗'} {item.label} : {item.detail}"
+                for item in pace.criteria
+            ]
         if factors.game_changers:
             lines_text.append(f"Game Changers ({len(factors.game_changers)}) :")
             lines_text += [

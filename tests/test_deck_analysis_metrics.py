@@ -18,14 +18,21 @@ from app.core.deck_analysis.mana import (
 from app.core.deck_analysis.models import CardFace
 from app.core.deck_analysis.ports import Combo, ComboReport
 from app.core.deck_analysis.power import (
+    bracket_explanation,
     bracket_factors,
     bracket_violations,
     estimate_bracket,
+    pace_index,
     power_score,
 )
-from app.core.deck_analysis.roles import Role, classify, removal_reach
+from app.core.deck_analysis.roles import (
+    Role,
+    classify,
+    game_changer_category,
+    removal_reach,
+)
 from app.core.deck_analysis.weaknesses import Level, find_weaknesses
-from tests.deck_analysis_cards import card, deck
+from tests.deck_analysis_cards import card, deck, filler
 
 
 @pytest.mark.parametrize(
@@ -285,3 +292,57 @@ def test_animate_dead_is_recursion() -> None:
         "your control and attach Animate Dead to it.",
     )
     assert Role.RECURSION in classify(aura)
+
+
+def test_multi_face_game_changers_keep_their_category() -> None:
+    tergrid = card(
+        "Tergrid, God of Fright // Tergrid's Lantern",
+        "Legendary Creature — God // Legendary Artifact",
+        game_changer=True,
+    )
+    assert game_changer_category(tergrid) == "disruption"
+    assert game_changer_category(card("Unlisted Card", game_changer=True)) == "other"
+    assert game_changer_category(card("Grizzly Bears")) is None
+
+
+def test_pace_raises_a_fast_deck_without_game_changers_to_bracket_3() -> None:
+    # 34 lands, 30 one-mana creatures, 4 protection spells: 2 + 1 + 1 + 1 + 1 points.
+    ones = [filler(i, cmc=1) for i in range(30)]
+    shields = [
+        card(
+            f"Shield {i}",
+            "Instant",
+            cost="{W}",
+            cmc=1,
+            text="Target creature "
+            "you control gains hexproof and indestructible until end of turn.",
+        )
+        for i in range(4)
+    ]
+    fast = deck(*ones, *shields, lands=34)
+    profile = mana_profile(fast)
+    factors = bracket_factors(fast, None)
+    pace = pace_index(fast, profile, factors)
+    assert pace.maximum == 7
+    assert pace.points >= 4 and pace.bracket == 3
+    estimate = estimate_bracket(factors, pace)
+    assert estimate.bracket == 2 and estimate.suggested == 3
+    text = bracket_explanation(estimate)
+    assert "Bracket estimé : 3" in text and "bracket 2 au minimum" in text
+    assert f"{pace.points}/7 points, le deck joue comme un bracket 3" in text
+    assert "✔ Courbe basse (2/2)" in text and "✗ Tuteurs (0/1)" in text
+
+    slow = deck(lands=37)
+    slow_pace = pace_index(slow, mana_profile(slow), bracket_factors(slow, None))
+    assert slow_pace.points < 4
+    assert estimate_bracket(bracket_factors(slow, None), slow_pace).suggested == 2
+
+
+def test_pace_never_lowers_the_rules_floor() -> None:
+    gcs = [card(f"Changer {i}", "Artifact", game_changer=True) for i in range(7)]
+    heavy = deck(*gcs, lands=36)
+    factors = bracket_factors(heavy, None)
+    estimate = estimate_bracket(
+        factors, pace_index(heavy, mana_profile(heavy), factors)
+    )
+    assert estimate.bracket == 5 and estimate.suggested == 5

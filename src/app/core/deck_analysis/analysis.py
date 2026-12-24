@@ -15,6 +15,7 @@ from .power import (
     bracket_factors,
     bracket_violations,
     estimate_bracket,
+    pace_index,
     power_score,
 )
 from .recommendations import Recommendations, recommend
@@ -95,7 +96,7 @@ def analyze(
     profile = mana_profile(deck)
     counts = role_counts(deck)
     factors = bracket_factors(deck, combos)
-    estimate = estimate_bracket(factors)
+    estimate = estimate_bracket(factors, pace_index(deck, profile, factors))
     score = power_score(deck, profile, factors, combos)
     weaknesses = find_weaknesses(
         deck, profile, has_combos=bool(combos and combos.included)
