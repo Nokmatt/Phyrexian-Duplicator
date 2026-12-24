@@ -68,6 +68,18 @@ def test_tab_renders_report_and_simulates_a_swap() -> None:
         texts = labels(tab)
         assert "✔ Légal" in texts
         assert "4 – High-Power" in texts
+        bracket_tile = tab.kpis.winfo_children()[1]
+        bracket_tile.event_generate("<Enter>")
+        root.update()
+        tooltip = tab._tooltip  # pyright: ignore[reportPrivateUsage] -- the hover popup
+        assert tooltip is not None
+        explanation = " ".join(
+            str(widget.cget("text")) for widget in tooltip.winfo_children()
+        )
+        assert "Règles officielles : bracket 4 au minimum" in explanation
+        assert "Allure" in explanation
+        tooltip.destroy()
+        tab._tooltip = None  # pyright: ignore[reportPrivateUsage] -- reset after the check
         assert tab.curve_chart.find_all() and tab.roles_chart.find_all()
         assert tab.combo_table.get_children()
         assert tab.card_table.get_children()

@@ -205,9 +205,12 @@ GAME_CHANGER_LABELS = {
 
 def game_changer_category(card: OracleCard) -> str | None:
     """The bracket category of a Game Changer, or None for any other card."""
-    category = _game_changers().get(card.name.casefold())
-    if category is not None:
-        return category
+    known = _game_changers()
+    # Multi-face cards are listed under their front face (Tergrid, God of Fright).
+    for name in (card.name, *card.name.split(" // ")):
+        category = known.get(name.strip().casefold())
+        if category is not None:
+            return category
     return "other" if card.game_changer else None
 
 

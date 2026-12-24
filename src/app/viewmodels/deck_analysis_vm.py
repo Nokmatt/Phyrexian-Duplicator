@@ -212,11 +212,11 @@ def load_analysis(
         inputs.deck, stats=inputs.stats, combos=inputs.combos,
         candidates=inputs.candidates, target_bracket=3, budget=budget,
     )
-    # The initial target follows the estimated bracket, as in later recomputes.
-    if report.bracket.bracket != report.target_bracket:
+    # The initial target follows the suggested bracket, as in later recomputes.
+    if report.bracket.suggested != report.target_bracket:
         report = analyze(
             inputs.deck, stats=inputs.stats, combos=inputs.combos,
-            candidates=inputs.candidates, target_bracket=report.bracket.bracket,
+            candidates=inputs.candidates, target_bracket=report.bracket.suggested,
             budget=budget,
         )
     return inputs, report
@@ -302,7 +302,7 @@ class DeckAnalysisViewModel:
             budget=self.budget,
         )
         if self.target_bracket is None:
-            self.target_bracket = base.bracket.bracket
+            self.target_bracket = base.bracket.suggested
             base = analyze(
                 inputs.deck,
                 stats=inputs.stats,
