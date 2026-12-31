@@ -1,4 +1,4 @@
-"""The « Analyser » tab: a visual report of the prepared Commander deck.
+"""The « Augure » tab: a visual report of the prepared Commander deck.
 
 The view only displays the state of ``DeckAnalysisViewModel``; the analysis
 and every request run on the view model's worker thread.

@@ -1,4 +1,4 @@
-"""Small interactive charts drawn on a Tk canvas for the « Analyser » tab.
+"""Small interactive charts drawn on a Tk canvas for the « Augure » tab.
 
 Each chart redraws itself when its canvas is resized, shows a tooltip over its
 marks and can call back on a click. Text always uses the palette's text inks;

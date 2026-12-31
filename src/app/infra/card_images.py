@@ -1,4 +1,4 @@
-"""Card pictures for the hover preview of the « Analyser » tab.
+"""Card pictures for the hover preview of the « Augure » tab.
 
 A card name is looked up among its English and French printings on Scryfall.
 The first printing with a high-resolution scan wins (the ``large`` image is

@@ -2220,7 +2220,7 @@ class DeckPrintApp:
             deck_lines=lambda: deck_lines(self.card_items) if self.prepared else [],
             is_dark=lambda: self.dark_mode, on_apply=self._apply_analysis_changes,
         )
-        self.notebook.add(self.analysis_tab, text="3. Analyser", padding=(8, 8, 8, 6))
+        self.notebook.add(self.analysis_tab, text="3. Augure", padding=(8, 8, 8, 6))
         self.notebook.add(self.decks_tab, text="Gestion des decks")
         self.notebook.add(self.log_tab, text="Journal")
         self.folders_button = self._icon_button(

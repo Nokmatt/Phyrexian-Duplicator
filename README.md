@@ -59,7 +59,7 @@ exemplaires de l'impression. Sur la dernière carte éditable affichée,
 
 ## Analyser un deck Commander
 
-L'onglet **3. Analyser** examine le deck préparé (commandant et 99 cartes) dès qu'on l'ouvre. Il interroge Scryfall pour les données Oracle, EDHREC pour les statistiques du commandant et Commander Spellbook pour les combos. Les réponses restent en cache dans le dossier de travail : une semaine pour Scryfall et EDHREC, un jour pour Commander Spellbook. Si une source ne répond pas, l'analyse continue sans elle et le signale.
+L'onglet **3. Augure** examine le deck préparé (commandant et 99 cartes) dès qu'on l'ouvre. Il interroge Scryfall pour les données Oracle, EDHREC pour les statistiques du commandant et Commander Spellbook pour les combos. Les réponses restent en cache dans le dossier de travail : une semaine pour Scryfall et EDHREC, un jour pour Commander Spellbook. Si une source ne répond pas, l'analyse continue sans elle et le signale.
 
 Pendant le chargement, une barre suit les cinq étapes réelles de l’analyse : cartes du deck (Scryfall), statistiques EDHREC, combos Commander Spellbook, cartes suggérées, puis calcul du rapport. Le détail de l’étape et le temps écoulé restent visibles ; la barre compte les étapes terminées, sans prétendre estimer la durée des requêtes réseau. Le calcul du rapport s’effectue en arrière-plan pour garder l’interface réactive.
 
