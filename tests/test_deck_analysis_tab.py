@@ -1,4 +1,4 @@
-"""The « Analyser » tab shows the report, draws its charts and simulates swaps."""
+"""The « Augure » tab shows the report, draws its charts and simulates swaps."""
 
 from __future__ import annotations
 

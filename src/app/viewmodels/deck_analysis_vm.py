@@ -1,4 +1,4 @@
-"""State of the « Analyser » tab: loading, report, target bracket and swaps.
+"""State of the « Augure » tab: loading, report, target bracket and swaps.
 
 Network work runs on an executor; the view polls :meth:`poll` from its own
 thread and reads the state. Changing the target bracket or the simulated swaps
